@@ -1,12 +1,14 @@
 //! Bounded, cancellation-aware orchestration engine.
 mod coordination;
 mod integrated;
+mod supervisor;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
+pub use supervisor::DEFAULT_HEARTBEAT_PERIOD;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -93,6 +95,14 @@ pub struct Engine<R: Repository> {
     workflow_lock: Mutex<()>,
     automatic_review: bool,
     verified_workflow: bool,
+    /// Longest pause between two background supervisor passes.
+    heartbeat_period: std::time::Duration,
+    /// Pause before a temporarily failed review is attempted again.
+    review_retry_delay: std::time::Duration,
+    /// Signalled on every recorded event so the supervisor reacts at once.
+    activity: tokio::sync::Notify,
+    /// At most one supervisor loop per engine.
+    heartbeat_active: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -408,7 +418,24 @@ impl<R: Repository + 'static> Engine<R> {
             workflow_lock: Mutex::new(()),
             automatic_review: false,
             verified_workflow: false,
+            heartbeat_period: DEFAULT_HEARTBEAT_PERIOD,
+            review_retry_delay: coordination::DEFAULT_REVIEW_RETRY_DELAY,
+            activity: tokio::sync::Notify::new(),
+            heartbeat_active: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+    /// Longest pause between two background supervisor passes. Events wake
+    /// the supervisor sooner.
+    #[must_use]
+    pub fn with_heartbeat_period(mut self, period: std::time::Duration) -> Self {
+        self.heartbeat_period = period;
+        self
+    }
+    /// Pause before a temporarily failed review is attempted again.
+    #[must_use]
+    pub fn with_review_retry_delay(mut self, delay: std::time::Duration) -> Self {
+        self.review_retry_delay = delay;
+        self
     }
     pub fn with_safe_workflow(mut self, root: &Path) -> Result<Self, EngineError> {
         self.workspace = Some(ScopedWorkspace::new(root, 1024 * 1024)?);
@@ -832,14 +859,10 @@ impl<R: Repository + 'static> Engine<R> {
             .into_iter()
             .filter(|id| !tasks.iter().any(|task| task.retry_of == Some(*id)))
             .filter(|id| {
-                tasks.iter().find(|task| task.id == *id).is_none_or(|task| {
-                    task.work.is_none()
-                        || task.parent.is_none_or(|parent| {
-                            tasks
-                                .iter()
-                                .any(|p| p.id == parent && p.status == TaskStatus::Running)
-                        })
-                })
+                tasks
+                    .iter()
+                    .find(|task| task.id == *id)
+                    .is_none_or(|task| parent_allows_scheduling(task, &tasks))
             })
             .take(max_ready)
         {
@@ -3136,6 +3159,14 @@ impl<R: Repository + 'static> Engine<R> {
         max_parallel: usize,
     ) -> Result<Vec<TaskId>, EngineError> {
         let _workflow_guard = self.workflow_lock.lock().await;
+        self.drive_until_idle(max_parallel).await
+    }
+    /// Drain ready work and coordinator decisions until nothing changes. The
+    /// caller holds the workflow lock.
+    async fn drive_until_idle(
+        self: &Arc<Self>,
+        max_parallel: usize,
+    ) -> Result<Vec<TaskId>, EngineError> {
         let mut all = Vec::new();
         self.coordinate_pending().await?;
         loop {
@@ -3276,6 +3307,7 @@ impl<R: Repository + 'static> Engine<R> {
             .repo
             .transition_task_with_event(id, to, event.clone())
             .await?;
+        self.activity.notify_one();
         self.events
             .send(EngineEvent::Canonical(event))
             .await
@@ -3322,11 +3354,22 @@ impl<R: Repository + 'static> Engine<R> {
             kind,
         };
         self.repo.append_event(event.clone()).await?;
+        self.activity.notify_one();
         self.events
             .send(EngineEvent::Canonical(event))
             .await
             .map_err(|_| EngineError::ChannelClosed)
     }
+}
+/// Whether the scheduler may start this task given its parent's state:
+/// verified child work runs only while its parent coordinates it.
+fn parent_allows_scheduling(task: &Task, tasks: &[Task]) -> bool {
+    task.work.is_none()
+        || task.parent.is_none_or(|parent| {
+            tasks
+                .iter()
+                .any(|p| p.id == parent && p.status == TaskStatus::Running)
+        })
 }
 fn latest_attempt(tasks: &[Task], id: TaskId) -> Option<&Task> {
     let mut task = tasks.iter().find(|task| task.id == id)?;
