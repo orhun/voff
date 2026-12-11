@@ -110,6 +110,21 @@ async fn setup(
     SessionId,
     AgentId,
 ) {
+    setup_with_repairs(responses, team, voff_engine::DEFAULT_MAX_REPAIRS).await
+}
+
+async fn setup_with_repairs(
+    responses: Vec<Response>,
+    team: bool,
+    max_repairs: u32,
+) -> (
+    Arc<Engine<InMemoryRepository>>,
+    Arc<InMemoryRepository>,
+    Arc<Script>,
+    tempfile::TempDir,
+    SessionId,
+    AgentId,
+) {
     let dir = tempfile::tempdir().unwrap();
     let repo = Arc::new(InMemoryRepository::default());
     let provider = Arc::new(Script {
@@ -140,6 +155,7 @@ async fn setup(
             .with_team_lead(lead.id)
             .with_formation_agents(&[lead.clone(), worker])
             .with_automatic_review(true)
+            .with_max_repairs(max_repairs)
             .with_safe_workflow(dir.path())
             .unwrap(),
     );
@@ -640,7 +656,9 @@ async fn changed_rejected_revisions_continue_past_three_attempts() {
         serde_json::json!({"path":"app.js","replacement":"working version"}),
     ));
     script.push(verdict(true));
-    let (engine, repo, provider, dir, session, lead) = setup(script, false).await;
+    // Four rejected revisions need four repairs: more than the default
+    // budget of three, so this run raises it (the budget is configurable).
+    let (engine, repo, provider, dir, session, lead) = setup_with_repairs(script, false, 5).await;
     let root = engine.create_task(lead, "Build", vec![]).await.unwrap();
     engine.mark_ready(root.id).await.unwrap();
     engine.run_task_and_schedule(root.id, 2).await.unwrap();

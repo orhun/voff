@@ -68,6 +68,7 @@ pub(super) fn recovery_pending(task: &Task, tasks: &[Task], events: &[CanonicalE
         || tasks
             .iter()
             .any(|candidate| candidate.retry_of == Some(task.id))
+        || budget::escalated(task.id, events)
     {
         return false;
     }
@@ -411,6 +412,14 @@ impl<R: Repository + 'static> Engine<R> {
             if tasks
                 .iter()
                 .any(|candidate| candidate.retry_of == Some(task.id))
+                || budget::escalated(task.id, &events)
+            {
+                continue;
+            }
+            // A blocked task whose turns are spent can never run again: it
+            // fails and escalates like one that hits the cap when it starts.
+            if task.status == TaskStatus::Blocked
+                && Box::pin(self.exhaust_spent_turns(task.id, &events)).await?
             {
                 continue;
             }
@@ -441,6 +450,9 @@ impl<R: Repository + 'static> Engine<R> {
                 if !children_have_settled_attempts(task.id, &tasks) {
                     continue;
                 }
+                if Box::pin(self.exhaust_spent_repairs(task, &events)).await? {
+                    continue;
+                }
                 let guidance = format!("{}{feedback}", prompts::REJECTED_PROPOSAL_RETRY_PREFIX);
                 self.schedule_repair(task, &guidance, None, None).await?;
                 continue;
@@ -449,6 +461,10 @@ impl<R: Repository + 'static> Engine<R> {
                 continue;
             };
             if !children_have_settled_attempts(task.id, &tasks) {
+                continue;
+            }
+            // No review is spent on a repair that could not be scheduled.
+            if Box::pin(self.exhaust_spent_repairs(task, &events)).await? {
                 continue;
             }
             let last_recovery_review = events
@@ -718,6 +734,10 @@ impl<R: Repository + 'static> Engine<R> {
             return Err(EngineError::TaskNotFound);
         };
         if current.status != TaskStatus::Blocked || approval.action != "task.complete" {
+            return Ok(());
+        }
+        let events = self.repo.events(self.session).await?;
+        if self.exhaust_spent_repairs(&current, &events).await? {
             return Ok(());
         }
         self.publish_artifact(Artifact {
