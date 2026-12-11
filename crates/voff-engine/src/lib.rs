@@ -1,7 +1,11 @@
 //! Bounded, cancellation-aware orchestration engine.
+mod budget;
 mod coordination;
 mod integrated;
 mod supervisor;
+pub use budget::{
+    DEFAULT_MAX_REPAIRS, DEFAULT_MAX_TURNS, REPAIR_BUDGET_PREFIX, TURN_BUDGET_PREFIX,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -103,6 +107,10 @@ pub struct Engine<R: Repository> {
     activity: tokio::sync::Notify,
     /// At most one supervisor loop per engine.
     heartbeat_active: std::sync::atomic::AtomicBool,
+    /// Automatic repairs one task may receive.
+    max_repairs: u32,
+    /// Model turns one task may use.
+    max_turns: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -422,6 +430,8 @@ impl<R: Repository + 'static> Engine<R> {
             review_retry_delay: coordination::DEFAULT_REVIEW_RETRY_DELAY,
             activity: tokio::sync::Notify::new(),
             heartbeat_active: std::sync::atomic::AtomicBool::new(false),
+            max_repairs: budget::DEFAULT_MAX_REPAIRS,
+            max_turns: budget::DEFAULT_MAX_TURNS,
         }
     }
     /// Longest pause between two background supervisor passes. Events wake
@@ -959,6 +969,11 @@ impl<R: Repository + 'static> Engine<R> {
         }
         if task.status != TaskStatus::Ready {
             return Err(EngineError::NotRunnable(task.status));
+        }
+        // A task whose model turns are spent fails and is escalated instead
+        // of running again.
+        if Box::pin(self.exhaust_spent_turns(id, &self.repo.events(self.session).await?)).await? {
+            return Ok(());
         }
         let agent = self.repo.agent(task.owner).await?.unwrap_or(AgentProfile {
             id: task.owner,
@@ -3327,6 +3342,7 @@ impl<R: Repository + 'static> Engine<R> {
             CanonicalEventKind::TaskCreated => "task_created",
             CanonicalEventKind::TaskDelegated { .. } => "task_delegated",
             CanonicalEventKind::ProviderStarted => "provider_started",
+            CanonicalEventKind::Escalated { .. } => "escalated",
             CanonicalEventKind::ProviderCompleted => "provider_completed",
             CanonicalEventKind::ProviderFailed(_) => "request_or_task_failed",
             CanonicalEventKind::ProviderWarning(_) => "provider_warning",

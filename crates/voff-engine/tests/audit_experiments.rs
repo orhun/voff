@@ -124,3 +124,130 @@ async fn no_supervisor_runs_without_automatic_review() {
     );
     assert!(!engine.has_background_work().await.unwrap());
 }
+
+fn escalation(events: &[CanonicalEvent], task: TaskId) -> Option<String> {
+    events.iter().find_map(|e| match &e.kind {
+        CanonicalEventKind::Escalated { reason } if e.task_id == Some(task) => Some(reason.clone()),
+        _ => None,
+    })
+}
+
+fn repairs(events: &[CanonicalEvent], task: TaskId) -> usize {
+    count(events, task, |k| {
+        matches!(k, CanonicalEventKind::WorkRetrying { .. })
+    })
+}
+
+/// EXP-8: a worker that reports the same blocker after every repair used to
+/// be repaired forever. Each attempt makes progress (a new accepted patch),
+/// so only the repair budget ends it: three repairs, then the task fails
+/// and is escalated.
+#[tokio::test]
+async fn exp8_repeated_blockers_stop_at_the_repair_budget() {
+    let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") if c.nth % 2 == 0 => {
+            Some(patch("api/value.txt", &format!("value={}", c.nth)))
+        }
+        (Kind::Work, "Lead") => Some(blocked("The api schema is still unclear.")),
+        _ => None,
+    })
+    .await;
+    let api = f.start("api").await;
+    f.drive(api.id).await;
+    f.settle().await;
+    let events = f.events().await;
+    assert_eq!(
+        f.status(api.id).await,
+        TaskStatus::Failed,
+        "{}",
+        f.dump().await
+    );
+    assert_eq!(repairs(&events, api.id), 3);
+    assert!(
+        escalation(&events, api.id)
+            .is_some_and(|reason| reason.starts_with(voff_engine::REPAIR_BUDGET_PREFIX)),
+        "{}",
+        f.dump().await
+    );
+    // Four attempts of patch + blocker; the spent budget runs no fifth.
+    assert_eq!(f.team.task_calls(api.id, &Kind::Work).await, 8);
+    assert!(!f.engine.has_background_work().await.unwrap());
+}
+
+/// EXP-3: a reviewer that rejects every revision used to send the worker
+/// back for another revision forever. The loop now stops: the task fails
+/// and is escalated after at most three repairs.
+#[tokio::test]
+async fn exp3_rejected_revisions_stop_at_the_repair_budget() {
+    let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") => Some(patch("api/value.txt", &format!("value={}", c.nth))),
+        (Kind::ActionReview(action), _) if action == "file.patch" => Some(deny(&format!(
+            "Revision {} still misses the contract.",
+            c.nth
+        ))),
+        _ => None,
+    })
+    .await;
+    let api = f.start("api").await;
+    f.drive(api.id).await;
+    f.settle().await;
+    let events = f.events().await;
+    assert_eq!(
+        f.status(api.id).await,
+        TaskStatus::Failed,
+        "{}",
+        f.dump().await
+    );
+    assert_eq!(repairs(&events, api.id), 3);
+    assert!(
+        escalation(&events, api.id)
+            .is_some_and(|reason| reason.starts_with(voff_engine::REPAIR_BUDGET_PREFIX)),
+        "{}",
+        f.dump().await
+    );
+    assert_eq!(f.team.task_calls(api.id, &Kind::Work).await, 4);
+    assert!(!f.engine.has_background_work().await.unwrap());
+}
+
+/// A worker that never finishes (every turn proposes a new accepted patch)
+/// used to run without end. Its turn budget fails and escalates it.
+#[tokio::test]
+async fn turn_cap_fails_and_escalates() {
+    const TURNS: u32 = 5;
+    let f = fixture(
+        Options {
+            max_turns: Some(TURNS),
+            ..Options::default()
+        },
+        |c| match (&c.kind, c.agent) {
+            (Kind::Work, "Lead") => Some(patch("api/value.txt", &format!("value={}", c.nth))),
+            _ => None,
+        },
+    )
+    .await;
+    let api = f.start("api").await;
+    f.drive(api.id).await;
+    f.settle().await;
+    let events = f.events().await;
+    assert_eq!(
+        f.status(api.id).await,
+        TaskStatus::Failed,
+        "{}",
+        f.dump().await
+    );
+    assert!(
+        escalation(&events, api.id)
+            .is_some_and(|reason| reason.starts_with(voff_engine::TURN_BUDGET_PREFIX)),
+        "{}",
+        f.dump().await
+    );
+    assert_eq!(f.team.task_calls(api.id, &Kind::Work).await, TURNS as usize);
+    assert!(!f.engine.has_background_work().await.unwrap());
+}
+
+/// The defaults are three repairs and forty turns, and both are configurable.
+#[test]
+fn budgets_default_to_three_repairs_and_forty_turns() {
+    assert_eq!(voff_engine::DEFAULT_MAX_REPAIRS, 3);
+    assert_eq!(voff_engine::DEFAULT_MAX_TURNS, 40);
+}

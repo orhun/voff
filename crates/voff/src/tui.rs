@@ -2222,6 +2222,9 @@ fn format_event(kind: &CanonicalEventKind) -> String {
         CanonicalEventKind::WorkRetrying { attempt, .. } => {
             format!("retrying task · automatic attempt {attempt}")
         }
+        CanonicalEventKind::Escalated { reason } => {
+            format!("escalated · automatic work stopped: {}", sanitize(reason))
+        }
         CanonicalEventKind::RevisionRequested { feedback, .. } => format!(
             "Team Lead → developer: revise and resubmit · {}",
             sanitize(feedback)

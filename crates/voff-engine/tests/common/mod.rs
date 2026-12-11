@@ -301,7 +301,9 @@ pub fn profile(name: &str, tools: &[&str]) -> AgentProfile {
 
 /// The Lead and its three reports.
 pub fn agents(options: &Options) -> Vec<AgentProfile> {
-    let mut lead = profile("Lead", &["task.delegate"]);
+    // file.patch lets loop tests run on the root task itself, away from
+    // sibling and parent scheduling.
+    let mut lead = profile("Lead", &["task.delegate", "file.patch"]);
     lead.allowed_targets = vec!["Api".into(), "Ui".into(), "Integrator".into()];
     lead.delegation_limits = Some(TaskLimits {
         max_children: 3,
@@ -324,6 +326,8 @@ pub struct Options {
     pub review_retry_delay: Duration,
     /// None keeps the engine defaults.
     pub heartbeat_period: Option<Duration>,
+    pub max_repairs: Option<u32>,
+    pub max_turns: Option<u32>,
 }
 
 impl Default for Options {
@@ -332,6 +336,8 @@ impl Default for Options {
             max_delegation_depth: None,
             review_retry_delay: Duration::ZERO,
             heartbeat_period: None,
+            max_repairs: None,
+            max_turns: None,
         }
     }
 }
@@ -356,6 +362,12 @@ pub fn engine<R: Repository + 'static>(
     if let Some(period) = options.heartbeat_period {
         engine = engine.with_heartbeat_period(period);
     }
+    if let Some(repairs) = options.max_repairs {
+        engine = engine.with_max_repairs(repairs);
+    }
+    if let Some(turns) = options.max_turns {
+        engine = engine.with_max_turns(turns);
+    }
     Arc::new(engine.with_safe_workflow(workspace).unwrap())
 }
 
@@ -365,6 +377,7 @@ pub struct Fixture {
     pub team: Arc<Team>,
     pub session: SessionId,
     pub lead: AgentId,
+    pub agents: Vec<AgentProfile>,
     pub dir: tempfile::TempDir,
 }
 
@@ -394,6 +407,7 @@ pub async fn fixture(
         team,
         session,
         lead: agents[0].id,
+        agents,
         dir,
     }
 }

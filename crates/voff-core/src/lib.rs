@@ -222,7 +222,8 @@ impl Task {
                 TaskStatus::Ready | TaskStatus::Failed | TaskStatus::Cancelled
             ) | (
                 TaskStatus::Ready,
-                TaskStatus::Running | TaskStatus::Cancelled
+                // Failed: its turn budget was spent before it could start.
+                TaskStatus::Running | TaskStatus::Cancelled | TaskStatus::Failed
             ) | (
                 TaskStatus::Running,
                 TaskStatus::Ready
@@ -241,6 +242,10 @@ impl Task {
             ) | (
                 TaskStatus::Blocked | TaskStatus::Failed,
                 TaskStatus::Ready | TaskStatus::Cancelled
+            ) | (
+                // A spent repair or turn budget ends automatic recovery.
+                TaskStatus::Blocked,
+                TaskStatus::Failed
             )
         );
         if !valid {
@@ -374,6 +379,12 @@ pub enum CanonicalEventKind {
         agent_id: AgentId,
         name: String,
         role: String,
+    },
+    /// Automatic work on the task stopped and was handed to the reporting
+    /// lead (or the user, for a root task): a budget was spent or retries
+    /// stopped making progress. The task is Failed.
+    Escalated {
+        reason: String,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
