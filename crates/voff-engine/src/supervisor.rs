@@ -130,6 +130,7 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(tasks.iter().any(|task| {
             coordination::recovery_pending(task, &tasks, &events)
                 || coordination::resumable_dependency_failure(task, &tasks, &dependencies, &events)
+                || coordination::child_completed_since_decision(task, &tasks, &events).is_some()
         }))
     }
 }

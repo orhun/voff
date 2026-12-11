@@ -582,3 +582,184 @@ async fn exp7_lead_stops_resubmitting_a_plan_when_replanning_is_impossible() {
     assert!(turns <= 8, "{turns} Lead turns");
     assert!(f.children(root.id).await.is_empty());
 }
+
+/// Whether every latest-attempt child of `task` has completed.
+fn children_done(c: &Call<'_>, task: TaskId) -> bool {
+    let children = c
+        .tasks
+        .iter()
+        .filter(|t| t.parent == Some(task))
+        .filter(|t| !c.tasks.iter().any(|retry| retry.retry_of == Some(t.id)))
+        .collect::<Vec<_>>();
+    !children.is_empty() && children.iter().all(|t| t.status == TaskStatus::Completed)
+}
+
+/// A Blocked parent whose recovery was rejected used to stay Blocked for
+/// good: a retried child under it never started (delegated work only ran
+/// under a Running parent), and children completing later never woke it.
+/// Now the heartbeat alone starts the retried child, its completion asks for
+/// a fresh review of the parent, and the parent completes without any user
+/// action on it.
+#[tokio::test]
+async fn a_blocked_parent_is_reviewed_again_when_a_child_completes() {
+    let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
+        // One workstream, so the parent's only child settles as soon as its
+        // recovery is rejected and the parent itself gets reviewed.
+        (Kind::Work, "Lead") if latest_children(c).is_empty() => Some(call(
+            "task.delegate",
+            serde_json::json!({
+                "target_agent": "Api",
+                "objective": "api",
+                "owned_paths": ["api"],
+                "acceptance_criteria": ["api value written"],
+            }),
+        )),
+        // Once resumed, the Lead verifies the delegated patch and completes.
+        (Kind::Work, "Lead") => Some(match own_artifacts(c, "test_report").last() {
+            None => test_call(c),
+            Some(report) => complete(c, &[report.id]),
+        }),
+        (Kind::Work, "Api") if c.task.retry_of.is_none() => {
+            Some(blocked("The api directory layout is unclear."))
+        }
+        // The parent cannot recover while a child is still broken; once all
+        // its children are done it can.
+        (Kind::RecoveryReview, _) if c.task.parent.is_none() => {
+            if children_done(c, c.task.id) {
+                Some(approve())
+            } else {
+                Some(deny("The api workstream is still broken."))
+            }
+        }
+        (Kind::RecoveryReview, _) => Some(deny("No safe recovery is available right now.")),
+        _ => None,
+    })
+    .await;
+    let root = f.start("Build the app").await;
+    f.drive(root.id).await;
+    f.settle().await;
+    // The parent is Blocked and its recovery was rejected: nothing is left
+    // to do in the background.
+    assert_eq!(
+        f.status(root.id).await,
+        TaskStatus::Blocked,
+        "{}",
+        f.dump().await
+    );
+    assert!(!f.engine.has_background_work().await.unwrap());
+    assert_eq!(
+        f.team.task_calls(root.id, &Kind::RecoveryReview).await,
+        1,
+        "{}",
+        f.dump().await
+    );
+
+    // The user retries the broken child only. Nothing is done to the parent
+    // and no scheduler pass is run by hand: the heartbeat does the rest.
+    let api = f.child(root.id, "api").await;
+    let retry = f.engine.retry_task(api.id).await.unwrap();
+    for _ in 0..20 {
+        f.engine.heartbeat_tick(3).await.unwrap();
+        if f.status(root.id).await == TaskStatus::Completed {
+            break;
+        }
+    }
+    assert_eq!(
+        f.status(retry.id).await,
+        TaskStatus::Completed,
+        "the retried child never started under the Blocked parent\n{}",
+        f.dump().await
+    );
+    assert_eq!(
+        f.status(root.id).await,
+        TaskStatus::Completed,
+        "{}",
+        f.dump().await
+    );
+    // The child's completion asked for a new review, which ran before the
+    // repair: the parent was never retried by hand.
+    let events = f.events().await;
+    assert!(events.iter().any(|event| event.task_id == Some(root.id)
+        && matches!(&event.kind, CanonicalEventKind::WorkRecoveryRequested { reason }
+            if reason.starts_with(voff_engine::CHILD_COMPLETED_PREFIX))));
+    assert_eq!(f.team.task_calls(root.id, &Kind::RecoveryReview).await, 2);
+    assert!(
+        !f.repo
+            .tasks()
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.retry_of == Some(root.id))
+    );
+}
+
+/// While a parent was Blocked, none of its delegated work could start:
+/// scheduling required a Running parent, so a retried child (and the
+/// integration waiting on it) sat Queued until the user retried the parent.
+/// The heartbeat now starts them under the Blocked parent, and the parent's
+/// pending recovery request is reviewed once they settle.
+#[tokio::test]
+async fn children_of_a_blocked_parent_start_from_the_heartbeat() {
+    let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") if !latest_children(c).is_empty() => {
+            Some(match own_artifacts(c, "test_report").last() {
+                None => test_call(c),
+                Some(report) => complete(c, &[report.id]),
+            })
+        }
+        (Kind::Work, "Api") if c.task.retry_of.is_none() => {
+            Some(blocked("The api directory layout is unclear."))
+        }
+        (Kind::RecoveryReview, _) if c.task.parent.is_some() => {
+            Some(deny("No safe recovery is available right now."))
+        }
+        _ => None,
+    })
+    .await;
+    let root = f.start("Build the app").await;
+    f.drive(root.id).await;
+    f.settle().await;
+    assert_eq!(
+        f.status(root.id).await,
+        TaskStatus::Blocked,
+        "{}",
+        f.dump().await
+    );
+    let integration = f.child(root.id, "integrate").await;
+    assert_eq!(f.status(integration.id).await, TaskStatus::Queued);
+
+    let api = f.child(root.id, "api").await;
+    let retry = f.engine.retry_task(api.id).await.unwrap();
+    for _ in 0..20 {
+        f.engine.heartbeat_tick(3).await.unwrap();
+        if f.status(root.id).await == TaskStatus::Completed {
+            break;
+        }
+    }
+    assert_eq!(
+        f.status(retry.id).await,
+        TaskStatus::Completed,
+        "{}",
+        f.dump().await
+    );
+    assert_eq!(
+        f.status(integration.id).await,
+        TaskStatus::Completed,
+        "{}",
+        f.dump().await
+    );
+    assert_eq!(
+        f.status(root.id).await,
+        TaskStatus::Completed,
+        "{}",
+        f.dump().await
+    );
+    assert!(
+        !f.repo
+            .tasks()
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.retry_of == Some(root.id))
+    );
+}

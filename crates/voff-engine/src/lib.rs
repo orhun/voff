@@ -7,7 +7,7 @@ mod supervisor;
 pub use budget::{
     DEFAULT_MAX_REPAIRS, DEFAULT_MAX_TURNS, REPAIR_BUDGET_PREFIX, TURN_BUDGET_PREFIX,
 };
-pub use coordination::DEPENDENCY_FAILED_PREFIX;
+pub use coordination::{CHILD_COMPLETED_PREFIX, DEPENDENCY_FAILED_PREFIX};
 pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -3170,9 +3170,11 @@ impl<R: Repository + 'static> Engine<R> {
         max_parallel: usize,
     ) -> Result<Vec<TaskId>, EngineError> {
         let mut all = Vec::new();
+        Box::pin(self.wake_blocked_parents()).await?;
         self.coordinate_pending().await?;
         loop {
             let wave = self.run_ready_bounded(max_parallel).await?;
+            Box::pin(self.wake_blocked_parents()).await?;
             self.coordinate_pending().await?;
             self.reconcile_dependency_failures().await?;
             self.finalize_parent_tasks().await?;
@@ -3366,12 +3368,15 @@ impl<R: Repository + 'static> Engine<R> {
 }
 /// Whether the scheduler may start this task given its parent's state:
 /// verified child work runs only while its parent coordinates it.
+/// Delegated work runs while its parent waits for it: Running, or Blocked
+/// (a Blocked parent is waiting for recovery, and its remaining or retried
+/// children are what can make that recovery possible).
 fn parent_allows_scheduling(task: &Task, tasks: &[Task]) -> bool {
     task.work.is_none()
         || task.parent.is_none_or(|parent| {
-            tasks
-                .iter()
-                .any(|p| p.id == parent && p.status == TaskStatus::Running)
+            tasks.iter().any(|p| {
+                p.id == parent && matches!(p.status, TaskStatus::Running | TaskStatus::Blocked)
+            })
         })
 }
 fn latest_attempt(tasks: &[Task], id: TaskId) -> Option<&Task> {

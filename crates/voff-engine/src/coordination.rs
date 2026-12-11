@@ -242,6 +242,92 @@ pub(super) fn recovery_pending(task: &Task, tasks: &[Task], events: &[CanonicalE
     }
 }
 
+/// Prefix of the recovery request that wakes a Blocked parent once one of
+/// its children completed after the parent's last recovery decision.
+pub const CHILD_COMPLETED_PREFIX: &str = "child completed";
+
+/// The child that completed after this Blocked parent's last recovery
+/// decision, when the parent has no recovery under way: its situation
+/// changed, so it deserves a fresh review instead of staying Blocked until
+/// the user acts.
+pub(super) fn child_completed_since_decision<'a>(
+    parent: &Task,
+    tasks: &'a [Task],
+    events: &[CanonicalEvent],
+) -> Option<&'a Task> {
+    if parent.status != TaskStatus::Blocked
+        || tasks.iter().any(|retry| retry.retry_of == Some(parent.id))
+        || budget::escalated(parent.id, events)
+        || recovery_pending(parent, tasks, events)
+    {
+        return None;
+    }
+    let decided = events.iter().rposition(|event| {
+        event.task_id == Some(parent.id)
+            && matches!(
+                event.kind,
+                CanonicalEventKind::WorkRecoveryRequested { .. }
+                    | CanonicalEventKind::LeadReviewFinished {
+                        approval_id: None,
+                        ..
+                    }
+                    | CanonicalEventKind::WorkRetrying { .. }
+                    | CanonicalEventKind::TaskCancelled
+            )
+    })?;
+    if matches!(events[decided].kind, CanonicalEventKind::TaskCancelled) {
+        return None;
+    }
+    events[decided + 1..].iter().find_map(|event| {
+        let CanonicalEventKind::TaskTransition {
+            to: TaskStatus::Completed,
+            ..
+        } = event.kind
+        else {
+            return None;
+        };
+        tasks.iter().find(|child| {
+            Some(child.id) == event.task_id
+                && child.parent == Some(parent.id)
+                && child.status == TaskStatus::Completed
+        })
+    })
+}
+
+impl<R: Repository + 'static> Engine<R> {
+    /// Ask for a fresh recovery review of every Blocked parent whose children
+    /// completed work since its last recovery decision.
+    pub(super) async fn wake_blocked_parents(&self) -> Result<(), EngineError> {
+        if !self.automatic_review {
+            return Ok(());
+        }
+        let session_tasks = self.session_task_ids().await?;
+        let tasks = self
+            .repo
+            .tasks()
+            .await?
+            .into_iter()
+            .filter(|task| session_tasks.contains(&task.id))
+            .collect::<Vec<_>>();
+        let events = self.repo.events(self.session).await?;
+        for parent in &tasks {
+            let Some(child) = child_completed_since_decision(parent, &tasks, &events) else {
+                continue;
+            };
+            let reason = format!(
+                "{CHILD_COMPLETED_PREFIX}: \"{}\" completed after this task's last recovery decision. Review whether the task can now continue.",
+                child.objective.lines().next().unwrap_or_default()
+            );
+            Box::pin(self.record(
+                Some(parent.id),
+                CanonicalEventKind::WorkRecoveryRequested { reason },
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+}
+
 impl<R: Repository + 'static> Engine<R> {
     fn review_retry_elapsed(&self, at: chrono::DateTime<chrono::Utc>) -> bool {
         (chrono::Utc::now() - at)
