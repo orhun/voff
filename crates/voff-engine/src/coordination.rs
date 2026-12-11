@@ -60,6 +60,89 @@ fn has_approved_verification(approval: &Approval, approvals: &[Approval]) -> boo
     })
 }
 
+/// Recovery reason of a task failed only because a prerequisite failed. It
+/// is never reviewed: the task waits again once that prerequisite recovers.
+pub const DEPENDENCY_FAILED_PREFIX: &str = "dependency failed";
+
+/// Whether the task's current failure came from a failed prerequisite:
+/// reconciliation records the dependency reason right before the
+/// transition to Failed, so a later failure of another kind does not match.
+pub(super) fn failed_by_dependency(task: TaskId, events: &[CanonicalEvent]) -> bool {
+    let mut relevant = events.iter().rev().filter(|event| {
+        event.task_id == Some(task)
+            && matches!(
+                event.kind,
+                CanonicalEventKind::WorkRecoveryRequested { .. }
+                    | CanonicalEventKind::TaskTransition { .. }
+            )
+    });
+    matches!(
+        (relevant.next().map(|e| &e.kind), relevant.next().map(|e| &e.kind)),
+        (
+            Some(CanonicalEventKind::TaskTransition {
+                to: TaskStatus::Failed,
+                ..
+            }),
+            Some(CanonicalEventKind::WorkRecoveryRequested { reason })
+        ) if reason.starts_with(DEPENDENCY_FAILED_PREFIX)
+    )
+}
+
+/// Whether the task ended without success and no automatic recovery is
+/// left for it. A Blocked or Failed task under recovery is still active.
+pub(super) fn settled_unsuccessfully(
+    task: &Task,
+    tasks: &[Task],
+    events: &[CanonicalEvent],
+) -> bool {
+    match task.status {
+        TaskStatus::Cancelled => true,
+        TaskStatus::Failed | TaskStatus::Blocked => !recovery_pending(task, tasks, events),
+        _ => false,
+    }
+}
+
+/// Whether a prerequisite's failure must fail its dependents. A Blocked
+/// prerequisite never does: it may still be recovered, re-planned or
+/// retried, so its dependents keep waiting.
+pub(super) fn fails_dependents(
+    prerequisite: &Task,
+    tasks: &[Task],
+    events: &[CanonicalEvent],
+) -> bool {
+    matches!(
+        prerequisite.status,
+        TaskStatus::Failed | TaskStatus::Cancelled
+    ) && settled_unsuccessfully(prerequisite, tasks, events)
+}
+
+/// Whether a task failed by its dependency can wait again: every
+/// prerequisite's latest attempt can still complete, and its parent still
+/// coordinates work.
+pub(super) fn resumable_dependency_failure(
+    task: &Task,
+    tasks: &[Task],
+    dependencies: &[TaskDependency],
+    events: &[CanonicalEvent],
+) -> bool {
+    task.status == TaskStatus::Failed
+        && failed_by_dependency(task.id, events)
+        && !tasks.iter().any(|retry| retry.retry_of == Some(task.id))
+        && !budget::escalated(task.id, events)
+        && task.parent.is_none_or(|parent| {
+            tasks
+                .iter()
+                .any(|p| p.id == parent && !p.status.is_terminal())
+        })
+        && dependencies
+            .iter()
+            .filter(|dependency| dependency.task_id == task.id)
+            .all(|dependency| {
+                latest_attempt(tasks, dependency.depends_on)
+                    .is_some_and(|prerequisite| !fails_dependents(prerequisite, tasks, events))
+            })
+}
+
 /// Whether `coordinate_pending` will still review or repair this Blocked or
 /// Failed task. It mirrors the recovery loop, so the supervisor keeps running
 /// exactly while an automatic recovery can still happen.
@@ -100,6 +183,10 @@ pub(super) fn recovery_pending(task: &Task, tasks: &[Task], events: &[CanonicalE
     // The coordinator waits for active children before deciding; their own
     // progress is what the supervisor watches meanwhile.
     if !(revision || failure) || !children_have_settled_attempts(task.id, tasks) {
+        return false;
+    }
+    // Resumed by dependency reconciliation, never by a review.
+    if !revision && failed_by_dependency(task.id, events) {
         return false;
     }
     if revision {
@@ -460,6 +547,11 @@ impl<R: Repository + 'static> Engine<R> {
             let Some(failure) = failure else {
                 continue;
             };
+            // Reconciliation resumes it once its prerequisite recovers; a
+            // review could not fix the prerequisite from here.
+            if failed_by_dependency(task.id, &events) {
+                continue;
+            }
             if !children_have_settled_attempts(task.id, &tasks) {
                 continue;
             }

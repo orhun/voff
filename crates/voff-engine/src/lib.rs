@@ -6,6 +6,7 @@ mod supervisor;
 pub use budget::{
     DEFAULT_MAX_REPAIRS, DEFAULT_MAX_TURNS, REPAIR_BUDGET_PREFIX, TURN_BUDGET_PREFIX,
 };
+pub use coordination::DEPENDENCY_FAILED_PREFIX;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -2815,6 +2816,11 @@ impl<R: Repository + 'static> Engine<R> {
         Ok((!lines.is_empty()).then(|| lines.join("\n")))
     }
 
+    /// Propagate prerequisite failures to dependents, and undo that once the
+    /// prerequisite can complete again. A Blocked prerequisite never fails
+    /// its dependents: they keep waiting in Queued. A dependent failed here
+    /// records a recovery request, so it is visibly recoverable, and returns
+    /// to Queued when its prerequisite recovers (for example after a retry).
     async fn reconcile_dependency_failures(&self) -> Result<(), EngineError> {
         let session_tasks = self.session_task_ids().await?;
         let tasks = self
@@ -2824,16 +2830,7 @@ impl<R: Repository + 'static> Engine<R> {
             .into_iter()
             .filter(|task| session_tasks.contains(&task.id))
             .collect::<Vec<_>>();
-        let by_id = tasks
-            .iter()
-            .map(|task| {
-                (
-                    task.id,
-                    latest_attempt(&tasks, task.id).map_or(task.status, |latest| latest.status),
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        for dependency in self
+        let dependencies = self
             .repo
             .dependencies()
             .await?
@@ -2842,24 +2839,41 @@ impl<R: Repository + 'static> Engine<R> {
                 session_tasks.contains(&dependency.task_id)
                     && session_tasks.contains(&dependency.depends_on)
             })
-        {
-            if by_id.get(&dependency.task_id) == Some(&TaskStatus::Queued)
-                && matches!(
-                    by_id.get(&dependency.depends_on),
-                    Some(TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Blocked)
-                )
+            .collect::<Vec<_>>();
+        let events = self.repo.events(self.session).await?;
+        for task in tasks.iter().filter(|task| {
+            coordination::resumable_dependency_failure(task, &tasks, &dependencies, &events)
+        }) {
+            self.transition(task.id, TaskStatus::Queued).await?;
+        }
+        let mut failed = HashSet::new();
+        for dependency in &dependencies {
+            let (Some(dependent), Some(prerequisite)) = (
+                latest_attempt(&tasks, dependency.task_id),
+                latest_attempt(&tasks, dependency.depends_on),
+            ) else {
+                continue;
+            };
+            if dependent.status != TaskStatus::Queued
+                || failed.contains(&dependent.id)
+                || !coordination::fails_dependents(prerequisite, &tasks, &events)
             {
-                self.record(
-                    Some(dependency.task_id),
-                    CanonicalEventKind::ProviderFailed(format!(
-                        "dependency {} did not complete successfully",
-                        dependency.depends_on
-                    )),
-                )
-                .await?;
-                self.transition(dependency.task_id, TaskStatus::Failed)
-                    .await?;
+                continue;
             }
+            failed.insert(dependent.id);
+            self.record(
+                Some(dependent.id),
+                CanonicalEventKind::WorkRecoveryRequested {
+                    reason: format!(
+                        "{}: prerequisite {} ended {:?} without success; this task waits again once it is retried or re-planned",
+                        coordination::DEPENDENCY_FAILED_PREFIX,
+                        prerequisite.id,
+                        prerequisite.status
+                    ),
+                },
+            )
+            .await?;
+            self.transition(dependent.id, TaskStatus::Failed).await?;
         }
         Ok(())
     }
@@ -2880,6 +2894,22 @@ impl<R: Repository + 'static> Engine<R> {
             .filter(|parent| tasks.iter().any(|task| task.parent == Some(parent.id)))
             .cloned()
             .collect::<Vec<_>>();
+        let dependencies = self.repo.dependencies().await?;
+        let events = self.repo.events(self.session).await?;
+        // A child under automatic recovery is still active. A queued child
+        // whose prerequisite can no longer complete keeps waiting, but its
+        // parent must not wait for it.
+        let unsuccessful = |child: &Task| {
+            coordination::settled_unsuccessfully(child, &tasks, &events)
+                || child.status == TaskStatus::Queued
+                    && dependencies
+                        .iter()
+                        .filter(|dependency| dependency.task_id == child.id)
+                        .filter_map(|dependency| latest_attempt(&tasks, dependency.depends_on))
+                        .any(|prerequisite| {
+                            coordination::settled_unsuccessfully(prerequisite, &tasks, &events)
+                        })
+        };
         for parent in parents {
             let children = tasks
                 .iter()
@@ -2890,20 +2920,12 @@ impl<R: Repository + 'static> Engine<R> {
                         .any(|candidate| candidate.retry_of == Some(task.id))
                 })
                 .collect::<Vec<_>>();
-            if children.iter().any(|child| {
-                matches!(
-                    child.status,
-                    TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Blocked
-                )
-            }) {
+            if children.iter().any(|child| unsuccessful(child)) {
                 let reason = format!(
                     "delegated tasks unsuccessful: {}",
                     children
                         .iter()
-                        .filter(|child| matches!(
-                            child.status,
-                            TaskStatus::Failed | TaskStatus::Blocked | TaskStatus::Cancelled
-                        ))
+                        .filter(|child| unsuccessful(child))
                         .map(|child| format!("{} ({:?})", child.id, child.status))
                         .collect::<Vec<_>>()
                         .join(", ")

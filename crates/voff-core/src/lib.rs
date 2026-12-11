@@ -246,6 +246,11 @@ impl Task {
                 // A spent repair or turn budget ends automatic recovery.
                 TaskStatus::Blocked,
                 TaskStatus::Failed
+            ) | (
+                // Failed only because a prerequisite failed: it waits again
+                // once that prerequisite can complete.
+                TaskStatus::Failed,
+                TaskStatus::Queued
             )
         );
         if !valid {
@@ -640,6 +645,28 @@ mod tests {
     }
 
     #[test]
+    fn spent_budgets_fail_work_and_dependents_can_wait_again() {
+        let mut task = Task::root(AgentId::new(), "budget", vec![], TaskLimits::default());
+        // A spent turn budget fails a task before it starts a turn.
+        task.transition(TaskStatus::Ready).unwrap();
+        task.transition(TaskStatus::Failed).unwrap();
+        // A spent repair budget fails a Blocked task.
+        let mut blocked = Task::root(AgentId::new(), "budget", vec![], TaskLimits::default());
+        blocked.transition(TaskStatus::Ready).unwrap();
+        blocked.transition(TaskStatus::Running).unwrap();
+        blocked.transition(TaskStatus::Blocked).unwrap();
+        blocked.transition(TaskStatus::Failed).unwrap();
+        // A dependent failed by its prerequisite waits again.
+        let mut dependent = Task::root(AgentId::new(), "dependent", vec![], TaskLimits::default());
+        dependent.transition(TaskStatus::Failed).unwrap();
+        dependent.transition(TaskStatus::Queued).unwrap();
+        // Completed and Cancelled stay terminal.
+        let mut done = Task::root(AgentId::new(), "done", vec![], TaskLimits::default());
+        done.transition(TaskStatus::Cancelled).unwrap();
+        assert!(done.transition(TaskStatus::Queued).is_err());
+    }
+
+    #[test]
     fn generated_transition_sequences_preserve_terminal_transition_policy() {
         let terminal = [
             TaskStatus::Completed,
@@ -663,8 +690,13 @@ mod tests {
                 TaskStatus::Failed,
                 TaskStatus::Cancelled,
             ] {
+                // Failed -> Queued: a task failed only by its prerequisite
+                // waits again once that prerequisite can complete.
                 let may_retry = final_status == TaskStatus::Failed
-                    && matches!(candidate, TaskStatus::Ready | TaskStatus::Cancelled);
+                    && matches!(
+                        candidate,
+                        TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Queued
+                    );
                 let mut attempt = task.clone();
                 assert_eq!(
                     attempt.transition(candidate).is_ok(),
