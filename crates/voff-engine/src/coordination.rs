@@ -143,6 +143,46 @@ pub(super) fn resumable_dependency_failure(
             })
 }
 
+/// The recovery review that answers the task's latest recovery request: the
+/// newest recovery review after both its latest repair and its latest
+/// request. A review that answered an earlier request never authorizes a
+/// later repair, so every repair has a review of its own.
+pub(super) fn current_recovery_review(
+    task: TaskId,
+    events: &[CanonicalEvent],
+) -> Option<&CanonicalEvent> {
+    let own = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event.task_id == Some(task));
+    let since = own
+        .clone()
+        .filter(|(_, event)| {
+            matches!(
+                event.kind,
+                CanonicalEventKind::WorkRetrying { .. }
+                    | CanonicalEventKind::WorkRecoveryRequested { .. }
+            )
+        })
+        .map(|(index, _)| index)
+        .max();
+    own.filter(|(index, _)| since.is_none_or(|since| *index > since))
+        .filter(|(_, event)| {
+            matches!(
+                event.kind,
+                CanonicalEventKind::LeadReviewStarted {
+                    approval_id: None,
+                    ..
+                } | CanonicalEventKind::LeadReviewFinished {
+                    approval_id: None,
+                    ..
+                }
+            )
+        })
+        .map(|(_, event)| event)
+        .next_back()
+}
+
 /// Whether `coordinate_pending` will still review or repair this Blocked or
 /// Failed task. It mirrors the recovery loop, so the supervisor keeps running
 /// exactly while an automatic recovery can still happen.
@@ -192,24 +232,7 @@ pub(super) fn recovery_pending(task: &Task, tasks: &[Task], events: &[CanonicalE
     if revision {
         return true;
     }
-    match own
-        .iter()
-        .filter(in_cycle)
-        .filter(|event| {
-            matches!(
-                event.kind,
-                CanonicalEventKind::LeadReviewStarted {
-                    approval_id: None,
-                    ..
-                } | CanonicalEventKind::LeadReviewFinished {
-                    approval_id: None,
-                    ..
-                }
-            )
-        })
-        .max_by_key(|event| event.created_at)
-        .map(|event| &event.kind)
-    {
+    match current_recovery_review(task.id, events).map(|event| &event.kind) {
         Some(CanonicalEventKind::LeadReviewFinished {
             approved: false,
             reason,
@@ -578,23 +601,7 @@ impl<R: Repository + 'static> Engine<R> {
             if Box::pin(self.exhaust_spent_budgets(task, &events)).await? {
                 continue;
             }
-            let last_recovery_review = events
-                .iter()
-                .filter(|event| {
-                    event.task_id == Some(task.id)
-                        && cycle_started.is_none_or(|started| event.created_at > started)
-                        && matches!(
-                            event.kind,
-                            CanonicalEventKind::LeadReviewStarted {
-                                approval_id: None,
-                                ..
-                            } | CanonicalEventKind::LeadReviewFinished {
-                                approval_id: None,
-                                ..
-                            }
-                        )
-                })
-                .max_by_key(|event| event.created_at);
+            let last_recovery_review = current_recovery_review(task.id, &events);
             if let Some(event) = last_recovery_review {
                 match &event.kind {
                     CanonicalEventKind::LeadReviewFinished {
@@ -602,9 +609,9 @@ impl<R: Repository + 'static> Engine<R> {
                         reason,
                         ..
                     } => {
-                        // Older persisted sessions recorded approval before
-                        // scheduling the in-place recovery. Finish that action
-                        // after restart rather than leaving the task stranded.
+                        // The approval is recorded before the repair is
+                        // scheduled; if the process stopped in between, finish
+                        // that reviewed repair rather than stranding the task.
                         self.schedule_repair(task, reason, None, None).await?;
                         continue;
                     }
@@ -819,18 +826,21 @@ impl<R: Repository + 'static> Engine<R> {
                 .await?;
                 continue;
             }
-            self.schedule_repair(task, &verdict.reason, reassignment, owned_paths)
-                .await?;
+            // Record the approval first: it answers this request, so it
+            // must not land inside the repaired attempt where it would
+            // later pass for the review of a different blocker.
             self.record(
                 Some(task.id),
                 CanonicalEventKind::LeadReviewFinished {
                     lead: reviewer,
                     approval_id: None,
                     approved: true,
-                    reason: verdict.reason,
+                    reason: verdict.reason.clone(),
                 },
             )
             .await?;
+            self.schedule_repair(task, &verdict.reason, reassignment, owned_paths)
+                .await?;
         }
         Ok(())
     }
