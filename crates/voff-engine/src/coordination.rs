@@ -6,7 +6,9 @@ use voff_prompts::{
     workflow::{self as prompts, REVIEW_POLICY},
 };
 const REVIEW_TIMEOUT_SECONDS: u64 = 300;
-const REVIEW_RETRY_DELAY_SECONDS: i64 = 30;
+/// Default pause before a temporarily failed review is attempted again.
+pub(super) const DEFAULT_REVIEW_RETRY_DELAY: std::time::Duration =
+    std::time::Duration::from_secs(30);
 const MAX_PARALLEL_REVIEWS: usize = 4;
 const TEMPORARY_REVIEW_PREFIX: &str = "Reporting-agent review temporarily unavailable";
 
@@ -58,7 +60,84 @@ fn has_approved_verification(approval: &Approval, approvals: &[Approval]) -> boo
     })
 }
 
+/// Whether `coordinate_pending` will still review or repair this Blocked or
+/// Failed task. It mirrors the recovery loop, so the supervisor keeps running
+/// exactly while an automatic recovery can still happen.
+pub(super) fn recovery_pending(task: &Task, tasks: &[Task], events: &[CanonicalEvent]) -> bool {
+    if !matches!(task.status, TaskStatus::Blocked | TaskStatus::Failed)
+        || tasks
+            .iter()
+            .any(|candidate| candidate.retry_of == Some(task.id))
+    {
+        return false;
+    }
+    let own = events
+        .iter()
+        .filter(|event| event.task_id == Some(task.id))
+        .collect::<Vec<_>>();
+    if own
+        .iter()
+        .any(|event| matches!(event.kind, CanonicalEventKind::TaskCancelled))
+    {
+        return false;
+    }
+    let cycle_started = own
+        .iter()
+        .filter(|event| matches!(event.kind, CanonicalEventKind::WorkRetrying { .. }))
+        .map(|event| event.created_at)
+        .max();
+    let in_cycle =
+        |event: &&&CanonicalEvent| cycle_started.is_none_or(|started| event.created_at > started);
+    let revision = own
+        .iter()
+        .filter(in_cycle)
+        .any(|event| matches!(event.kind, CanonicalEventKind::RevisionRequested { .. }));
+    let failure = own
+        .iter()
+        .filter(in_cycle)
+        .any(|event| matches!(event.kind, CanonicalEventKind::WorkRecoveryRequested { .. }));
+    // The coordinator waits for active children before deciding; their own
+    // progress is what the supervisor watches meanwhile.
+    if !(revision || failure) || !children_have_settled_attempts(task.id, tasks) {
+        return false;
+    }
+    if revision {
+        return true;
+    }
+    match own
+        .iter()
+        .filter(in_cycle)
+        .filter(|event| {
+            matches!(
+                event.kind,
+                CanonicalEventKind::LeadReviewStarted {
+                    approval_id: None,
+                    ..
+                } | CanonicalEventKind::LeadReviewFinished {
+                    approval_id: None,
+                    ..
+                }
+            )
+        })
+        .max_by_key(|event| event.created_at)
+        .map(|event| &event.kind)
+    {
+        Some(CanonicalEventKind::LeadReviewFinished {
+            approved: false,
+            reason,
+            ..
+        }) => reason.starts_with(TEMPORARY_REVIEW_PREFIX),
+        _ => true,
+    }
+}
+
 impl<R: Repository + 'static> Engine<R> {
+    fn review_retry_elapsed(&self, at: chrono::DateTime<chrono::Utc>) -> bool {
+        (chrono::Utc::now() - at)
+            .to_std()
+            .is_ok_and(|elapsed| elapsed >= self.review_retry_delay)
+    }
+
     async fn reporting_reviewer(&self, task: &Task) -> Result<AgentId, EngineError> {
         if let Some(parent) = task.parent {
             Ok(self
@@ -167,8 +246,7 @@ impl<R: Repository + 'static> Engine<R> {
                     &event.kind,
                     CanonicalEventKind::LeadReviewFinished { reason, .. }
                         if reason.starts_with(TEMPORARY_REVIEW_PREFIX)
-                            && (chrono::Utc::now() - event.created_at).num_seconds()
-                                < REVIEW_RETRY_DELAY_SECONDS
+                            && !self.review_retry_elapsed(event.created_at)
                 )
             });
             if retry_later {
@@ -416,8 +494,7 @@ impl<R: Repository + 'static> Engine<R> {
                     &event.kind,
                     CanonicalEventKind::LeadReviewFinished { reason, .. }
                         if reason.starts_with(TEMPORARY_REVIEW_PREFIX)
-                            && (chrono::Utc::now() - event.created_at).num_seconds()
-                                < REVIEW_RETRY_DELAY_SECONDS
+                            && !self.review_retry_elapsed(event.created_at)
                 )
             }) {
                 continue;

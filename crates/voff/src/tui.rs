@@ -2811,6 +2811,11 @@ async fn terminal_loop<R: Repository + 'static>(
             let _ = notices.send(result).await;
         });
     }
+    // The engine's supervisor keeps work moving between user actions: due
+    // reviews, recoveries and newly ready tasks run without a keypress.
+    let supervisor = tokio_util::sync::CancellationToken::new();
+    let _supervisor_task = engine.spawn_heartbeat(max_parallel_tasks, supervisor.clone());
+    let _stop_supervisor = supervisor.clone().drop_guard();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut loop_result = Ok(());
     'terminal: while !model.quit {
