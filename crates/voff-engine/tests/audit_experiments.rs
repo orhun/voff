@@ -6,6 +6,7 @@ use common::*;
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 use voff_core::*;
+use voff_storage::Repository;
 
 async fn wait_for(f: &Fixture, id: TaskId, status: TaskStatus, within: Duration) {
     if tokio::time::timeout(within, async {
@@ -175,10 +176,11 @@ async fn exp8_repeated_blockers_stop_at_the_repair_budget() {
 }
 
 /// EXP-3: a reviewer that rejects every revision used to send the worker
-/// back for another revision forever. The loop now stops: the task fails
-/// and is escalated after at most three repairs.
+/// back for another revision forever. A rejected revision is no new
+/// evidence, so after three such attempts the task fails and is escalated
+/// (before its repair budget is even spent).
 #[tokio::test]
-async fn exp3_rejected_revisions_stop_at_the_repair_budget() {
+async fn exp3_rejected_revisions_stop_without_progress() {
     let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
         (Kind::Work, "Lead") => Some(patch("api/value.txt", &format!("value={}", c.nth))),
         (Kind::ActionReview(action), _) if action == "file.patch" => Some(deny(&format!(
@@ -198,14 +200,14 @@ async fn exp3_rejected_revisions_stop_at_the_repair_budget() {
         "{}",
         f.dump().await
     );
-    assert_eq!(repairs(&events, api.id), 3);
+    assert_eq!(repairs(&events, api.id), 2);
     assert!(
         escalation(&events, api.id)
-            .is_some_and(|reason| reason.starts_with(voff_engine::REPAIR_BUDGET_PREFIX)),
+            .is_some_and(|reason| reason.starts_with(voff_engine::NO_PROGRESS_PREFIX)),
         "{}",
         f.dump().await
     );
-    assert_eq!(f.team.task_calls(api.id, &Kind::Work).await, 4);
+    assert_eq!(f.team.task_calls(api.id, &Kind::Work).await, 3);
     assert!(!f.engine.has_background_work().await.unwrap());
 }
 
@@ -388,4 +390,140 @@ async fn exp7_dependency_failure_is_recoverable() {
         )),
         1
     );
+}
+
+/// A task that fails differently every time never repeats a failure, so
+/// nothing used to stop it before its turn budget. Three attempts in a row
+/// without new evidence now escalate it, whatever the failures were: far
+/// below the 40-turn budget.
+#[tokio::test]
+async fn distinct_failures_escalate_without_progress() {
+    let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") => Some(blocked(&format!("Different problem number {}.", c.nth))),
+        _ => None,
+    })
+    .await;
+    let task = f.start("api").await;
+    f.drive(task.id).await;
+    f.settle().await;
+    let events = f.events().await;
+    assert_eq!(
+        f.status(task.id).await,
+        TaskStatus::Failed,
+        "{}",
+        f.dump().await
+    );
+    assert!(
+        escalation(&events, task.id)
+            .is_some_and(|reason| reason.starts_with(voff_engine::NO_PROGRESS_PREFIX)),
+        "{}",
+        f.dump().await
+    );
+    assert_eq!(f.team.task_calls(task.id, &Kind::Work).await, 3);
+    const { assert!(3 < voff_engine::DEFAULT_MAX_TURNS) };
+}
+
+/// The same action proposed three times in a row is a loop even when every
+/// proposal was approved: the third is denied without running, and the
+/// reporting lead is asked to recover. This holds for every action, not
+/// only task.complete.
+#[tokio::test]
+async fn identical_actions_are_detected_for_any_action() {
+    let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") => Some(patch("api/value.txt", "value=1")),
+        _ => None,
+    })
+    .await;
+    let task = f.start("api").await;
+    f.drive(task.id).await;
+    f.settle().await;
+    let approvals = f.repo.approvals(f.session).await.unwrap();
+    let mut patches = approvals
+        .iter()
+        .filter(|a| a.task_id == task.id && a.action == "file.patch")
+        .collect::<Vec<_>>();
+    patches.sort_by_key(|a| a.created_at);
+    assert!(patches.len() >= 3, "{}", f.dump().await);
+    assert_eq!(patches[0].decision, ApprovalDecision::ApprovedOnce);
+    assert_eq!(patches[1].decision, ApprovalDecision::ApprovedOnce);
+    assert_eq!(patches[2].decision, ApprovalDecision::Denied);
+    // The third one was never reviewed: it was stopped as a loop.
+    assert_eq!(
+        f.team
+            .task_calls(task.id, &Kind::ActionReview("file.patch".into()))
+            .await,
+        2
+    );
+    let events = f.events().await;
+    assert!(events.iter().any(|e| e.task_id == Some(task.id)
+        && matches!(&e.kind, CanonicalEventKind::WorkRecoveryRequested { reason }
+            if reason.contains("file.patch action was proposed 3 times in a row"))));
+    // And the loop ends.
+    assert_eq!(
+        f.status(task.id).await,
+        TaskStatus::Failed,
+        "{}",
+        f.dump().await
+    );
+    assert!(escalation(&events, task.id).is_some());
+}
+
+/// EXP-7 (re-plan loop): the Lead resubmitted a rejected plan 146 times. A
+/// plan that cannot be accepted now says that re-planning is impossible, a
+/// reworded resubmission counts as a repeat and pauses the task for its
+/// reviewer, and the loop ends with an escalation after a few turns.
+#[tokio::test]
+async fn exp7_lead_stops_resubmitting_a_plan_when_replanning_is_impossible() {
+    let f = fixture(
+        Options {
+            max_delegation_depth: Some(0),
+            ..Options::default()
+        },
+        |c| match (&c.kind, c.agent) {
+            (Kind::Work, "Lead") => {
+                let mut plan = phase_one_plan();
+                plan["shared_contract"] = format!("Contract, wording {}.", c.nth).into();
+                Some(call("task.delegate", plan))
+            }
+            _ => None,
+        },
+    )
+    .await;
+    let root = f.start("Build the app").await;
+    f.drive(root.id).await;
+    f.settle().await;
+    let events = f.events().await;
+    let feedback = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            CanonicalEventKind::ProviderWarning(text)
+                if e.task_id == Some(root.id) && text.contains("task.delegate plan") =>
+            {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    // The first rejection already says re-planning cannot succeed.
+    assert!(
+        feedback[0].contains("Re-planning is not possible")
+            && feedback[0].contains("do not submit another plan"),
+        "{}",
+        feedback[0]
+    );
+    // The reworded second plan is recognised as a repeat.
+    assert!(feedback[1].contains("rejected this task.delegate plan again"));
+    assert!(events.iter().any(|e| e.task_id == Some(root.id)
+        && matches!(&e.kind, CanonicalEventKind::WorkRecoveryRequested { reason }
+            if reason.contains("task.delegate proposal was rejected more than once"))));
+    assert_eq!(
+        f.status(root.id).await,
+        TaskStatus::Failed,
+        "{}",
+        f.dump().await
+    );
+    assert!(escalation(&events, root.id).is_some());
+    let turns = f.team.task_calls(root.id, &Kind::Work).await;
+    assert!(turns <= 8, "{turns} Lead turns");
+    assert!(f.children(root.id).await.is_empty());
 }
