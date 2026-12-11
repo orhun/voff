@@ -1,12 +1,23 @@
 //! Bounded, cancellation-aware orchestration engine.
+mod budget;
 mod coordination;
 mod integrated;
+mod loops;
+mod supervisor;
+pub use budget::{
+    DEFAULT_MAX_REPAIRS, DEFAULT_MAX_TURNS, REPAIR_BUDGET_PREFIX, TURN_BUDGET_PREFIX,
+};
+pub use coordination::{
+    CHILD_COMPLETED_PREFIX, DEPENDENCY_FAILED_PREFIX, INTERRUPTED_REVIEW_PREFIX,
+};
+pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
+pub use supervisor::DEFAULT_HEARTBEAT_PERIOD;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -93,6 +104,20 @@ pub struct Engine<R: Repository> {
     workflow_lock: Mutex<()>,
     automatic_review: bool,
     verified_workflow: bool,
+    /// Longest pause between two background supervisor passes.
+    heartbeat_period: std::time::Duration,
+    /// Pause before a temporarily failed review is attempted again.
+    review_retry_delay: std::time::Duration,
+    /// Signalled on every recorded event so the supervisor reacts at once.
+    activity: tokio::sync::Notify,
+    /// At most one supervisor loop per engine.
+    heartbeat_active: std::sync::atomic::AtomicBool,
+    /// Automatic repairs one task may receive.
+    max_repairs: u32,
+    /// Model turns one task may use.
+    max_turns: u32,
+    /// Consecutive attempts without new evidence before a task escalates.
+    max_stalled_attempts: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -408,7 +433,27 @@ impl<R: Repository + 'static> Engine<R> {
             workflow_lock: Mutex::new(()),
             automatic_review: false,
             verified_workflow: false,
+            heartbeat_period: DEFAULT_HEARTBEAT_PERIOD,
+            review_retry_delay: coordination::DEFAULT_REVIEW_RETRY_DELAY,
+            activity: tokio::sync::Notify::new(),
+            heartbeat_active: std::sync::atomic::AtomicBool::new(false),
+            max_repairs: budget::DEFAULT_MAX_REPAIRS,
+            max_turns: budget::DEFAULT_MAX_TURNS,
+            max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
         }
+    }
+    /// Longest pause between two background supervisor passes. Events wake
+    /// the supervisor sooner.
+    #[must_use]
+    pub fn with_heartbeat_period(mut self, period: std::time::Duration) -> Self {
+        self.heartbeat_period = period;
+        self
+    }
+    /// Pause before a temporarily failed review is attempted again.
+    #[must_use]
+    pub fn with_review_retry_delay(mut self, delay: std::time::Duration) -> Self {
+        self.review_retry_delay = delay;
+        self
     }
     pub fn with_safe_workflow(mut self, root: &Path) -> Result<Self, EngineError> {
         self.workspace = Some(ScopedWorkspace::new(root, 1024 * 1024)?);
@@ -832,14 +877,10 @@ impl<R: Repository + 'static> Engine<R> {
             .into_iter()
             .filter(|id| !tasks.iter().any(|task| task.retry_of == Some(*id)))
             .filter(|id| {
-                tasks.iter().find(|task| task.id == *id).is_none_or(|task| {
-                    task.work.is_none()
-                        || task.parent.is_none_or(|parent| {
-                            tasks
-                                .iter()
-                                .any(|p| p.id == parent && p.status == TaskStatus::Running)
-                        })
-                })
+                tasks
+                    .iter()
+                    .find(|task| task.id == *id)
+                    .is_none_or(|task| parent_allows_scheduling(task, &tasks))
             })
             .take(max_ready)
         {
@@ -936,6 +977,11 @@ impl<R: Repository + 'static> Engine<R> {
         }
         if task.status != TaskStatus::Ready {
             return Err(EngineError::NotRunnable(task.status));
+        }
+        // A task whose model turns are spent fails and is escalated instead
+        // of running again.
+        if Box::pin(self.exhaust_spent_turns(id, &self.repo.events(self.session).await?)).await? {
+            return Ok(());
         }
         let agent = self.repo.agent(task.owner).await?.unwrap_or(AgentProfile {
             id: task.owner,
@@ -1386,21 +1432,13 @@ impl<R: Repository + 'static> Engine<R> {
                         Ok(()) => {}
                         Err(error @ EngineError::InvalidDelegationPlan(_))
                         | Err(error @ EngineError::InvalidToolArguments(_)) => {
-                            let feedback = format!(
-                                "Voff rejected this task.delegate plan: {error}. No tasks were dispatched. Revise the plan to match the tool schema and workflow requirements, then submit a complete valid plan."
-                            );
-                            self.publish_artifact(Artifact {
-                                id: ArtifactId::new(),
-                                producer: id,
-                                kind: "workflow_feedback".into(),
-                                location: "task.delegate".into(),
-                                digest: String::new(),
-                                preview: feedback.clone(),
-                            })
+                            Box::pin(self.reject_work_action(
+                                &task,
+                                "task.delegate",
+                                &call.arguments_json,
+                                &error,
+                            ))
                             .await?;
-                            self.record(Some(id), CanonicalEventKind::ProviderWarning(feedback))
-                                .await?;
-                            self.transition(id, TaskStatus::Ready).await?;
                             return Ok(());
                         }
                         Err(error) => return Err(error),
@@ -1416,48 +1454,16 @@ impl<R: Repository + 'static> Engine<R> {
                         ));
                     }
                     "task.complete" if task.work.is_some() => {
-                        let proposal_digest =
-                            integrated::completion_proposal_digest(&call.arguments_json);
                         if let Err(error) =
                             self.validate_completion(&task, &call.arguments_json).await
                         {
-                            let repeated = self.repo.artifacts().await?.iter().any(|artifact| {
-                                artifact.producer == id
-                                    && artifact.kind == "workflow_feedback"
-                                    && artifact.location == "task.complete"
-                                    && artifact.digest == proposal_digest
-                            });
-                            let feedback = if repeated {
-                                format!(
-                                    "Voff rejected this task.complete proposal again: {error}. This proposal is identical to the previously rejected completion, so Voff will not automatically retry it. A recovery request has been sent to the parent Team Lead; revise the evidence or task plan before submitting completion again."
-                                )
-                            } else {
-                                format!(
-                                    "Voff rejected this task.complete proposal: {error}. No completion was recorded. Correct the specific evidence issue above and submit a revised proposal."
-                                )
-                            };
-                            self.publish_artifact(Artifact {
-                                id: ArtifactId::new(),
-                                producer: id,
-                                kind: "workflow_feedback".into(),
-                                location: "task.complete".into(),
-                                digest: proposal_digest,
-                                preview: feedback.clone(),
-                            })
+                            Box::pin(self.reject_work_action(
+                                &task,
+                                "task.complete",
+                                &call.arguments_json,
+                                &error,
+                            ))
                             .await?;
-                            self.record(Some(id), CanonicalEventKind::ProviderWarning(feedback))
-                                .await?;
-                            if repeated {
-                                self.pause_for_loop_recovery(
-                                    id,
-                                    format!(
-                                        "The same task.complete proposal was rejected more than once: {error}. Review the evidence scope and provide a different completion proposal or recovery plan."
-                                    ),
-                                )
-                                .await?;
-                            } else {
-                                self.transition(id, TaskStatus::Ready).await?;
-                            }
                             return Ok(());
                         }
                         side_effects += 1;
@@ -2777,6 +2783,11 @@ impl<R: Repository + 'static> Engine<R> {
         Ok((!lines.is_empty()).then(|| lines.join("\n")))
     }
 
+    /// Propagate prerequisite failures to dependents, and undo that once the
+    /// prerequisite can complete again. A Blocked prerequisite never fails
+    /// its dependents: they keep waiting in Queued. A dependent failed here
+    /// records a recovery request, so it is visibly recoverable, and returns
+    /// to Queued when its prerequisite recovers (for example after a retry).
     async fn reconcile_dependency_failures(&self) -> Result<(), EngineError> {
         let session_tasks = self.session_task_ids().await?;
         let tasks = self
@@ -2786,16 +2797,7 @@ impl<R: Repository + 'static> Engine<R> {
             .into_iter()
             .filter(|task| session_tasks.contains(&task.id))
             .collect::<Vec<_>>();
-        let by_id = tasks
-            .iter()
-            .map(|task| {
-                (
-                    task.id,
-                    latest_attempt(&tasks, task.id).map_or(task.status, |latest| latest.status),
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        for dependency in self
+        let dependencies = self
             .repo
             .dependencies()
             .await?
@@ -2804,24 +2806,41 @@ impl<R: Repository + 'static> Engine<R> {
                 session_tasks.contains(&dependency.task_id)
                     && session_tasks.contains(&dependency.depends_on)
             })
-        {
-            if by_id.get(&dependency.task_id) == Some(&TaskStatus::Queued)
-                && matches!(
-                    by_id.get(&dependency.depends_on),
-                    Some(TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Blocked)
-                )
+            .collect::<Vec<_>>();
+        let events = self.repo.events(self.session).await?;
+        for task in tasks.iter().filter(|task| {
+            coordination::resumable_dependency_failure(task, &tasks, &dependencies, &events)
+        }) {
+            self.transition(task.id, TaskStatus::Queued).await?;
+        }
+        let mut failed = HashSet::new();
+        for dependency in &dependencies {
+            let (Some(dependent), Some(prerequisite)) = (
+                latest_attempt(&tasks, dependency.task_id),
+                latest_attempt(&tasks, dependency.depends_on),
+            ) else {
+                continue;
+            };
+            if dependent.status != TaskStatus::Queued
+                || failed.contains(&dependent.id)
+                || !coordination::fails_dependents(prerequisite, &tasks, &events)
             {
-                self.record(
-                    Some(dependency.task_id),
-                    CanonicalEventKind::ProviderFailed(format!(
-                        "dependency {} did not complete successfully",
-                        dependency.depends_on
-                    )),
-                )
-                .await?;
-                self.transition(dependency.task_id, TaskStatus::Failed)
-                    .await?;
+                continue;
             }
+            failed.insert(dependent.id);
+            self.record(
+                Some(dependent.id),
+                CanonicalEventKind::WorkRecoveryRequested {
+                    reason: format!(
+                        "{}: prerequisite {} ended {:?} without success; this task waits again once it is retried or re-planned",
+                        coordination::DEPENDENCY_FAILED_PREFIX,
+                        prerequisite.id,
+                        prerequisite.status
+                    ),
+                },
+            )
+            .await?;
+            self.transition(dependent.id, TaskStatus::Failed).await?;
         }
         Ok(())
     }
@@ -2842,6 +2861,22 @@ impl<R: Repository + 'static> Engine<R> {
             .filter(|parent| tasks.iter().any(|task| task.parent == Some(parent.id)))
             .cloned()
             .collect::<Vec<_>>();
+        let dependencies = self.repo.dependencies().await?;
+        let events = self.repo.events(self.session).await?;
+        // A child under automatic recovery is still active. A queued child
+        // whose prerequisite can no longer complete keeps waiting, but its
+        // parent must not wait for it.
+        let unsuccessful = |child: &Task| {
+            coordination::settled_unsuccessfully(child, &tasks, &events)
+                || child.status == TaskStatus::Queued
+                    && dependencies
+                        .iter()
+                        .filter(|dependency| dependency.task_id == child.id)
+                        .filter_map(|dependency| latest_attempt(&tasks, dependency.depends_on))
+                        .any(|prerequisite| {
+                            coordination::settled_unsuccessfully(prerequisite, &tasks, &events)
+                        })
+        };
         for parent in parents {
             let children = tasks
                 .iter()
@@ -2852,20 +2887,12 @@ impl<R: Repository + 'static> Engine<R> {
                         .any(|candidate| candidate.retry_of == Some(task.id))
                 })
                 .collect::<Vec<_>>();
-            if children.iter().any(|child| {
-                matches!(
-                    child.status,
-                    TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Blocked
-                )
-            }) {
+            if children.iter().any(|child| unsuccessful(child)) {
                 let reason = format!(
                     "delegated tasks unsuccessful: {}",
                     children
                         .iter()
-                        .filter(|child| matches!(
-                            child.status,
-                            TaskStatus::Failed | TaskStatus::Blocked | TaskStatus::Cancelled
-                        ))
+                        .filter(|child| unsuccessful(child))
                         .map(|child| format!("{} ({:?})", child.id, child.status))
                         .collect::<Vec<_>>()
                         .join(", ")
@@ -3136,10 +3163,20 @@ impl<R: Repository + 'static> Engine<R> {
         max_parallel: usize,
     ) -> Result<Vec<TaskId>, EngineError> {
         let _workflow_guard = self.workflow_lock.lock().await;
+        self.drive_until_idle(max_parallel).await
+    }
+    /// Drain ready work and coordinator decisions until nothing changes. The
+    /// caller holds the workflow lock.
+    async fn drive_until_idle(
+        self: &Arc<Self>,
+        max_parallel: usize,
+    ) -> Result<Vec<TaskId>, EngineError> {
         let mut all = Vec::new();
+        Box::pin(self.wake_blocked_parents()).await?;
         self.coordinate_pending().await?;
         loop {
             let wave = self.run_ready_bounded(max_parallel).await?;
+            Box::pin(self.wake_blocked_parents()).await?;
             self.coordinate_pending().await?;
             self.reconcile_dependency_failures().await?;
             self.finalize_parent_tasks().await?;
@@ -3276,6 +3313,7 @@ impl<R: Repository + 'static> Engine<R> {
             .repo
             .transition_task_with_event(id, to, event.clone())
             .await?;
+        self.activity.notify_one();
         self.events
             .send(EngineEvent::Canonical(event))
             .await
@@ -3295,6 +3333,7 @@ impl<R: Repository + 'static> Engine<R> {
             CanonicalEventKind::TaskCreated => "task_created",
             CanonicalEventKind::TaskDelegated { .. } => "task_delegated",
             CanonicalEventKind::ProviderStarted => "provider_started",
+            CanonicalEventKind::Escalated { .. } => "escalated",
             CanonicalEventKind::ProviderCompleted => "provider_completed",
             CanonicalEventKind::ProviderFailed(_) => "request_or_task_failed",
             CanonicalEventKind::ProviderWarning(_) => "provider_warning",
@@ -3322,11 +3361,25 @@ impl<R: Repository + 'static> Engine<R> {
             kind,
         };
         self.repo.append_event(event.clone()).await?;
+        self.activity.notify_one();
         self.events
             .send(EngineEvent::Canonical(event))
             .await
             .map_err(|_| EngineError::ChannelClosed)
     }
+}
+/// Whether the scheduler may start this task given its parent's state:
+/// verified child work runs only while its parent coordinates it.
+/// Delegated work runs while its parent waits for it: Running, or Blocked
+/// (a Blocked parent is waiting for recovery, and its remaining or retried
+/// children are what can make that recovery possible).
+fn parent_allows_scheduling(task: &Task, tasks: &[Task]) -> bool {
+    task.work.is_none()
+        || task.parent.is_none_or(|parent| {
+            tasks.iter().any(|p| {
+                p.id == parent && matches!(p.status, TaskStatus::Running | TaskStatus::Blocked)
+            })
+        })
 }
 fn latest_attempt(tasks: &[Task], id: TaskId) -> Option<&Task> {
     let mut task = tasks.iter().find(|task| task.id == id)?;

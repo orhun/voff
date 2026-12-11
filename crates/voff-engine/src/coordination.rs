@@ -6,7 +6,9 @@ use voff_prompts::{
     workflow::{self as prompts, REVIEW_POLICY},
 };
 const REVIEW_TIMEOUT_SECONDS: u64 = 300;
-const REVIEW_RETRY_DELAY_SECONDS: i64 = 30;
+/// Default pause before a temporarily failed review is attempted again.
+pub(super) const DEFAULT_REVIEW_RETRY_DELAY: std::time::Duration =
+    std::time::Duration::from_secs(30);
 const MAX_PARALLEL_REVIEWS: usize = 4;
 const TEMPORARY_REVIEW_PREFIX: &str = "Reporting-agent review temporarily unavailable";
 
@@ -58,7 +60,303 @@ fn has_approved_verification(approval: &Approval, approvals: &[Approval]) -> boo
     })
 }
 
+/// Recovery reason of a task failed only because a prerequisite failed. It
+/// is never reviewed: the task waits again once that prerequisite recovers.
+pub const DEPENDENCY_FAILED_PREFIX: &str = "dependency failed";
+
+/// Whether the task's current failure came from a failed prerequisite:
+/// reconciliation records the dependency reason right before the
+/// transition to Failed, so a later failure of another kind does not match.
+pub(super) fn failed_by_dependency(task: TaskId, events: &[CanonicalEvent]) -> bool {
+    let mut relevant = events.iter().rev().filter(|event| {
+        event.task_id == Some(task)
+            && matches!(
+                event.kind,
+                CanonicalEventKind::WorkRecoveryRequested { .. }
+                    | CanonicalEventKind::TaskTransition { .. }
+            )
+    });
+    matches!(
+        (relevant.next().map(|e| &e.kind), relevant.next().map(|e| &e.kind)),
+        (
+            Some(CanonicalEventKind::TaskTransition {
+                to: TaskStatus::Failed,
+                ..
+            }),
+            Some(CanonicalEventKind::WorkRecoveryRequested { reason })
+        ) if reason.starts_with(DEPENDENCY_FAILED_PREFIX)
+    )
+}
+
+/// Whether the task ended without success and no automatic recovery is
+/// left for it. A Blocked or Failed task under recovery is still active.
+pub(super) fn settled_unsuccessfully(
+    task: &Task,
+    tasks: &[Task],
+    events: &[CanonicalEvent],
+) -> bool {
+    match task.status {
+        TaskStatus::Cancelled => true,
+        TaskStatus::Failed | TaskStatus::Blocked => !recovery_pending(task, tasks, events),
+        _ => false,
+    }
+}
+
+/// Whether a prerequisite's failure must fail its dependents. A Blocked
+/// prerequisite never does: it may still be recovered, re-planned or
+/// retried, so its dependents keep waiting.
+pub(super) fn fails_dependents(
+    prerequisite: &Task,
+    tasks: &[Task],
+    events: &[CanonicalEvent],
+) -> bool {
+    matches!(
+        prerequisite.status,
+        TaskStatus::Failed | TaskStatus::Cancelled
+    ) && settled_unsuccessfully(prerequisite, tasks, events)
+}
+
+/// Whether a task failed by its dependency can wait again: every
+/// prerequisite's latest attempt can still complete, and its parent still
+/// coordinates work.
+pub(super) fn resumable_dependency_failure(
+    task: &Task,
+    tasks: &[Task],
+    dependencies: &[TaskDependency],
+    events: &[CanonicalEvent],
+) -> bool {
+    task.status == TaskStatus::Failed
+        && failed_by_dependency(task.id, events)
+        && !tasks.iter().any(|retry| retry.retry_of == Some(task.id))
+        && !budget::escalated(task.id, events)
+        && task.parent.is_none_or(|parent| {
+            tasks
+                .iter()
+                .any(|p| p.id == parent && !p.status.is_terminal())
+        })
+        && dependencies
+            .iter()
+            .filter(|dependency| dependency.task_id == task.id)
+            .all(|dependency| {
+                latest_attempt(tasks, dependency.depends_on)
+                    .is_some_and(|prerequisite| !fails_dependents(prerequisite, tasks, events))
+            })
+}
+
+/// The recovery review that answers the task's latest recovery request: the
+/// newest recovery review after both its latest repair and its latest
+/// request. A review that answered an earlier request never authorizes a
+/// later repair, so every repair has a review of its own.
+pub(super) fn current_recovery_review(
+    task: TaskId,
+    events: &[CanonicalEvent],
+) -> Option<&CanonicalEvent> {
+    let own = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event.task_id == Some(task));
+    let since = own
+        .clone()
+        .filter(|(_, event)| {
+            matches!(
+                event.kind,
+                CanonicalEventKind::WorkRetrying { .. }
+                    | CanonicalEventKind::WorkRecoveryRequested { .. }
+            )
+        })
+        .map(|(index, _)| index)
+        .max();
+    own.filter(|(index, _)| since.is_none_or(|since| *index > since))
+        .filter(|(_, event)| {
+            matches!(
+                event.kind,
+                CanonicalEventKind::LeadReviewStarted {
+                    approval_id: None,
+                    ..
+                } | CanonicalEventKind::LeadReviewFinished {
+                    approval_id: None,
+                    ..
+                }
+            )
+        })
+        .map(|(_, event)| event)
+        .next_back()
+}
+
+/// Whether `coordinate_pending` will still review or repair this Blocked or
+/// Failed task. It mirrors the recovery loop, so the supervisor keeps running
+/// exactly while an automatic recovery can still happen.
+pub(super) fn recovery_pending(task: &Task, tasks: &[Task], events: &[CanonicalEvent]) -> bool {
+    if !matches!(task.status, TaskStatus::Blocked | TaskStatus::Failed)
+        || tasks
+            .iter()
+            .any(|candidate| candidate.retry_of == Some(task.id))
+        || budget::escalated(task.id, events)
+    {
+        return false;
+    }
+    let own = events
+        .iter()
+        .filter(|event| event.task_id == Some(task.id))
+        .collect::<Vec<_>>();
+    if own
+        .iter()
+        .any(|event| matches!(event.kind, CanonicalEventKind::TaskCancelled))
+    {
+        return false;
+    }
+    let cycle_started = own
+        .iter()
+        .filter(|event| matches!(event.kind, CanonicalEventKind::WorkRetrying { .. }))
+        .map(|event| event.created_at)
+        .max();
+    let in_cycle =
+        |event: &&&CanonicalEvent| cycle_started.is_none_or(|started| event.created_at > started);
+    let revision = own
+        .iter()
+        .filter(in_cycle)
+        .any(|event| matches!(event.kind, CanonicalEventKind::RevisionRequested { .. }));
+    let failure = own
+        .iter()
+        .filter(in_cycle)
+        .any(|event| matches!(event.kind, CanonicalEventKind::WorkRecoveryRequested { .. }));
+    // The coordinator waits for active children before deciding; their own
+    // progress is what the supervisor watches meanwhile.
+    if !(revision || failure) || !children_have_settled_attempts(task.id, tasks) {
+        return false;
+    }
+    // Resumed by dependency reconciliation, never by a review.
+    if !revision && failed_by_dependency(task.id, events) {
+        return false;
+    }
+    if revision {
+        return true;
+    }
+    match current_recovery_review(task.id, events).map(|event| &event.kind) {
+        Some(CanonicalEventKind::LeadReviewFinished {
+            approved: false,
+            reason,
+            ..
+        }) => reason.starts_with(TEMPORARY_REVIEW_PREFIX),
+        _ => true,
+    }
+}
+
+/// Reason given to a proposal whose review was interrupted by a restart.
+const INTERRUPTED_REVIEW_REASON: &str = "Interrupted review; proposal denied without execution. Re-run the task to obtain a fresh review.";
+
+/// Whether this approval was denied only because its review was interrupted:
+/// nobody judged it, so proposing it again is not a repeat of a rejection.
+fn denied_by_interruption(approval: ApprovalId, events: &[CanonicalEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            CanonicalEventKind::LeadReviewFinished {
+                approval_id: Some(id),
+                approved: false,
+                reason,
+                ..
+            } if *id == approval && reason == INTERRUPTED_REVIEW_REASON
+        )
+    })
+}
+
+/// Prefix of the recovery request recorded after an interrupted review.
+pub const INTERRUPTED_REVIEW_PREFIX: &str = "interrupted review";
+
+/// Prefix of the recovery request that wakes a Blocked parent once one of
+/// its children completed after the parent's last recovery decision.
+pub const CHILD_COMPLETED_PREFIX: &str = "child completed";
+
+/// The child that completed after this Blocked parent's last recovery
+/// decision, when the parent has no recovery under way: its situation
+/// changed, so it deserves a fresh review instead of staying Blocked until
+/// the user acts.
+pub(super) fn child_completed_since_decision<'a>(
+    parent: &Task,
+    tasks: &'a [Task],
+    events: &[CanonicalEvent],
+) -> Option<&'a Task> {
+    if parent.status != TaskStatus::Blocked
+        || tasks.iter().any(|retry| retry.retry_of == Some(parent.id))
+        || budget::escalated(parent.id, events)
+        || recovery_pending(parent, tasks, events)
+    {
+        return None;
+    }
+    let decided = events.iter().rposition(|event| {
+        event.task_id == Some(parent.id)
+            && matches!(
+                event.kind,
+                CanonicalEventKind::WorkRecoveryRequested { .. }
+                    | CanonicalEventKind::LeadReviewFinished {
+                        approval_id: None,
+                        ..
+                    }
+                    | CanonicalEventKind::WorkRetrying { .. }
+                    | CanonicalEventKind::TaskCancelled
+            )
+    })?;
+    if matches!(events[decided].kind, CanonicalEventKind::TaskCancelled) {
+        return None;
+    }
+    events[decided + 1..].iter().find_map(|event| {
+        let CanonicalEventKind::TaskTransition {
+            to: TaskStatus::Completed,
+            ..
+        } = event.kind
+        else {
+            return None;
+        };
+        tasks.iter().find(|child| {
+            Some(child.id) == event.task_id
+                && child.parent == Some(parent.id)
+                && child.status == TaskStatus::Completed
+        })
+    })
+}
+
 impl<R: Repository + 'static> Engine<R> {
+    /// Ask for a fresh recovery review of every Blocked parent whose children
+    /// completed work since its last recovery decision.
+    pub(super) async fn wake_blocked_parents(&self) -> Result<(), EngineError> {
+        if !self.automatic_review {
+            return Ok(());
+        }
+        let session_tasks = self.session_task_ids().await?;
+        let tasks = self
+            .repo
+            .tasks()
+            .await?
+            .into_iter()
+            .filter(|task| session_tasks.contains(&task.id))
+            .collect::<Vec<_>>();
+        let events = self.repo.events(self.session).await?;
+        for parent in &tasks {
+            let Some(child) = child_completed_since_decision(parent, &tasks, &events) else {
+                continue;
+            };
+            let reason = format!(
+                "{CHILD_COMPLETED_PREFIX}: \"{}\" completed after this task's last recovery decision. Review whether the task can now continue.",
+                child.objective.lines().next().unwrap_or_default()
+            );
+            Box::pin(self.record(
+                Some(parent.id),
+                CanonicalEventKind::WorkRecoveryRequested { reason },
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+impl<R: Repository + 'static> Engine<R> {
+    fn review_retry_elapsed(&self, at: chrono::DateTime<chrono::Utc>) -> bool {
+        (chrono::Utc::now() - at)
+            .to_std()
+            .is_ok_and(|elapsed| elapsed >= self.review_retry_delay)
+    }
+
     async fn reporting_reviewer(&self, task: &Task) -> Result<AgentId, EngineError> {
         if let Some(parent) = task.parent {
             Ok(self
@@ -116,6 +414,25 @@ impl<R: Repository + 'static> Engine<R> {
                     ),
                 )
                 .await?;
+                // A repeat is a loop, not the end of the task: the reporting
+                // lead decides the next step, within the task's budgets.
+                if self.automatic_review {
+                    Box::pin(self.record(
+                        Some(task.id),
+                        CanonicalEventKind::WorkRecoveryRequested {
+                            reason: format!(
+                                "The {} proposal repeats an unchanged denied action. Nothing was executed. Choose a different next step, complete from the existing evidence, or report a blocker.",
+                                approval.action
+                            ),
+                        },
+                    ))
+                    .await?;
+                }
+                continue;
+            }
+            // Any action, not only completions: the same proposal over and
+            // over is a loop even when each one was approved.
+            if Box::pin(self.stop_repeated_action(&task, &approval, &approvals)).await? {
                 continue;
             }
             if has_approved_verification(&approval, &approvals) {
@@ -167,8 +484,7 @@ impl<R: Repository + 'static> Engine<R> {
                     &event.kind,
                     CanonicalEventKind::LeadReviewFinished { reason, .. }
                         if reason.starts_with(TEMPORARY_REVIEW_PREFIX)
-                            && (chrono::Utc::now() - event.created_at).num_seconds()
-                                < REVIEW_RETRY_DELAY_SECONDS
+                            && !self.review_retry_elapsed(event.created_at)
                 )
             });
             if retry_later {
@@ -193,7 +509,7 @@ impl<R: Repository + 'static> Engine<R> {
                     reviewer,
                     Verdict {
                         approve: false,
-                        reason: "Interrupted review; proposal denied without execution. Re-run the task to obtain a fresh review.".into(),
+                        reason: INTERRUPTED_REVIEW_REASON.into(),
                         reassign_to: None,
                         owned_paths: None,
                         validated: false,
@@ -285,6 +601,24 @@ impl<R: Repository + 'static> Engine<R> {
                     },
                 )
                 .await?;
+                // An interrupted review decided nothing: the proposal stays
+                // denied, and the task goes to a fresh recovery review
+                // instead of staying Blocked with nothing left to resume it.
+                if !verdict.approve
+                    && !verdict.validated
+                    && verdict.reason == INTERRUPTED_REVIEW_REASON
+                {
+                    Box::pin(self.record(
+                        Some(task.id),
+                        CanonicalEventKind::WorkRecoveryRequested {
+                            reason: format!(
+                                "{INTERRUPTED_REVIEW_PREFIX}: the {} review stopped before it decided (for example because Voff was restarted); the proposal was denied without execution. Review the task again so it can resume.",
+                                approval.action
+                            ),
+                        },
+                    ))
+                    .await?;
+                }
                 if !verdict.approve
                     && verdict.validated
                     && matches!(
@@ -333,6 +667,14 @@ impl<R: Repository + 'static> Engine<R> {
             if tasks
                 .iter()
                 .any(|candidate| candidate.retry_of == Some(task.id))
+                || budget::escalated(task.id, &events)
+            {
+                continue;
+            }
+            // A blocked task whose turns are spent can never run again: it
+            // fails and escalates like one that hits the cap when it starts.
+            if task.status == TaskStatus::Blocked
+                && Box::pin(self.exhaust_spent_turns(task.id, &events)).await?
             {
                 continue;
             }
@@ -363,6 +705,9 @@ impl<R: Repository + 'static> Engine<R> {
                 if !children_have_settled_attempts(task.id, &tasks) {
                     continue;
                 }
+                if Box::pin(self.exhaust_spent_budgets(task, &events)).await? {
+                    continue;
+                }
                 let guidance = format!("{}{feedback}", prompts::REJECTED_PROPOSAL_RETRY_PREFIX);
                 self.schedule_repair(task, &guidance, None, None).await?;
                 continue;
@@ -370,26 +715,19 @@ impl<R: Repository + 'static> Engine<R> {
             let Some(failure) = failure else {
                 continue;
             };
+            // Reconciliation resumes it once its prerequisite recovers; a
+            // review could not fix the prerequisite from here.
+            if failed_by_dependency(task.id, &events) {
+                continue;
+            }
             if !children_have_settled_attempts(task.id, &tasks) {
                 continue;
             }
-            let last_recovery_review = events
-                .iter()
-                .filter(|event| {
-                    event.task_id == Some(task.id)
-                        && cycle_started.is_none_or(|started| event.created_at > started)
-                        && matches!(
-                            event.kind,
-                            CanonicalEventKind::LeadReviewStarted {
-                                approval_id: None,
-                                ..
-                            } | CanonicalEventKind::LeadReviewFinished {
-                                approval_id: None,
-                                ..
-                            }
-                        )
-                })
-                .max_by_key(|event| event.created_at);
+            // No review is spent on a repair that could not be scheduled.
+            if Box::pin(self.exhaust_spent_budgets(task, &events)).await? {
+                continue;
+            }
+            let last_recovery_review = current_recovery_review(task.id, &events);
             if let Some(event) = last_recovery_review {
                 match &event.kind {
                     CanonicalEventKind::LeadReviewFinished {
@@ -397,9 +735,9 @@ impl<R: Repository + 'static> Engine<R> {
                         reason,
                         ..
                     } => {
-                        // Older persisted sessions recorded approval before
-                        // scheduling the in-place recovery. Finish that action
-                        // after restart rather than leaving the task stranded.
+                        // The approval is recorded before the repair is
+                        // scheduled; if the process stopped in between, finish
+                        // that reviewed repair rather than stranding the task.
                         self.schedule_repair(task, reason, None, None).await?;
                         continue;
                     }
@@ -416,8 +754,7 @@ impl<R: Repository + 'static> Engine<R> {
                     &event.kind,
                     CanonicalEventKind::LeadReviewFinished { reason, .. }
                         if reason.starts_with(TEMPORARY_REVIEW_PREFIX)
-                            && (chrono::Utc::now() - event.created_at).num_seconds()
-                                < REVIEW_RETRY_DELAY_SECONDS
+                            && !self.review_retry_elapsed(event.created_at)
                 )
             }) {
                 continue;
@@ -615,18 +952,21 @@ impl<R: Repository + 'static> Engine<R> {
                 .await?;
                 continue;
             }
-            self.schedule_repair(task, &verdict.reason, reassignment, owned_paths)
-                .await?;
+            // Record the approval first: it answers this request, so it
+            // must not land inside the repaired attempt where it would
+            // later pass for the review of a different blocker.
             self.record(
                 Some(task.id),
                 CanonicalEventKind::LeadReviewFinished {
                     lead: reviewer,
                     approval_id: None,
                     approved: true,
-                    reason: verdict.reason,
+                    reason: verdict.reason.clone(),
                 },
             )
             .await?;
+            self.schedule_repair(task, &verdict.reason, reassignment, owned_paths)
+                .await?;
         }
         Ok(())
     }
@@ -641,6 +981,10 @@ impl<R: Repository + 'static> Engine<R> {
             return Err(EngineError::TaskNotFound);
         };
         if current.status != TaskStatus::Blocked || approval.action != "task.complete" {
+            return Ok(());
+        }
+        let events = self.repo.events(self.session).await?;
+        if Box::pin(self.exhaust_spent_budgets(&current, &events)).await? {
             return Ok(());
         }
         self.publish_artifact(Artifact {
@@ -813,6 +1157,7 @@ impl<R: Repository + 'static> Engine<R> {
                 candidate.task_id == id
                     && candidate.action == approval.action
                     && candidate.decision == ApprovalDecision::Denied
+                    && !denied_by_interruption(candidate.id, &events)
             }) {
                 if arguments(&denied.reason)? == proposed {
                     // New artifacts can only reopen an identical action when
