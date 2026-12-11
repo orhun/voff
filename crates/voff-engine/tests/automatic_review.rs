@@ -965,7 +965,9 @@ async fn interrupted_review_fails_closed_after_sqlite_reopen() {
     repo.save_agent(lead.clone()).await.unwrap();
     let session = SessionId::new();
     let provider = Arc::new(Script {
-        responses: Mutex::new(vec![patch()].into()),
+        // The reopened session sends the task to one recovery review, which
+        // the reviewer rejects here.
+        responses: Mutex::new(vec![patch(), verdict(false)].into()),
         requests: Mutex::new(vec![]),
         hold_review: AtomicBool::new(false),
         review_started: Notify::new(),
@@ -1008,8 +1010,22 @@ async fn interrupted_review_fails_closed_after_sqlite_reopen() {
         repo.approvals(session).await.unwrap()[0].decision,
         ApprovalDecision::Denied
     );
-    assert_eq!(provider.requests.lock().await.len(), 1);
+    // The interrupted review is never replayed: the proposal stays denied
+    // and nothing was written. Instead of leaving the task Blocked with
+    // nothing to resume it, Voff asks for a fresh recovery review.
+    assert_eq!(provider.requests.lock().await.len(), 2);
     assert!(!dir.path().join("backend").exists());
+    assert!(
+        repo.events(session)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| matches!(
+                &event.kind,
+                CanonicalEventKind::WorkRecoveryRequested { reason }
+                    if reason.starts_with(voff_engine::INTERRUPTED_REVIEW_PREFIX)
+            ))
+    );
 }
 
 #[tokio::test]
