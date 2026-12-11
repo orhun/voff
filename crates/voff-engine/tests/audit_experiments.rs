@@ -251,3 +251,141 @@ fn budgets_default_to_three_repairs_and_forty_turns() {
     assert_eq!(voff_engine::DEFAULT_MAX_REPAIRS, 3);
     assert_eq!(voff_engine::DEFAULT_MAX_TURNS, 40);
 }
+
+fn provider_exhausted() -> Response {
+    Err(voff_provider::ProviderError {
+        kind: voff_provider::ProviderErrorKind::Authentication,
+        message: "provider login expired".into(),
+        retryable: false,
+    })
+}
+
+/// EXP-7 (Blocked): an implementation that blocked used to fail its
+/// integration at once, which also blocked the parent, so the
+/// implementation's own repair could never run. Here the implementation's
+/// recovery review fails temporarily, so it stays Blocked for a while: the
+/// integration waits in Queued, the parent keeps coordinating, and once the
+/// review succeeds the implementation is repaired, the integration runs and
+/// the plan completes without user action.
+#[tokio::test]
+async fn exp7_integration_waits_for_a_blocked_implementation() {
+    let f = fixture(
+        Options {
+            review_retry_delay: Duration::from_millis(200),
+            heartbeat_period: Some(Duration::from_millis(50)),
+            ..Options::default()
+        },
+        |c| match (&c.kind, c.agent) {
+            (Kind::Work, "Api") if c.nth == 0 => Some(blocked("The api directory is missing.")),
+            (Kind::RecoveryReview, _) if objective(c.task) == "api" && c.nth == 0 => {
+                Some(invalid_review())
+            }
+            _ => None,
+        },
+    )
+    .await;
+    let root = f.start("Build the app").await;
+    f.drive(root.id).await;
+    let api = f.child(root.id, "api").await;
+    let integration = f.child(root.id, "integrate").await;
+    assert_eq!(api.status, TaskStatus::Blocked, "{}", f.dump().await);
+    assert_eq!(integration.status, TaskStatus::Queued, "{}", f.dump().await);
+    assert_eq!(
+        f.status(root.id).await,
+        TaskStatus::Running,
+        "{}",
+        f.dump().await
+    );
+
+    let cancel = CancellationToken::new();
+    let heartbeat = f.engine.spawn_heartbeat(3, cancel.clone()).unwrap();
+    wait_for(&f, root.id, TaskStatus::Completed, Duration::from_secs(10)).await;
+    cancel.cancel();
+    heartbeat.await.unwrap();
+    let events = f.events().await;
+    assert_eq!(f.status(integration.id).await, TaskStatus::Completed);
+    // The integration never failed on the way.
+    assert_eq!(
+        count(&events, integration.id, |k| matches!(
+            k,
+            CanonicalEventKind::TaskTransition {
+                to: TaskStatus::Failed,
+                ..
+            } | CanonicalEventKind::WorkRecoveryRequested { .. }
+                | CanonicalEventKind::ProviderFailed(_)
+        )),
+        0
+    );
+}
+
+/// EXP-7 (Failed): a dependent failed by a failed prerequisite used to stay
+/// Failed for good, even after the prerequisite was fixed. It now records a
+/// recovery request, is not sent to a pointless review, and runs once the
+/// prerequisite's retry completes.
+#[tokio::test]
+async fn exp7_dependency_failure_is_recoverable() {
+    let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") if objective(c.task) == "first" && c.task.retry_of.is_none() => {
+            Some(provider_exhausted())
+        }
+        (Kind::Work, "Lead") => Some(worker(c)),
+        _ => None,
+    })
+    .await;
+    let first = f.start("first").await;
+    let second = f
+        .engine
+        .create_task(f.lead, "second", vec!["The value is written".into()])
+        .await
+        .unwrap();
+    f.engine.add_dependency(second.id, first.id).await.unwrap();
+    f.drive(first.id).await;
+    f.settle().await;
+    assert_eq!(
+        f.status(first.id).await,
+        TaskStatus::Failed,
+        "{}",
+        f.dump().await
+    );
+    assert_eq!(
+        f.status(second.id).await,
+        TaskStatus::Failed,
+        "{}",
+        f.dump().await
+    );
+    let events = f.events().await;
+    assert!(events.iter().any(|e| e.task_id == Some(second.id)
+        && matches!(&e.kind, CanonicalEventKind::WorkRecoveryRequested { reason }
+            if reason.starts_with(voff_engine::DEPENDENCY_FAILED_PREFIX))));
+    // No review is spent on it: only its prerequisite can fix it.
+    assert_eq!(f.team.task_calls(second.id, &Kind::RecoveryReview).await, 0);
+    assert!(!f.engine.has_background_work().await.unwrap());
+
+    // The user retries the prerequisite; the dependent resumes on its own.
+    let retry = f.engine.retry_task(first.id).await.unwrap();
+    f.drive(retry.id).await;
+    f.settle().await;
+    assert_eq!(
+        f.status(retry.id).await,
+        TaskStatus::Completed,
+        "{}",
+        f.dump().await
+    );
+    assert_eq!(
+        f.status(second.id).await,
+        TaskStatus::Completed,
+        "{}",
+        f.dump().await
+    );
+    let events = f.events().await;
+    assert_eq!(
+        count(&events, second.id, |k| matches!(
+            k,
+            CanonicalEventKind::TaskTransition {
+                from: TaskStatus::Failed,
+                to: TaskStatus::Queued
+            }
+        )),
+        1
+    );
+}

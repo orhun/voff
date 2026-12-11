@@ -301,9 +301,9 @@ pub fn profile(name: &str, tools: &[&str]) -> AgentProfile {
 
 /// The Lead and its three reports.
 pub fn agents(options: &Options) -> Vec<AgentProfile> {
-    // file.patch lets loop tests run on the root task itself, away from
-    // sibling and parent scheduling.
-    let mut lead = profile("Lead", &["task.delegate", "file.patch"]);
+    // Workspace tools let tests run work on the root task itself, away
+    // from sibling and parent scheduling.
+    let mut lead = profile("Lead", &["task.delegate", "file.patch", "process.test"]);
     lead.allowed_targets = vec!["Api".into(), "Ui".into(), "Integrator".into()];
     lead.delegation_limits = Some(TaskLimits {
         max_children: 3,

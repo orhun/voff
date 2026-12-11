@@ -127,8 +127,9 @@ impl<R: Repository + 'static> Engine<R> {
             return Ok(true);
         }
         let events = self.repo.events(self.session).await?;
-        Ok(tasks
-            .iter()
-            .any(|task| coordination::recovery_pending(task, &tasks, &events)))
+        Ok(tasks.iter().any(|task| {
+            coordination::recovery_pending(task, &tasks, &events)
+                || coordination::resumable_dependency_failure(task, &tasks, &dependencies, &events)
+        }))
     }
 }
