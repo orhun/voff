@@ -871,8 +871,9 @@ async fn automatic_repairs_reuse_the_task_and_record_retry_attempts() {
     engine.run_until_idle_bounded(2).await.unwrap();
     assert_eq!(repo.tasks().await.unwrap().len(), 1);
     // Three failed attempts without new evidence: the third escalates
-    // instead of being repaired.
-    assert_eq!(provider.requests.lock().await.len(), 4);
+    // instead of being repaired. Each of the two repairs follows its own
+    // recovery review (attempt, review, attempt, review, attempt).
+    assert_eq!(provider.requests.lock().await.len(), 5);
     assert!(repo.events(session).await.unwrap().iter().any(
         |event| matches!(&event.kind, CanonicalEventKind::Escalated { reason }
                 if reason.starts_with(voff_engine::NO_PROGRESS_PREFIX))

@@ -175,6 +175,61 @@ async fn exp8_repeated_blockers_stop_at_the_repair_budget() {
     assert!(!f.engine.has_background_work().await.unwrap());
 }
 
+/// A repair used to reuse the approval of the previous recovery review: the
+/// approval was recorded after the repair started, so it landed inside the
+/// repaired attempt and every second blocker was repaired without a review.
+/// Every repair must now follow its own approved review, recorded after the
+/// recovery request it answers.
+#[tokio::test]
+async fn every_recovery_is_reviewed() {
+    let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") if c.nth % 2 == 0 => {
+            Some(patch("api/value.txt", &format!("value={}", c.nth)))
+        }
+        (Kind::Work, "Lead") => Some(blocked("The api schema is still unclear.")),
+        _ => None,
+    })
+    .await;
+    let api = f.start("api").await;
+    f.drive(api.id).await;
+    f.settle().await;
+    let events = f.events().await;
+    let own = events
+        .iter()
+        .filter(|event| event.task_id == Some(api.id))
+        .collect::<Vec<_>>();
+    let mut repairs_seen = 0;
+    let mut reviewed = false;
+    for event in &own {
+        match &event.kind {
+            CanonicalEventKind::WorkRecoveryRequested { .. } => reviewed = false,
+            CanonicalEventKind::LeadReviewFinished {
+                approval_id: None,
+                approved: true,
+                ..
+            } => reviewed = true,
+            CanonicalEventKind::WorkRetrying { .. } => {
+                assert!(
+                    reviewed,
+                    "repair {} ran without a review of its own\n{}",
+                    repairs_seen + 1,
+                    f.dump().await
+                );
+                repairs_seen += 1;
+                reviewed = false;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(repairs_seen, 3, "{}", f.dump().await);
+    assert_eq!(
+        f.team.task_calls(api.id, &Kind::RecoveryReview).await,
+        3,
+        "{}",
+        f.dump().await
+    );
+}
+
 /// EXP-3: a reviewer that rejects every revision used to send the worker
 /// back for another revision forever. A rejected revision is no new
 /// evidence, so after three such attempts the task fails and is escalated
