@@ -283,6 +283,25 @@ impl<R: Repository + 'static> Engine<R> {
                     ),
                 )
                 .await?;
+                // A repeat is a loop, not the end of the task: the reporting
+                // lead decides the next step, within the task's budgets.
+                if self.automatic_review {
+                    Box::pin(self.record(
+                        Some(task.id),
+                        CanonicalEventKind::WorkRecoveryRequested {
+                            reason: format!(
+                                "The {} proposal repeats an unchanged denied action. Nothing was executed. Choose a different next step, complete from the existing evidence, or report a blocker.",
+                                approval.action
+                            ),
+                        },
+                    ))
+                    .await?;
+                }
+                continue;
+            }
+            // Any action, not only completions: the same proposal over and
+            // over is a loop even when each one was approved.
+            if Box::pin(self.stop_repeated_action(&task, &approval, &approvals)).await? {
                 continue;
             }
             if has_approved_verification(&approval, &approvals) {
@@ -537,7 +556,7 @@ impl<R: Repository + 'static> Engine<R> {
                 if !children_have_settled_attempts(task.id, &tasks) {
                     continue;
                 }
-                if Box::pin(self.exhaust_spent_repairs(task, &events)).await? {
+                if Box::pin(self.exhaust_spent_budgets(task, &events)).await? {
                     continue;
                 }
                 let guidance = format!("{}{feedback}", prompts::REJECTED_PROPOSAL_RETRY_PREFIX);
@@ -556,7 +575,7 @@ impl<R: Repository + 'static> Engine<R> {
                 continue;
             }
             // No review is spent on a repair that could not be scheduled.
-            if Box::pin(self.exhaust_spent_repairs(task, &events)).await? {
+            if Box::pin(self.exhaust_spent_budgets(task, &events)).await? {
                 continue;
             }
             let last_recovery_review = events
@@ -829,7 +848,7 @@ impl<R: Repository + 'static> Engine<R> {
             return Ok(());
         }
         let events = self.repo.events(self.session).await?;
-        if self.exhaust_spent_repairs(&current, &events).await? {
+        if Box::pin(self.exhaust_spent_budgets(&current, &events)).await? {
             return Ok(());
         }
         self.publish_artifact(Artifact {

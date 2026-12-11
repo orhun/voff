@@ -156,6 +156,7 @@ async fn setup_with_repairs(
             .with_formation_agents(&[lead.clone(), worker])
             .with_automatic_review(true)
             .with_max_repairs(max_repairs)
+            .with_max_stalled_attempts(max_repairs)
             .with_safe_workflow(dir.path())
             .unwrap(),
     );
@@ -508,21 +509,31 @@ async fn rejected_delegated_work_gets_feedback_and_returns_for_review() {
 
 #[tokio::test]
 async fn unchanged_denied_proposal_cannot_be_approved_on_a_retry() {
-    let (engine, repo, provider, dir, session, lead) =
-        setup(vec![patch(), verdict(false), patch()], false).await;
+    // The repeat is stopped without execution and handed to the reporting
+    // lead (the fourth call: a recovery review, which declines here) instead
+    // of leaving the task Blocked with nobody to look at it.
+    let (engine, repo, provider, dir, session, lead) = setup(
+        vec![patch(), verdict(false), patch(), verdict(false)],
+        false,
+    )
+    .await;
     let root = engine.create_task(lead, "Build", vec![]).await.unwrap();
     engine.mark_ready(root.id).await.unwrap();
     engine.run_task_and_schedule(root.id, 2).await.unwrap();
-    assert_eq!(provider.requests.lock().await.len(), 3);
+    assert_eq!(provider.requests.lock().await.len(), 4);
     assert_eq!(repo.tasks().await.unwrap().len(), 1);
     assert!(!dir.path().join("backend").exists());
+    let events = repo.events(session).await.unwrap();
     assert!(
-        repo.events(session)
-            .await
-            .unwrap()
+        events
             .iter()
             .any(|event| matches!(event.kind, CanonicalEventKind::RevisionStopped(_)))
     );
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        CanonicalEventKind::WorkRecoveryRequested { reason }
+            if reason.contains("repeats an unchanged denied action")
+    )));
 }
 
 #[tokio::test]
@@ -536,8 +547,15 @@ async fn unrelated_evidence_cannot_reopen_a_rejected_process_action() {
             "verification":true
         }),
     );
+    // The fourth call is the reporting lead's recovery review of the
+    // stopped repeat; it declines.
     let (engine, repo, provider, _dir, session, lead) = setup(
-        vec![inline_check.clone(), verdict(false), inline_check],
+        vec![
+            inline_check.clone(),
+            verdict(false),
+            inline_check,
+            verdict(false),
+        ],
         false,
     )
     .await;
@@ -580,7 +598,7 @@ async fn unrelated_evidence_cannot_reopen_a_rejected_process_action() {
     assert!(approvals.iter().all(|approval| {
         approval.action != "process.test" || approval.decision == ApprovalDecision::Denied
     }));
-    assert_eq!(provider.requests.lock().await.len(), 3);
+    assert_eq!(provider.requests.lock().await.len(), 4);
     assert!(
         repo.events(session)
             .await
@@ -656,8 +674,10 @@ async fn changed_rejected_revisions_continue_past_three_attempts() {
         serde_json::json!({"path":"app.js","replacement":"working version"}),
     ));
     script.push(verdict(true));
-    // Four rejected revisions need four repairs: more than the default
-    // budget of three, so this run raises it (the budget is configurable).
+    // Four rejected revisions need four repairs, and none of them is new
+    // evidence: more than the default budgets of three repairs and three
+    // attempts without progress, so this run raises both (they are
+    // configurable).
     let (engine, repo, provider, dir, session, lead) = setup_with_repairs(script, false, 5).await;
     let root = engine.create_task(lead, "Build", vec![]).await.unwrap();
     engine.mark_ready(root.id).await.unwrap();
@@ -850,7 +870,13 @@ async fn automatic_repairs_reuse_the_task_and_record_retry_attempts() {
     engine.run_task_and_schedule(task.id, 2).await.unwrap();
     engine.run_until_idle_bounded(2).await.unwrap();
     assert_eq!(repo.tasks().await.unwrap().len(), 1);
-    assert_eq!(provider.requests.lock().await.len(), 5);
+    // Three failed attempts without new evidence: the third escalates
+    // instead of being repaired.
+    assert_eq!(provider.requests.lock().await.len(), 4);
+    assert!(repo.events(session).await.unwrap().iter().any(
+        |event| matches!(&event.kind, CanonicalEventKind::Escalated { reason }
+                if reason.starts_with(voff_engine::NO_PROGRESS_PREFIX))
+    ));
     assert_eq!(
         repo.events(session)
             .await

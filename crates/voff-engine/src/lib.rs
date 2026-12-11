@@ -2,11 +2,13 @@
 mod budget;
 mod coordination;
 mod integrated;
+mod loops;
 mod supervisor;
 pub use budget::{
     DEFAULT_MAX_REPAIRS, DEFAULT_MAX_TURNS, REPAIR_BUDGET_PREFIX, TURN_BUDGET_PREFIX,
 };
 pub use coordination::DEPENDENCY_FAILED_PREFIX;
+pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -112,6 +114,8 @@ pub struct Engine<R: Repository> {
     max_repairs: u32,
     /// Model turns one task may use.
     max_turns: u32,
+    /// Consecutive attempts without new evidence before a task escalates.
+    max_stalled_attempts: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -433,6 +437,7 @@ impl<R: Repository + 'static> Engine<R> {
             heartbeat_active: std::sync::atomic::AtomicBool::new(false),
             max_repairs: budget::DEFAULT_MAX_REPAIRS,
             max_turns: budget::DEFAULT_MAX_TURNS,
+            max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
         }
     }
     /// Longest pause between two background supervisor passes. Events wake
@@ -1425,21 +1430,13 @@ impl<R: Repository + 'static> Engine<R> {
                         Ok(()) => {}
                         Err(error @ EngineError::InvalidDelegationPlan(_))
                         | Err(error @ EngineError::InvalidToolArguments(_)) => {
-                            let feedback = format!(
-                                "Voff rejected this task.delegate plan: {error}. No tasks were dispatched. Revise the plan to match the tool schema and workflow requirements, then submit a complete valid plan."
-                            );
-                            self.publish_artifact(Artifact {
-                                id: ArtifactId::new(),
-                                producer: id,
-                                kind: "workflow_feedback".into(),
-                                location: "task.delegate".into(),
-                                digest: String::new(),
-                                preview: feedback.clone(),
-                            })
+                            Box::pin(self.reject_work_action(
+                                &task,
+                                "task.delegate",
+                                &call.arguments_json,
+                                &error,
+                            ))
                             .await?;
-                            self.record(Some(id), CanonicalEventKind::ProviderWarning(feedback))
-                                .await?;
-                            self.transition(id, TaskStatus::Ready).await?;
                             return Ok(());
                         }
                         Err(error) => return Err(error),
@@ -1455,48 +1452,16 @@ impl<R: Repository + 'static> Engine<R> {
                         ));
                     }
                     "task.complete" if task.work.is_some() => {
-                        let proposal_digest =
-                            integrated::completion_proposal_digest(&call.arguments_json);
                         if let Err(error) =
                             self.validate_completion(&task, &call.arguments_json).await
                         {
-                            let repeated = self.repo.artifacts().await?.iter().any(|artifact| {
-                                artifact.producer == id
-                                    && artifact.kind == "workflow_feedback"
-                                    && artifact.location == "task.complete"
-                                    && artifact.digest == proposal_digest
-                            });
-                            let feedback = if repeated {
-                                format!(
-                                    "Voff rejected this task.complete proposal again: {error}. This proposal is identical to the previously rejected completion, so Voff will not automatically retry it. A recovery request has been sent to the parent Team Lead; revise the evidence or task plan before submitting completion again."
-                                )
-                            } else {
-                                format!(
-                                    "Voff rejected this task.complete proposal: {error}. No completion was recorded. Correct the specific evidence issue above and submit a revised proposal."
-                                )
-                            };
-                            self.publish_artifact(Artifact {
-                                id: ArtifactId::new(),
-                                producer: id,
-                                kind: "workflow_feedback".into(),
-                                location: "task.complete".into(),
-                                digest: proposal_digest,
-                                preview: feedback.clone(),
-                            })
+                            Box::pin(self.reject_work_action(
+                                &task,
+                                "task.complete",
+                                &call.arguments_json,
+                                &error,
+                            ))
                             .await?;
-                            self.record(Some(id), CanonicalEventKind::ProviderWarning(feedback))
-                                .await?;
-                            if repeated {
-                                self.pause_for_loop_recovery(
-                                    id,
-                                    format!(
-                                        "The same task.complete proposal was rejected more than once: {error}. Review the evidence scope and provide a different completion proposal or recovery plan."
-                                    ),
-                                )
-                                .await?;
-                            } else {
-                                self.transition(id, TaskStatus::Ready).await?;
-                            }
                             return Ok(());
                         }
                         side_effects += 1;
