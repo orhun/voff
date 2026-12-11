@@ -242,6 +242,28 @@ pub(super) fn recovery_pending(task: &Task, tasks: &[Task], events: &[CanonicalE
     }
 }
 
+/// Reason given to a proposal whose review was interrupted by a restart.
+const INTERRUPTED_REVIEW_REASON: &str = "Interrupted review; proposal denied without execution. Re-run the task to obtain a fresh review.";
+
+/// Whether this approval was denied only because its review was interrupted:
+/// nobody judged it, so proposing it again is not a repeat of a rejection.
+fn denied_by_interruption(approval: ApprovalId, events: &[CanonicalEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            CanonicalEventKind::LeadReviewFinished {
+                approval_id: Some(id),
+                approved: false,
+                reason,
+                ..
+            } if *id == approval && reason == INTERRUPTED_REVIEW_REASON
+        )
+    })
+}
+
+/// Prefix of the recovery request recorded after an interrupted review.
+pub const INTERRUPTED_REVIEW_PREFIX: &str = "interrupted review";
+
 /// Prefix of the recovery request that wakes a Blocked parent once one of
 /// its children completed after the parent's last recovery decision.
 pub const CHILD_COMPLETED_PREFIX: &str = "child completed";
@@ -487,7 +509,7 @@ impl<R: Repository + 'static> Engine<R> {
                     reviewer,
                     Verdict {
                         approve: false,
-                        reason: "Interrupted review; proposal denied without execution. Re-run the task to obtain a fresh review.".into(),
+                        reason: INTERRUPTED_REVIEW_REASON.into(),
                         reassign_to: None,
                         owned_paths: None,
                         validated: false,
@@ -579,6 +601,24 @@ impl<R: Repository + 'static> Engine<R> {
                     },
                 )
                 .await?;
+                // An interrupted review decided nothing: the proposal stays
+                // denied, and the task goes to a fresh recovery review
+                // instead of staying Blocked with nothing left to resume it.
+                if !verdict.approve
+                    && !verdict.validated
+                    && verdict.reason == INTERRUPTED_REVIEW_REASON
+                {
+                    Box::pin(self.record(
+                        Some(task.id),
+                        CanonicalEventKind::WorkRecoveryRequested {
+                            reason: format!(
+                                "{INTERRUPTED_REVIEW_PREFIX}: the {} review stopped before it decided (for example because Voff was restarted); the proposal was denied without execution. Review the task again so it can resume.",
+                                approval.action
+                            ),
+                        },
+                    ))
+                    .await?;
+                }
                 if !verdict.approve
                     && verdict.validated
                     && matches!(
@@ -1117,6 +1157,7 @@ impl<R: Repository + 'static> Engine<R> {
                 candidate.task_id == id
                     && candidate.action == approval.action
                     && candidate.decision == ApprovalDecision::Denied
+                    && !denied_by_interruption(candidate.id, &events)
             }) {
                 if arguments(&denied.reason)? == proposed {
                     // New artifacts can only reopen an identical action when

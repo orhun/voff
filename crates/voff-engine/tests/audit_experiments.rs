@@ -763,3 +763,240 @@ async fn children_of_a_blocked_parent_start_from_the_heartbeat() {
             .any(|t| t.retry_of == Some(root.id))
     );
 }
+
+/// A provider whose first review of a workspace action never answers, so
+/// the process can be killed while that review is in flight.
+struct HangOnFirstPatchReview {
+    team: Arc<Team>,
+    entered: Arc<tokio::sync::Notify>,
+    hung: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl voff_provider::ModelProvider for HangOnFirstPatchReview {
+    fn descriptor(&self) -> voff_provider::ProviderDescriptor {
+        self.team.descriptor()
+    }
+    async fn models(
+        &self,
+    ) -> Result<Vec<voff_provider::ModelDescriptor>, voff_provider::ProviderError> {
+        self.team.models().await
+    }
+    async fn start(
+        &self,
+        request: voff_provider::CanonicalRequest,
+        sink: voff_provider::ProviderEventSink,
+        cancel: CancellationToken,
+    ) -> Result<voff_provider::ProviderCompletion, voff_provider::ProviderError> {
+        let patch_review = request
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Review this exact action: file.patch"));
+        if patch_review && !self.hung.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.entered.notify_one();
+            std::future::pending::<()>().await;
+        }
+        self.team.start(request, sink, cancel).await
+    }
+}
+
+/// Restart: the process dies while the lead reviews a patch. Reopening the
+/// same SQLite database with a fresh engine (no user action) must finish
+/// the work: the interrupted review is never replayed as an approval, and
+/// the task is not stranded waiting for a review that will never answer.
+#[tokio::test]
+async fn a_restart_during_review_finishes_the_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("voff.sqlite");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let options = Options::default();
+    let agents = agents(&options);
+    let session = SessionId::new();
+    let script = |c: &Call<'_>| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") => Some(worker(c)),
+        _ => None,
+    };
+
+    // First process: killed while the patch review is in flight.
+    let root = {
+        let repo = Arc::new(voff_storage::SqliteRepository::open(&db).await.unwrap());
+        for agent in &agents {
+            repo.save_agent(agent.clone()).await.unwrap();
+        }
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let provider = Arc::new(HangOnFirstPatchReview {
+            team: Arc::new(Team::new(repo.clone(), script)),
+            entered: entered.clone(),
+            hung: false.into(),
+        });
+        let engine = engine(
+            repo.clone(),
+            provider,
+            session,
+            &agents,
+            &workspace,
+            &options,
+        );
+        let root = engine
+            .create_task(agents[0].id, "api", vec!["api value written".into()])
+            .await
+            .unwrap();
+        engine.mark_ready(root.id).await.unwrap();
+        let run = tokio::spawn({
+            let engine = engine.clone();
+            async move {
+                let _ = engine.run_task_and_schedule(root.id, 3).await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("the patch review never started");
+        run.abort();
+        let _ = run.await;
+        assert_eq!(
+            repo.task(root.id).await.unwrap().unwrap().status,
+            TaskStatus::WaitingApproval
+        );
+        root
+    };
+
+    // Second process: same database, fresh engine and provider, heartbeat
+    // only.
+    let repo = Arc::new(voff_storage::SqliteRepository::open(&db).await.unwrap());
+    let team = Arc::new(Team::new(repo.clone(), script));
+    let engine = engine(repo.clone(), team, session, &agents, &workspace, &options);
+    for _ in 0..30 {
+        engine.heartbeat_tick(3).await.unwrap();
+        if repo.task(root.id).await.unwrap().unwrap().status == TaskStatus::Completed {
+            break;
+        }
+    }
+    assert_eq!(
+        repo.task(root.id).await.unwrap().unwrap().status,
+        TaskStatus::Completed,
+        "{}",
+        dump(repo.as_ref(), session).await
+    );
+    assert!(!engine.has_background_work().await.unwrap());
+    // The interrupted review was never replayed as an approval: that
+    // proposal stays denied, and the task went through a fresh recovery
+    // review before it resumed.
+    let patches = repo
+        .approvals(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|approval| approval.action == "file.patch")
+        .map(|approval| approval.decision)
+        .collect::<Vec<_>>();
+    assert_eq!(patches.first(), Some(&ApprovalDecision::Denied));
+    assert!(
+        repo.events(session)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| matches!(
+                &event.kind,
+                CanonicalEventKind::WorkRecoveryRequested { reason }
+                    if reason.starts_with(voff_engine::INTERRUPTED_REVIEW_PREFIX)
+            ))
+    );
+}
+
+/// The same restart in a delegated plan: the process dies while the lead
+/// reviews one worker's patch. The reopened session finishes the whole plan
+/// unattended.
+#[tokio::test]
+async fn a_restart_during_a_team_review_finishes_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("voff.sqlite");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let options = Options::default();
+    let agents = agents(&options);
+    let session = SessionId::new();
+    let script = |_: &Call<'_>| None;
+
+    // First process: killed while the patch review is in flight.
+    let root = {
+        let repo = Arc::new(voff_storage::SqliteRepository::open(&db).await.unwrap());
+        for agent in &agents {
+            repo.save_agent(agent.clone()).await.unwrap();
+        }
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let provider = Arc::new(HangOnFirstPatchReview {
+            team: Arc::new(Team::new(repo.clone(), script)),
+            entered: entered.clone(),
+            hung: false.into(),
+        });
+        let engine = engine(
+            repo.clone(),
+            provider,
+            session,
+            &agents,
+            &workspace,
+            &options,
+        );
+        let root = engine
+            .create_task(agents[0].id, "Build the app", vec!["The app works".into()])
+            .await
+            .unwrap();
+        engine.mark_ready(root.id).await.unwrap();
+        let run = tokio::spawn({
+            let engine = engine.clone();
+            async move {
+                let _ = engine.run_task_and_schedule(root.id, 3).await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("the patch review never started");
+        run.abort();
+        let _ = run.await;
+
+        root
+    };
+
+    // Second process: same database, fresh engine and provider, heartbeat
+    // only.
+    let repo = Arc::new(voff_storage::SqliteRepository::open(&db).await.unwrap());
+    let team = Arc::new(Team::new(repo.clone(), script));
+    let engine = engine(repo.clone(), team, session, &agents, &workspace, &options);
+    for _ in 0..30 {
+        engine.heartbeat_tick(3).await.unwrap();
+        if repo.task(root.id).await.unwrap().unwrap().status == TaskStatus::Completed {
+            break;
+        }
+    }
+    assert_eq!(
+        repo.task(root.id).await.unwrap().unwrap().status,
+        TaskStatus::Completed,
+        "{}",
+        dump(repo.as_ref(), session).await
+    );
+    assert!(!engine.has_background_work().await.unwrap());
+    // The interrupted review was never replayed as an approval: that
+    // proposal stays denied, and the task went through a fresh recovery
+    // review before it resumed.
+    let patches = repo
+        .approvals(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|approval| approval.action == "file.patch")
+        .map(|approval| approval.decision)
+        .collect::<Vec<_>>();
+    assert_eq!(patches.first(), Some(&ApprovalDecision::Denied));
+    assert!(
+        repo.events(session)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| matches!(
+                &event.kind,
+                CanonicalEventKind::WorkRecoveryRequested { reason }
+                    if reason.starts_with(voff_engine::INTERRUPTED_REVIEW_PREFIX)
+            ))
+    );
+}

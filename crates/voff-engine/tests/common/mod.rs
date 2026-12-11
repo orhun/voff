@@ -345,7 +345,7 @@ impl Default for Options {
 /// An engine over `repo` configured as the TUI configures it.
 pub fn engine<R: Repository + 'static>(
     repo: Arc<R>,
-    team: Arc<Team>,
+    team: Arc<dyn ModelProvider>,
     session: SessionId,
     agents: &[AgentProfile],
     workspace: &std::path::Path,
