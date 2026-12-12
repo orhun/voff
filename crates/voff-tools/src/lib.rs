@@ -1,5 +1,7 @@
 //! Workspace-scoped, approval-gated tools.
+mod edit;
 mod executor;
+pub use edit::{Edit, EditError, MatchKind, apply_edits};
 
 pub use executor::{
     CommandSpec, ControlledExecutor, ExecutionGrant, ExecutorError, ProcessResult,
@@ -117,6 +119,9 @@ pub enum ToolError {
     ApprovalRequired,
     #[error("patch batch must contain one to twelve unique paths")]
     InvalidPatchBatch,
+    /// A search/replace edit the model can correct; not a safety refusal.
+    #[error("{0}")]
+    Edit(#[from] EditError),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PatchProposal {
@@ -307,6 +312,38 @@ impl ScopedWorkspace {
             preview: diff_preview(&current, &replacement),
             replacement,
         })
+    }
+    /// Size in bytes of an existing workspace file; None when it is absent.
+    pub fn existing_len(&self, relative: &Path) -> Result<Option<u64>, ToolError> {
+        let path = self.resolve_for_write(relative)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        Ok(Some(
+            fs::metadata(&path)
+                .map_err(|source| ToolError::PathIo {
+                    path: relative.to_path_buf(),
+                    source,
+                })?
+                .len(),
+        ))
+    }
+    /// Propose a patch from search/replace edits against the current file.
+    /// The proposal carries the full result and the current base digest, so
+    /// applying it keeps the same conflict check as a full replacement.
+    pub fn propose_edits(
+        &self,
+        task_id: TaskId,
+        relative: &Path,
+        edits: &[Edit],
+    ) -> Result<PatchProposal, ToolError> {
+        let path = self.resolve_for_write(relative)?;
+        if !path.exists() {
+            return Err(EditError::MissingFile.into());
+        }
+        let current = self.read_text(relative)?;
+        let (replacement, _) = apply_edits(&current, edits)?;
+        self.propose_replacement(task_id, relative, replacement)
     }
     pub fn apply_patch(&self, proposal: &PatchProposal, approved: bool) -> Result<(), ToolError> {
         if !approved {
@@ -593,6 +630,41 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>, remaining: usize) -> Result<(), T
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Golden: edits keep the base digest check. A file changed after the
+    /// proposal is a conflict, and the proposal is never applied over it.
+    #[test]
+    fn golden_edit_conflict_with_a_changed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.js"), "const a = 1;\nconst b = 2;\n").unwrap();
+        let workspace = ScopedWorkspace::new(dir.path(), 4096).unwrap();
+        let edits = [Edit {
+            old_text: "const a = 1;".into(),
+            new_text: "const a = 3;".into(),
+        }];
+        let proposal = workspace
+            .propose_edits(TaskId::new(), Path::new("app.js"), &edits)
+            .unwrap();
+        assert_eq!(proposal.replacement, "const a = 3;\nconst b = 2;\n");
+        std::fs::write(dir.path().join("app.js"), "const a = 1;\nconst b = 9;\n").unwrap();
+        assert!(matches!(
+            workspace.apply_patch(&proposal, true),
+            Err(ToolError::PatchConflict)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("app.js")).unwrap(),
+            "const a = 1;\nconst b = 9;\n"
+        );
+        // Edits to a missing file are refused; creating needs a replacement.
+        assert!(matches!(
+            workspace.propose_edits(TaskId::new(), Path::new("new.js"), &edits),
+            Err(ToolError::Edit(EditError::MissingFile))
+        ));
+        // Edits still cannot leave the workspace.
+        assert!(matches!(
+            workspace.propose_edits(TaskId::new(), Path::new("../app.js"), &edits),
+            Err(ToolError::OutsideWorkspace)
+        ));
+    }
     #[test]
     fn inspection_handles_missing_files_and_preserves_creation_approval() {
         let dir = tempfile::tempdir().unwrap();

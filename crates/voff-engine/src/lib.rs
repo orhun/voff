@@ -32,8 +32,8 @@ use voff_prompts::{tool_descriptions, workflow as prompts};
 use voff_provider::*;
 use voff_storage::{Repository, RepositoryError};
 use voff_tools::{
-    CommandSpec, ControlledExecutor, ExecutionGrant, ExecutorError, PatchProposal, ScopedWorkspace,
-    ToolError, validate_process_argv,
+    CommandSpec, ControlledExecutor, Edit, ExecutionGrant, ExecutorError, PatchProposal,
+    ScopedWorkspace, ToolError, validate_process_argv,
 };
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -147,10 +147,20 @@ pub struct OutputContinuation {
 #[serde(deny_unknown_fields)]
 struct SinglePatchArguments {
     path: PathBuf,
-    replacement: String,
+    /// The whole new file: for new and small files.
+    #[serde(default)]
+    replacement: Option<String>,
+    /// Search/replace blocks: for changing an existing file.
+    #[serde(default)]
+    edits: Option<Vec<Edit>>,
     #[serde(default)]
     artifact_id: Option<ArtifactId>,
 }
+/// Largest existing file a full replacement may rewrite; larger files are
+/// changed with search/replace edits.
+const FULL_REPLACEMENT_MAX_BYTES: u64 = 8 * 1024;
+/// Most search/replace blocks in one file's edit.
+const MAX_EDITS_PER_FILE: usize = 32;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchBatchArguments {
@@ -186,16 +196,53 @@ impl PatchArguments {
     }
     fn paths_and_replacements(&self) -> Vec<&str> {
         match self {
-            Self::Single(patch) => vec![&patch.replacement],
+            Self::Single(patch) => patch.new_texts(),
             Self::Batch(batch) => batch
                 .patches
                 .iter()
-                .map(|patch| patch.replacement.as_str())
+                .flat_map(SinglePatchArguments::new_texts)
                 .collect(),
         }
     }
 }
+impl SinglePatchArguments {
+    /// Every text this patch would write.
+    fn new_texts(&self) -> Vec<&str> {
+        self.replacement
+            .iter()
+            .map(String::as_str)
+            .chain(
+                self.edits
+                    .iter()
+                    .flatten()
+                    .map(|edit| edit.new_text.as_str()),
+            )
+            .collect()
+    }
+}
 fn validate_patch_batch(patches: &PatchArguments) -> Result<(), EngineError> {
+    let entries = match patches {
+        PatchArguments::Single(patch) => std::slice::from_ref(patch),
+        PatchArguments::Batch(batch) => batch.patches.as_slice(),
+    };
+    for patch in entries {
+        match (&patch.replacement, &patch.edits) {
+            (Some(_), None) => {}
+            (None, Some(edits)) if (1..=MAX_EDITS_PER_FILE).contains(&edits.len()) => {}
+            (None, Some(_)) => {
+                return Err(EngineError::InvalidDelegationPlan(format!(
+                    "file.patch edits for {} must contain 1 to {MAX_EDITS_PER_FILE} blocks",
+                    patch.path.display()
+                )));
+            }
+            _ => {
+                return Err(EngineError::InvalidDelegationPlan(format!(
+                    "file.patch for {} needs either replacement or edits, not both",
+                    patch.path.display()
+                )));
+            }
+        }
+    }
     let paths = patches.paths();
     if paths.is_empty()
         || paths.len() > 12
@@ -1446,7 +1493,7 @@ impl<R: Repository + 'static> Engine<R> {
         let mut direct_answer: Option<(String, ArtifactId)> = None;
         // A work response runs in order: protocol mistakes become feedback,
         // and actions after the first one that waits are queued.
-        let (response, queued, notes) = if session::uses_session(task, mode) {
+        let (response, mut queued, notes) = if session::uses_session(task, mode) {
             let plan = actions::plan_work_response(response);
             (plan.now, plan.queued, plan.notes)
         } else {
@@ -1952,15 +1999,63 @@ impl<R: Repository + 'static> Engine<R> {
                                 .as_ref()
                                 .ok_or(EngineError::WorkflowNotConfigured)?;
                             let mut proposals = Vec::new();
+                            let mut problem = None;
                             for patch in args.into_patches() {
                                 if !integrated::task_owns_path(task, &patch.path) {
                                     return Err(ToolError::OutsideWorkspace.into());
                                 }
-                                proposals.push(workspace.propose_replacement(
+                                let path = patch.path.display().to_string();
+                                let proposal = match (patch.replacement, patch.edits) {
+                                    (Some(replacement), _) => {
+                                        if workspace
+                                            .existing_len(&patch.path)?
+                                            .is_some_and(|len| len > FULL_REPLACEMENT_MAX_BYTES)
+                                        {
+                                            problem = Some(format!(
+                                                "{path} is larger than {FULL_REPLACEMENT_MAX_BYTES} bytes; change it with edits (old_text → new_text) instead of a full replacement"
+                                            ));
+                                            break;
+                                        }
+                                        workspace.propose_replacement(
+                                            id,
+                                            &patch.path,
+                                            replacement,
+                                        )?
+                                    }
+                                    (None, edits) => match workspace.propose_edits(
+                                        id,
+                                        &patch.path,
+                                        &edits.unwrap_or_default(),
+                                    ) {
+                                        Ok(proposal) => proposal,
+                                        Err(ToolError::Edit(error)) => {
+                                            problem = Some(format!("{path}: {error}"));
+                                            break;
+                                        }
+                                        Err(error) => return Err(error.into()),
+                                    },
+                                };
+                                proposals.push(proposal);
+                            }
+                            if let Some(problem) = problem {
+                                self.protocol_feedback(
                                     id,
-                                    &patch.path,
-                                    patch.replacement,
-                                )?);
+                                    &[format!(
+                                        "file.patch was not applied: {problem}. No file was changed."
+                                    )],
+                                )
+                                .await?;
+                                if !queued.is_empty() {
+                                    self.clear_queue(
+                                        id,
+                                        &queued,
+                                        Some("the patch before them was not applied"),
+                                    )
+                                    .await?;
+                                    queued.clear();
+                                }
+                                inspected_workspace = true;
+                                continue;
                             }
                             for proposal in &proposals {
                                 self.publish_artifact(proposal.artifact()).await?;
@@ -2499,7 +2594,11 @@ impl<R: Repository + 'static> Engine<R> {
                         task_id: approval.task_id,
                         path: args.path,
                         base_digest: artifact.digest.clone(),
-                        replacement: args.replacement,
+                        replacement: args.replacement.ok_or_else(|| {
+                            EngineError::InvalidDelegationPlan(
+                                "an approved patch carries its full result".into(),
+                            )
+                        })?,
                         preview: artifact.preview.clone(),
                     });
                 }
@@ -3778,40 +3877,49 @@ fn tool_definitions(
         "file.patch" => Some(ToolDefinition {
             name: name.clone(),
             description: tool_descriptions::FILE_PATCH.into(),
-            input_schema: serde_json::json!({
-                "oneOf": [
-                    {
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string"},
-                            "replacement": {"type": "string"}
-                        },
-                        "required": ["path", "replacement"],
-                        "additionalProperties": false
-                    },
-                    {
-                        "type": "object",
-                        "properties": {
-                            "patches": {
-                                "type": "array",
-                                "minItems": 2,
-                                "maxItems": 12,
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "path": {"type": "string"},
-                                        "replacement": {"type": "string"}
-                                    },
-                                    "required": ["path", "replacement"],
-                                    "additionalProperties": false
-                                }
+            input_schema: {
+                let file = serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "replacement": {"type": "string"},
+                        "edits": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": MAX_EDITS_PER_FILE,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "old_text": {"type": "string", "minLength": 1},
+                                    "new_text": {"type": "string"}
+                                },
+                                "required": ["old_text", "new_text"],
+                                "additionalProperties": false
                             }
-                        },
-                        "required": ["patches"],
-                        "additionalProperties": false
-                    }
-                ]
-            })
+                        }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                });
+                serde_json::json!({
+                    "oneOf": [
+                        file,
+                        {
+                            "type": "object",
+                            "properties": {
+                                "patches": {
+                                    "type": "array",
+                                    "minItems": 2,
+                                    "maxItems": 12,
+                                    "items": file
+                                }
+                            },
+                            "required": ["patches"],
+                            "additionalProperties": false
+                        }
+                    ]
+                })
+            }
             .to_string(),
         }),
         "process.test" => Some(ToolDefinition { name: name.clone(), description: tool_descriptions::PROCESS_TEST.into(), input_schema: r#"{"type":"object","properties":{"program":{"type":"string","minLength":1,"maxLength":128},"args":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":64},"purpose":{"type":"string","minLength":1,"maxLength":500},"verification":{"type":"boolean"}},"required":["program","args","purpose","verification"],"additionalProperties":false}"#.into() }),

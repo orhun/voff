@@ -1324,7 +1324,7 @@ impl<R: Repository + 'static> Engine<R> {
                     cached.push_str(&format!("\n--- {} ---\n", file.path.display()));
                     let remaining =
                         REJECTED_PATCH_CACHE_CHAR_LIMIT.saturating_sub(cached.chars().count());
-                    cached.extend(file.replacement.chars().take(remaining));
+                    cached.extend(file.new_texts().concat().chars().take(remaining));
                     cached.push('\n');
                 }
                 Some(cached)
