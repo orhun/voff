@@ -134,6 +134,9 @@ pub struct Engine<R: Repository> {
     /// Consecutive attempts without new evidence before a task escalates.
     max_stalled_attempts: u32,
     context_window_chars: usize,
+    /// The session's task IDs and the event cursor they were read up to.
+    /// Events are append-only, so each pass reads only newer events.
+    session_task_ids: std::sync::Mutex<(u64, HashSet<TaskId>)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -505,6 +508,7 @@ impl<R: Repository + 'static> Engine<R> {
             max_turns: budget::DEFAULT_MAX_TURNS,
             max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
             context_window_chars: session::DEFAULT_CONTEXT_WINDOW_CHARS,
+            session_task_ids: std::sync::Mutex::new((0, HashSet::new())),
         }
     }
     /// Longest pause between two background supervisor passes. Events wake
@@ -3154,22 +3158,34 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(self.repo.dependencies_for_tasks(&ids).await?)
     }
 
+    /// The tasks this session created, retried or delegated. Only events
+    /// recorded since the last call are read; a task never leaves the set.
     async fn session_task_ids(&self) -> Result<HashSet<TaskId>, EngineError> {
-        Ok(self
-            .repo
-            .events(self.session)
-            .await?
-            .into_iter()
-            .filter(|event| {
-                matches!(
-                    event.kind,
-                    CanonicalEventKind::TaskCreated
-                        | CanonicalEventKind::TaskRetried { .. }
-                        | CanonicalEventKind::TaskDelegated { .. }
-                )
-            })
-            .filter_map(|event| event.task_id)
-            .collect())
+        let cursor = self.cached_task_ids().0;
+        let (events, next) = self.repo.events_after(self.session, cursor).await?;
+        let mut cache = self.cached_task_ids();
+        cache.1.extend(
+            events
+                .into_iter()
+                .filter(|event| {
+                    matches!(
+                        event.kind,
+                        CanonicalEventKind::TaskCreated
+                            | CanonicalEventKind::TaskRetried { .. }
+                            | CanonicalEventKind::TaskDelegated { .. }
+                    )
+                })
+                .filter_map(|event| event.task_id),
+        );
+        // Two passes may overlap; the set is a union, the cursor the newest.
+        cache.0 = cache.0.max(next);
+        Ok(cache.1.clone())
+    }
+
+    fn cached_task_ids(&self) -> std::sync::MutexGuard<'_, (u64, HashSet<TaskId>)> {
+        self.session_task_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     async fn enabled_delegation_targets(
@@ -4022,6 +4038,63 @@ mod tests {
     use std::time::Duration;
     use voff_provider::{MockProvider, MockStep};
     use voff_storage::InMemoryRepository;
+
+    #[tokio::test]
+    async fn cached_session_task_ids_follow_every_writer() {
+        let repo = Arc::new(InMemoryRepository::default());
+        let session = SessionId::new();
+        let engine_for = |session| {
+            let (events, mut receiver) = mpsc::channel(64);
+            tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+            Engine::new(
+                Arc::clone(&repo),
+                Arc::new(MockProvider::new(vec![])),
+                session,
+                events,
+            )
+        };
+        let first = engine_for(session);
+        let second = engine_for(session);
+        let other = engine_for(SessionId::new());
+        let mine = first
+            .create_task(AgentId::new(), "a", vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            first.session_task_ids().await.unwrap(),
+            HashSet::from([mine.id])
+        );
+        // A task recorded by another engine on the same session is seen at
+        // the next read; one of another session is not.
+        let theirs = second
+            .create_task(AgentId::new(), "b", vec![])
+            .await
+            .unwrap();
+        other
+            .create_task(AgentId::new(), "c", vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            first.session_task_ids().await.unwrap(),
+            HashSet::from([mine.id, theirs.id])
+        );
+        // A retry and a delegation event add their task too.
+        let retried = TaskId::new();
+        repo.append_event(CanonicalEvent {
+            id: EventId::new(),
+            session_id: session,
+            task_id: Some(retried),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::TaskRetried {
+                previous: mine.id,
+                retry: retried,
+                attempt: 1,
+            },
+        })
+        .await
+        .unwrap();
+        assert!(first.session_task_ids().await.unwrap().contains(&retried));
+    }
 
     #[test]
     fn command_spec_accepts_reviewable_argv_and_legacy_approvals() {
