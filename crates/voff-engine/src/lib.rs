@@ -15,7 +15,10 @@ pub use coordination::{
     CHILD_COMPLETED_PREFIX, DEPENDENCY_FAILED_PREFIX, INTERRUPTED_REVIEW_PREFIX,
 };
 pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
-pub use policy::{PROJECT_POLICY_PATH, PatchCheck, ProjectPolicy};
+pub use policy::{
+    PROJECT_POLICY_PATH, PatchCheck, ProjectPolicy, default_project_policy,
+    write_default_project_policy,
+};
 use serde::{Deserialize, Serialize};
 pub use session::{CONDENSED_MARKER, DEFAULT_CONTEXT_WINDOW_CHARS};
 use std::{

@@ -132,6 +132,128 @@ impl ProjectPolicy {
     }
 }
 
+/// The default policy for the workspace at `root`, from the languages its
+/// files show, or `None` when no known language is found.
+///
+/// A check runs on a private copy of one proposed file, so only commands
+/// that judge a single file are checks (`node --check`, `ruff check`,
+/// `python3 -m py_compile`). Commands that judge the whole project
+/// (`cargo check`, `tsc --noEmit`) cannot see a patch before it is applied;
+/// they are allow-listed instead, so a worker can run them without a review
+/// after its patch is applied. A check is added only when its program is
+/// on `PATH`: a missing program would fail every patch it covers.
+#[must_use]
+pub fn default_project_policy(root: &Path) -> Option<ProjectPolicy> {
+    default_project_policy_with(root, &program_on_path)
+}
+
+fn default_project_policy_with(
+    root: &Path,
+    installed: &dyn Fn(&str) -> bool,
+) -> Option<ProjectPolicy> {
+    let has = |name: &str| root.join(name).is_file();
+    let text = |name: &str| std::fs::read_to_string(root.join(name)).unwrap_or_default();
+    let words = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
+    let mut policy = ProjectPolicy::default();
+    let mut found = false;
+    if has("Cargo.toml") {
+        found = true;
+        policy
+            .allowed_commands
+            .push(words(&["cargo", "check", "*"]));
+        policy.allowed_commands.push(words(&["cargo", "test", "*"]));
+    }
+    if has("tsconfig.json") {
+        found = true;
+        policy
+            .allowed_commands
+            .push(words(&["npx", "--no-install", "tsc", "--noEmit"]));
+    }
+    if has("package.json") || has("tsconfig.json") {
+        found = true;
+        if installed("node") {
+            policy.checks.push(PatchCheck {
+                extensions: words(&["js", "mjs", "cjs"]),
+                program: "node".into(),
+                args: words(&["--check", CHECKED_FILE]),
+            });
+        }
+        if has("package.json") {
+            policy.allowed_commands.push(words(&["npm", "test"]));
+        }
+    }
+    if has("pyproject.toml") || has("requirements.txt") || has("setup.py") {
+        found = true;
+        let ruff_configured =
+            has("ruff.toml") || has(".ruff.toml") || text("pyproject.toml").contains("[tool.ruff");
+        if ruff_configured && installed("ruff") {
+            policy.checks.push(PatchCheck {
+                extensions: words(&["py"]),
+                program: "ruff".into(),
+                args: words(&["check", "--quiet", "--no-cache", CHECKED_FILE]),
+            });
+        } else if installed("python3") {
+            policy.checks.push(PatchCheck {
+                extensions: words(&["py"]),
+                program: "python3".into(),
+                args: words(&["-m", "py_compile", CHECKED_FILE]),
+            });
+        }
+        policy
+            .allowed_commands
+            .push(words(&["python3", "-m", "pytest", "*"]));
+    }
+    found.then_some(policy)
+}
+
+fn program_on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|directory| directory.join(program).is_file())
+    })
+}
+
+/// Write the default policy to `.voff/policy.json` when the workspace has
+/// none. An existing file is never changed, and a symlinked `.voff` or
+/// policy file is refused. Returns the written path, or `None` when a
+/// policy already exists or no known language was found.
+pub fn write_default_project_policy(root: &Path) -> Result<Option<PathBuf>, EngineError> {
+    let Some(policy) = default_project_policy(root) else {
+        return Ok(None);
+    };
+    write_project_policy_if_absent(root, &policy)
+}
+
+fn write_project_policy_if_absent(
+    root: &Path,
+    policy: &ProjectPolicy,
+) -> Result<Option<PathBuf>, EngineError> {
+    let path = root.join(PROJECT_POLICY_PATH);
+    let directory = path.parent().ok_or(ToolError::OutsideWorkspace)?;
+    match std::fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err(ToolError::SensitivePath.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(directory).map_err(ToolError::Io)?;
+        }
+        Err(error) => return Err(ToolError::Io(error).into()),
+    }
+    let mut text = serde_json::to_string_pretty(policy)
+        .map_err(|error| EngineError::InvalidProjectPolicy(error.to_string()))?;
+    text.push('\n');
+    // `create_new` refuses an existing file and a symlink in its place.
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+        Err(error) => return Err(ToolError::Io(error).into()),
+    };
+    std::io::Write::write_all(&mut file, text.as_bytes()).map_err(ToolError::Io)?;
+    Ok(Some(path))
+}
+
 /// Who approves a proposed action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Route {
@@ -539,6 +661,160 @@ impl<R: Repository + 'static> Engine<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            std::fs::write(root.path().join(name), text).unwrap();
+        }
+        root
+    }
+
+    fn defaults(files: &[(&str, &str)], installed: &[&str]) -> Option<ProjectPolicy> {
+        let root = project(files);
+        default_project_policy_with(root.path(), &|program| installed.contains(&program))
+    }
+
+    fn summary(policy: &ProjectPolicy) -> (Vec<String>, Vec<String>) {
+        (
+            policy
+                .checks
+                .iter()
+                .map(|check| format!("{} {}", check.program, check.args.join(" ")))
+                .collect(),
+            policy
+                .allowed_commands
+                .iter()
+                .map(|command| command.join(" "))
+                .collect(),
+        )
+    }
+
+    const ALL: &[&str] = &["node", "ruff", "python3"];
+
+    #[test]
+    fn each_language_gets_its_default_policy() {
+        let rust = defaults(&[("Cargo.toml", "[package]")], ALL).unwrap();
+        assert_eq!(
+            summary(&rust),
+            (vec![], vec!["cargo check *".into(), "cargo test *".into()])
+        );
+        let typescript = defaults(&[("tsconfig.json", "{}")], ALL).unwrap();
+        assert_eq!(
+            summary(&typescript),
+            (
+                vec!["node --check {file}".into()],
+                vec!["npx --no-install tsc --noEmit".into()]
+            )
+        );
+        let javascript = defaults(&[("package.json", "{}")], ALL).unwrap();
+        assert_eq!(
+            summary(&javascript),
+            (vec!["node --check {file}".into()], vec!["npm test".into()])
+        );
+        assert_eq!(javascript.checks[0].extensions, ["js", "mjs", "cjs"]);
+        let python = defaults(&[("requirements.txt", "")], ALL).unwrap();
+        assert_eq!(
+            summary(&python),
+            (
+                vec!["python3 -m py_compile {file}".into()],
+                vec!["python3 -m pytest *".into()]
+            )
+        );
+        let ruff = defaults(
+            &[("pyproject.toml", "[tool.ruff]\nline-length = 100\n")],
+            ALL,
+        )
+        .unwrap();
+        assert_eq!(
+            summary(&ruff).0,
+            ["ruff check --quiet --no-cache {file}".to_owned()]
+        );
+        let mixed = defaults(&[("Cargo.toml", ""), ("package.json", "{}")], ALL).unwrap();
+        assert_eq!(mixed.checks.len(), 1);
+        assert_eq!(mixed.allowed_commands.len(), 3);
+        assert!(defaults(&[("README.md", "hi")], ALL).is_none());
+        // Every default is a valid policy file.
+        for policy in [rust, typescript, javascript, python, ruff, mixed] {
+            let root = tempfile::tempdir().unwrap();
+            write_project_policy_if_absent(root.path(), &policy).unwrap();
+            assert_eq!(ProjectPolicy::load(root.path()).unwrap(), policy);
+        }
+    }
+
+    #[test]
+    fn a_check_whose_program_is_missing_is_left_out() {
+        let without_ruff = defaults(&[("ruff.toml", ""), ("setup.py", "")], &["python3"]);
+        assert_eq!(
+            summary(&without_ruff.unwrap()).0,
+            ["python3 -m py_compile {file}".to_owned()]
+        );
+        let without_node = defaults(&[("package.json", "{}")], &[]).unwrap();
+        assert!(without_node.checks.is_empty());
+        assert_eq!(summary(&without_node).1, ["npm test".to_owned()]);
+    }
+
+    #[test]
+    fn an_existing_policy_is_never_overwritten() {
+        let root = project(&[("package.json", "{}")]);
+        std::fs::create_dir(root.path().join(".voff")).unwrap();
+        let mine = "{\"max_patch_lines\": 7}\n";
+        std::fs::write(root.path().join(PROJECT_POLICY_PATH), mine).unwrap();
+        assert_eq!(write_default_project_policy(root.path()).unwrap(), None);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(PROJECT_POLICY_PATH)).unwrap(),
+            mine
+        );
+
+        let fresh = project(&[("Cargo.toml", "")]);
+        let path = write_default_project_policy(fresh.path()).unwrap().unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        // The user edits the file; a second run keeps the edit.
+        let edited = written.replace("400", "50");
+        std::fs::write(&path, &edited).unwrap();
+        assert_eq!(write_default_project_policy(fresh.path()).unwrap(), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        assert_eq!(
+            ProjectPolicy::load(fresh.path()).unwrap().max_patch_lines,
+            50
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_policy_location_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let root = project(&[("Cargo.toml", "")]);
+        std::os::unix::fs::symlink(outside.path(), root.path().join(".voff")).unwrap();
+        assert!(write_default_project_policy(root.path()).is_err());
+        assert!(!outside.path().join("policy.json").exists());
+
+        let target = outside.path().join("target.json");
+        let linked = project(&[("Cargo.toml", "")]);
+        std::fs::create_dir(linked.path().join(".voff")).unwrap();
+        std::os::unix::fs::symlink(&target, linked.path().join(PROJECT_POLICY_PATH)).unwrap();
+        assert_eq!(write_default_project_policy(linked.path()).unwrap(), None);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn the_model_cannot_read_or_write_the_generated_policy() {
+        let root = project(&[("package.json", "{}")]);
+        write_default_project_policy(root.path()).unwrap().unwrap();
+        let workspace = ScopedWorkspace::new(root.path(), 1 << 20).unwrap();
+        assert!(matches!(
+            workspace.read_text(Path::new(PROJECT_POLICY_PATH)),
+            Err(ToolError::SensitivePath)
+        ));
+        assert!(matches!(
+            workspace.propose_replacement(
+                TaskId::new(),
+                Path::new(PROJECT_POLICY_PATH),
+                "{}".into()
+            ),
+            Err(ToolError::SensitivePath)
+        ));
+    }
 
     fn patch(paths: &[&str], checked: bool) -> ActionFacts {
         ActionFacts {
