@@ -764,16 +764,39 @@ async fn children_of_a_blocked_parent_start_from_the_heartbeat() {
     );
 }
 
-/// A provider whose first review of a workspace action never answers, so
-/// the process can be killed while that review is in flight.
-struct HangOnFirstPatchReview {
+/// Where the first process is killed.
+#[derive(Clone, Copy)]
+enum KillPoint {
+    /// While the lead reviews the first workspace patch.
+    PatchReview,
+    /// In the middle of the second model turn of a work task.
+    SecondTurn,
+}
+
+/// A provider that never answers once the kill point is reached, so the
+/// process can be killed with that request in flight.
+struct HangAt {
     team: Arc<Team>,
+    at: KillPoint,
     entered: Arc<tokio::sync::Notify>,
     hung: std::sync::atomic::AtomicBool,
+    turns: std::sync::atomic::AtomicUsize,
+}
+
+impl HangAt {
+    fn new(team: Arc<Team>, at: KillPoint, entered: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            team,
+            at,
+            entered,
+            hung: false.into(),
+            turns: 0.into(),
+        }
+    }
 }
 
 #[async_trait::async_trait]
-impl voff_provider::ModelProvider for HangOnFirstPatchReview {
+impl voff_provider::ModelProvider for HangAt {
     fn descriptor(&self) -> voff_provider::ProviderDescriptor {
         self.team.descriptor()
     }
@@ -788,11 +811,17 @@ impl voff_provider::ModelProvider for HangOnFirstPatchReview {
         sink: voff_provider::ProviderEventSink,
         cancel: CancellationToken,
     ) -> Result<voff_provider::ProviderCompletion, voff_provider::ProviderError> {
-        let patch_review = request
-            .messages
-            .iter()
-            .any(|m| m.content.contains("Review this exact action: file.patch"));
-        if patch_review && !self.hung.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let reviewing = request.tools.iter().any(|t| t.name == "workflow.decide");
+        let reached = match self.at {
+            KillPoint::PatchReview => request
+                .messages
+                .iter()
+                .any(|m| m.content.contains("Review this exact action: file.patch")),
+            KillPoint::SecondTurn => {
+                !reviewing && self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+            }
+        };
+        if reached && !self.hung.swap(true, std::sync::atomic::Ordering::SeqCst) {
             self.entered.notify_one();
             std::future::pending::<()>().await;
         }
@@ -825,11 +854,11 @@ async fn a_restart_during_review_finishes_the_work() {
             repo.save_agent(agent.clone()).await.unwrap();
         }
         let entered = Arc::new(tokio::sync::Notify::new());
-        let provider = Arc::new(HangOnFirstPatchReview {
-            team: Arc::new(Team::new(repo.clone(), script)),
-            entered: entered.clone(),
-            hung: false.into(),
-        });
+        let provider = Arc::new(HangAt::new(
+            Arc::new(Team::new(repo.clone(), script)),
+            KillPoint::PatchReview,
+            entered.clone(),
+        ));
         let engine = engine(
             repo.clone(),
             provider,
@@ -925,11 +954,11 @@ async fn a_restart_during_a_team_review_finishes_the_plan() {
             repo.save_agent(agent.clone()).await.unwrap();
         }
         let entered = Arc::new(tokio::sync::Notify::new());
-        let provider = Arc::new(HangOnFirstPatchReview {
-            team: Arc::new(Team::new(repo.clone(), script)),
-            entered: entered.clone(),
-            hung: false.into(),
-        });
+        let provider = Arc::new(HangAt::new(
+            Arc::new(Team::new(repo.clone(), script)),
+            KillPoint::PatchReview,
+            entered.clone(),
+        ));
         let engine = engine(
             repo.clone(),
             provider,
@@ -998,5 +1027,181 @@ async fn a_restart_during_a_team_review_finishes_the_plan() {
                 CanonicalEventKind::WorkRecoveryRequested { reason }
                     if reason.starts_with(voff_engine::INTERRUPTED_REVIEW_PREFIX)
             ))
+    );
+}
+
+/// Restart mid-turn: the process dies while a work task's model turn is in
+/// flight, after one approved patch was applied. The previous process used to
+/// mark such a task Failed ("retry or cancel explicitly"). Reopening the
+/// database now returns the turn to Ready, and the heartbeat alone finishes
+/// the work. Redoing the turn is safe: every effect still went through an
+/// approved action, and the applied patch is not applied a second time.
+#[tokio::test]
+async fn a_restart_mid_turn_reruns_the_turn_and_finishes_the_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("voff.sqlite");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let options = Options::default();
+    let agents = agents(&options);
+    let session = SessionId::new();
+    let script = |c: &Call<'_>| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") => Some(worker(c)),
+        _ => None,
+    };
+
+    // First process: the second turn (after the approved patch) hangs and
+    // the process is killed.
+    let root = {
+        let repo = Arc::new(voff_storage::SqliteRepository::open(&db).await.unwrap());
+        for agent in &agents {
+            repo.save_agent(agent.clone()).await.unwrap();
+        }
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let provider = Arc::new(HangAt::new(
+            Arc::new(Team::new(repo.clone(), script)),
+            KillPoint::SecondTurn,
+            entered.clone(),
+        ));
+        let engine = engine(
+            repo.clone(),
+            provider,
+            session,
+            &agents,
+            &workspace,
+            &options,
+        );
+        let root = engine
+            .create_task(agents[0].id, "api", vec!["api value written".into()])
+            .await
+            .unwrap();
+        engine.mark_ready(root.id).await.unwrap();
+        let run = tokio::spawn({
+            let engine = engine.clone();
+            async move {
+                let _ = engine.run_task_and_schedule(root.id, 3).await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("the second turn never started");
+        run.abort();
+        let _ = run.await;
+        assert_eq!(
+            repo.task(root.id).await.unwrap().unwrap().status,
+            TaskStatus::Running
+        );
+        root
+    };
+
+    // Second process: open the session as the app does, then heartbeat only.
+    let repo = Arc::new(voff_storage::SqliteRepository::open(&db).await.unwrap());
+    let recovered = voff_engine::recover_interrupted_turns(repo.as_ref(), session)
+        .await
+        .unwrap();
+    assert_eq!(recovered, vec![root.id]);
+    let team = Arc::new(Team::new(repo.clone(), script));
+    let engine = engine(repo.clone(), team, session, &agents, &workspace, &options);
+    for _ in 0..30 {
+        engine.heartbeat_tick(3).await.unwrap();
+        if repo.task(root.id).await.unwrap().unwrap().status == TaskStatus::Completed {
+            break;
+        }
+    }
+    assert_eq!(
+        repo.task(root.id).await.unwrap().unwrap().status,
+        TaskStatus::Completed,
+        "{}",
+        dump(repo.as_ref(), session).await
+    );
+    assert!(!engine.has_background_work().await.unwrap());
+    // Every executed action was approved, and nothing ran twice: one patch
+    // approved and applied, one verification approved and run.
+    let approvals = repo.approvals(session).await.unwrap();
+    let approved = |action: &str| {
+        approvals
+            .iter()
+            .filter(|a| a.action == action && a.decision == ApprovalDecision::ApprovedOnce)
+            .count()
+    };
+    assert_eq!(approved("file.patch"), 1);
+    assert_eq!(approved("process.test"), 1);
+    let checkpoints = repo
+        .artifacts()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| {
+            a.producer == root.id
+                && a.kind == "task_checkpoint"
+                && a.preview.contains("workspace patch was applied")
+        })
+        .count();
+    assert_eq!(checkpoints, 1, "{}", dump(repo.as_ref(), session).await);
+    assert!(
+        repo.events(session)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| matches!(
+                &event.kind,
+                CanonicalEventKind::ProviderWarning(warning)
+                    if warning.starts_with(voff_engine::INTERRUPTED_TURN_PREFIX)
+            ))
+    );
+}
+
+/// Startup recovery only restarts turns: a Running parent with delegated
+/// children is waiting for them, not mid-turn, and keeps waiting; tasks in
+/// other states are untouched.
+#[tokio::test]
+async fn startup_recovery_leaves_waiting_parents_and_settled_tasks_alone() {
+    let repo = voff_storage::InMemoryRepository::default();
+    let session = SessionId::new();
+    let owner = AgentId::new();
+    let running = |parent: Option<TaskId>| {
+        let mut task = Task::root(owner, "work", vec![], TaskLimits::default());
+        task.parent = parent;
+        task.transition(TaskStatus::Ready).unwrap();
+        task.transition(TaskStatus::Running).unwrap();
+        task
+    };
+    let parent = running(None);
+    let child = running(Some(parent.id));
+    let lone = running(None);
+    let mut waiting = Task::root(owner, "waiting", vec![], TaskLimits::default());
+    waiting.transition(TaskStatus::Ready).unwrap();
+    for task in [&parent, &child, &lone, &waiting] {
+        repo.save_task(task.clone()).await.unwrap();
+        repo.append_event(CanonicalEvent {
+            id: EventId::new(),
+            session_id: session,
+            task_id: Some(task.id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::TaskCreated,
+        })
+        .await
+        .unwrap();
+    }
+    let recovered = voff_engine::recover_interrupted_turns(&repo, session)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(recovered, [child.id, lone.id].into_iter().collect());
+    let status = |id| {
+        let repo = &repo;
+        async move { repo.task(id).await.unwrap().unwrap().status }
+    };
+    assert_eq!(status(parent.id).await, TaskStatus::Running);
+    assert_eq!(status(child.id).await, TaskStatus::Ready);
+    assert_eq!(status(lone.id).await, TaskStatus::Ready);
+    assert_eq!(status(waiting.id).await, TaskStatus::Ready);
+    // Running it again finds nothing left to recover.
+    assert!(
+        voff_engine::recover_interrupted_turns(&repo, session)
+            .await
+            .unwrap()
+            .is_empty()
     );
 }

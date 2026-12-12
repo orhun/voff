@@ -17,7 +17,9 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-pub use supervisor::DEFAULT_HEARTBEAT_PERIOD;
+pub use supervisor::{
+    DEFAULT_HEARTBEAT_PERIOD, INTERRUPTED_TURN_PREFIX, recover_interrupted_turns,
+};
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
