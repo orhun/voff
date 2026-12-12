@@ -1214,8 +1214,10 @@ impl<R: Repository + 'static> Engine<R> {
                     input_schema: r#"{"type":"object","properties":{"summary":{"type":"string","minLength":1,"maxLength":20000}},"required":["summary"],"additionalProperties":false}"#.into(),
                 });
             }
+            // The static instructions come first, identical on every
+            // request, so providers can cache them as a prefix.
             format!(
-                "{owner_prompt}\n\n{}\n{}",
+                "{}\n\n{owner_prompt}\n{}",
                 integrated::WORK_INSTRUCTIONS,
                 self.work_context(&task).await?
             )
