@@ -1,0 +1,131 @@
+//! A repository wrapper that counts storage reads, for benchmarks.
+use std::sync::atomic::{AtomicU64, Ordering};
+use voff_core::*;
+use voff_storage::{Repository, RepositoryError};
+
+/// Read calls and the rows they returned.
+#[derive(Default)]
+pub struct Reads {
+    calls: AtomicU64,
+    rows: AtomicU64,
+}
+
+impl Reads {
+    pub fn calls(&self) -> u64 {
+        self.calls.load(Ordering::SeqCst)
+    }
+    pub fn rows(&self) -> u64 {
+        self.rows.load(Ordering::SeqCst)
+    }
+    fn one<T>(&self, value: &Option<T>) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.rows
+            .fetch_add(u64::from(value.is_some()), Ordering::SeqCst);
+    }
+    fn many<T>(&self, values: &[T]) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.rows.fetch_add(values.len() as u64, Ordering::SeqCst);
+    }
+}
+
+pub struct Counting<R> {
+    pub inner: R,
+    pub reads: Reads,
+}
+
+impl<R> Counting<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            reads: Reads::default(),
+        }
+    }
+}
+
+macro_rules! read_one {
+    ($self:ident, $call:expr) => {{
+        let value = $call?;
+        $self.reads.one(&value);
+        Ok(value)
+    }};
+}
+macro_rules! read_many {
+    ($self:ident, $call:expr) => {{
+        let values = $call?;
+        $self.reads.many(&values);
+        Ok(values)
+    }};
+}
+
+#[async_trait::async_trait]
+impl<R: Repository> Repository for Counting<R> {
+    async fn save_session(&self, v: Session) -> Result<(), RepositoryError> {
+        self.inner.save_session(v).await
+    }
+    async fn session(&self, id: SessionId) -> Result<Option<Session>, RepositoryError> {
+        read_one!(self, self.inner.session(id).await)
+    }
+    async fn sessions(&self) -> Result<Vec<Session>, RepositoryError> {
+        read_many!(self, self.inner.sessions().await)
+    }
+    async fn save_agent(&self, v: AgentProfile) -> Result<(), RepositoryError> {
+        self.inner.save_agent(v).await
+    }
+    async fn agent(&self, id: AgentId) -> Result<Option<AgentProfile>, RepositoryError> {
+        read_one!(self, self.inner.agent(id).await)
+    }
+    async fn agents(&self) -> Result<Vec<AgentProfile>, RepositoryError> {
+        read_many!(self, self.inner.agents().await)
+    }
+    async fn save_task(&self, v: Task) -> Result<(), RepositoryError> {
+        self.inner.save_task(v).await
+    }
+    async fn task(&self, id: TaskId) -> Result<Option<Task>, RepositoryError> {
+        read_one!(self, self.inner.task(id).await)
+    }
+    async fn tasks(&self) -> Result<Vec<Task>, RepositoryError> {
+        read_many!(self, self.inner.tasks().await)
+    }
+    async fn append_event(&self, v: CanonicalEvent) -> Result<(), RepositoryError> {
+        self.inner.append_event(v).await
+    }
+    async fn events(&self, s: SessionId) -> Result<Vec<CanonicalEvent>, RepositoryError> {
+        read_many!(self, self.inner.events(s).await)
+    }
+    async fn save_approval(&self, v: Approval) -> Result<(), RepositoryError> {
+        self.inner.save_approval(v).await
+    }
+    async fn approval(&self, id: ApprovalId) -> Result<Option<Approval>, RepositoryError> {
+        read_one!(self, self.inner.approval(id).await)
+    }
+    async fn approvals(&self, s: SessionId) -> Result<Vec<Approval>, RepositoryError> {
+        read_many!(self, self.inner.approvals(s).await)
+    }
+    async fn save_artifact(&self, v: Artifact) -> Result<(), RepositoryError> {
+        self.inner.save_artifact(v).await
+    }
+    async fn artifacts(&self) -> Result<Vec<Artifact>, RepositoryError> {
+        read_many!(self, self.inner.artifacts().await)
+    }
+    async fn save_dependency(&self, v: TaskDependency) -> Result<(), RepositoryError> {
+        self.inner.save_dependency(v).await
+    }
+    async fn dependencies(&self) -> Result<Vec<TaskDependency>, RepositoryError> {
+        read_many!(self, self.inner.dependencies().await)
+    }
+    async fn update_task_status(
+        &self,
+        id: TaskId,
+        to: TaskStatus,
+    ) -> Result<Task, RepositoryError> {
+        self.inner.update_task_status(id, to).await
+    }
+    async fn transition_task_with_event(
+        &self,
+        id: TaskId,
+        to: TaskStatus,
+        event: CanonicalEvent,
+    ) -> Result<Task, RepositoryError> {
+        self.inner.transition_task_with_event(id, to, event).await
+    }
+}
