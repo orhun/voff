@@ -282,3 +282,17 @@ async fn exp6_benchmark() {
         std::fs::write(path, format!("{json}\n")).unwrap();
     }
 }
+
+/// Phase 1 acceptance: what one model turn reads from storage does not
+/// depend on how much history other sessions have.
+#[tokio::test]
+async fn storage_reads_per_turn_do_not_grow_with_other_sessions() {
+    let plain = run_exp6(0).await;
+    let with_history = run_exp6(1_000).await;
+    assert_eq!(plain.model_calls, with_history.model_calls);
+    assert_eq!(plain.storage_read_calls, with_history.storage_read_calls);
+    assert_eq!(
+        plain.storage_rows_read, with_history.storage_rows_read,
+        "rows read per turn grew with 1000 foreign artifacts"
+    );
+}

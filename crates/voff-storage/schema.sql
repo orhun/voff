@@ -64,3 +64,7 @@ CREATE TABLE IF NOT EXISTS transcripts (
     data TEXT NOT NULL,
     PRIMARY KEY (task_id, seq)
 );
+
+CREATE INDEX IF NOT EXISTS events_session ON events(session_id, created_at);
+CREATE INDEX IF NOT EXISTS approvals_task ON approvals(task_id);
+CREATE INDEX IF NOT EXISTS artifacts_task ON artifacts(task_id);

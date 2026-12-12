@@ -35,6 +35,40 @@ pub trait Repository: Send + Sync {
     async fn artifacts(&self) -> Result<Vec<Artifact>, RepositoryError>;
     async fn save_dependency(&self, v: TaskDependency) -> Result<(), RepositoryError>;
     async fn dependencies(&self) -> Result<Vec<TaskDependency>, RepositoryError>;
+    /// The tasks with these IDs; a scoped, indexed read instead of every
+    /// task of every session.
+    async fn tasks_by_ids(&self, ids: &[TaskId]) -> Result<Vec<Task>, RepositoryError> {
+        let wanted = ids.iter().collect::<std::collections::HashSet<_>>();
+        Ok(self
+            .tasks()
+            .await?
+            .into_iter()
+            .filter(|task| wanted.contains(&task.id))
+            .collect())
+    }
+    /// The artifacts these tasks produced.
+    async fn artifacts_for_tasks(&self, ids: &[TaskId]) -> Result<Vec<Artifact>, RepositoryError> {
+        let wanted = ids.iter().collect::<std::collections::HashSet<_>>();
+        Ok(self
+            .artifacts()
+            .await?
+            .into_iter()
+            .filter(|artifact| wanted.contains(&artifact.producer))
+            .collect())
+    }
+    /// The dependencies these tasks declare.
+    async fn dependencies_for_tasks(
+        &self,
+        ids: &[TaskId],
+    ) -> Result<Vec<TaskDependency>, RepositoryError> {
+        let wanted = ids.iter().collect::<std::collections::HashSet<_>>();
+        Ok(self
+            .dependencies()
+            .await?
+            .into_iter()
+            .filter(|dependency| wanted.contains(&dependency.task_id))
+            .collect())
+    }
     async fn update_task_status(&self, id: TaskId, to: TaskStatus)
     -> Result<Task, RepositoryError>;
     async fn transition_task_with_event(
@@ -439,6 +473,19 @@ fn db(error: rusqlite::Error) -> RepositoryError {
     RepositoryError::Invariant(format!("sqlite: {error}"))
 }
 
+/// Artifacts of a set of tasks, through the task index.
+const ARTIFACTS_FOR_TASKS: &str =
+    "SELECT data FROM artifacts WHERE task_id IN (SELECT value FROM json_each(?1)) ORDER BY rowid";
+/// Approvals of a set of tasks, through the task index.
+const APPROVALS_FOR_TASKS: &str =
+    "SELECT data FROM approvals WHERE task_id IN (SELECT value FROM json_each(?1)) ORDER BY rowid";
+
+/// Task IDs as the JSON array the scoped queries take.
+fn id_list(ids: &[TaskId]) -> Result<String, RepositoryError> {
+    serde_json::to_string(&ids.iter().map(ToString::to_string).collect::<Vec<_>>())
+        .map_err(|error| RepositoryError::Invariant(error.to_string()))
+}
+
 fn worker(error: tokio_rusqlite::Error<RepositoryError>) -> RepositoryError {
     match error {
         tokio_rusqlite::Error::Error(error) => error,
@@ -540,20 +587,19 @@ impl Repository for SqliteRepository {
                     })
                     .collect::<Result<std::collections::HashSet<_>, RepositoryError>>()?
             };
-            let mut approvals = connection
-                .prepare("SELECT data FROM approvals ORDER BY rowid")
-                .map_err(db)?;
+            let ids = serde_json::to_string(
+                &task_ids
+                    .into_iter()
+                    .flatten()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|error| RepositoryError::Invariant(error.to_string()))?;
+            let mut approvals = connection.prepare(APPROVALS_FOR_TASKS).map_err(db)?;
             approvals
-                .query_map([], |row| row.get::<_, String>(0))
+                .query_map([ids], |row| row.get::<_, String>(0))
                 .map_err(db)?
                 .map(|value| Self::decode(value.map_err(db)?))
-                .filter_map(|value: Result<Approval, RepositoryError>| match value {
-                    Ok(approval) if task_ids.contains(&Some(approval.task_id)) => {
-                        Some(Ok(approval))
-                    }
-                    Ok(_) => None,
-                    Err(error) => Some(Err(error)),
-                })
                 .collect()
         })
         .await
@@ -714,6 +760,52 @@ impl Repository for SqliteRepository {
             let transaction = connection.transaction().map_err(db)?;
             insert_event(&transaction, &value)?;
             transaction.commit().map_err(db)
+        })
+        .await
+    }
+
+    async fn tasks_by_ids(&self, ids: &[TaskId]) -> Result<Vec<Task>, RepositoryError> {
+        let ids = id_list(ids)?;
+        self.call(move |connection| {
+            let mut query = connection
+                .prepare("SELECT data FROM tasks WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY rowid")
+                .map_err(db)?;
+            query
+                .query_map([ids], |row| row.get::<_, String>(0))
+                .map_err(db)?
+                .map(|value| Self::decode(value.map_err(db)?))
+                .collect()
+        })
+        .await
+    }
+
+    async fn artifacts_for_tasks(&self, ids: &[TaskId]) -> Result<Vec<Artifact>, RepositoryError> {
+        let ids = id_list(ids)?;
+        self.call(move |connection| {
+            let mut query = connection.prepare(ARTIFACTS_FOR_TASKS).map_err(db)?;
+            query
+                .query_map([ids], |row| row.get::<_, String>(0))
+                .map_err(db)?
+                .map(|value| Self::decode(value.map_err(db)?))
+                .collect()
+        })
+        .await
+    }
+
+    async fn dependencies_for_tasks(
+        &self,
+        ids: &[TaskId],
+    ) -> Result<Vec<TaskDependency>, RepositoryError> {
+        let ids = id_list(ids)?;
+        self.call(move |connection| {
+            let mut query = connection
+                .prepare("SELECT data FROM task_dependencies WHERE task_id IN (SELECT value FROM json_each(?1)) ORDER BY rowid")
+                .map_err(db)?;
+            query
+                .query_map([ids], |row| row.get::<_, String>(0))
+                .map_err(db)?
+                .map(|value| Self::decode(value.map_err(db)?))
+                .collect()
         })
         .await
     }
@@ -889,6 +981,78 @@ mod tests {
             TaskStatus::Ready
         );
         transcript_contract(r).await;
+    }
+    #[tokio::test]
+    async fn scoped_reads_return_only_the_named_tasks_records() {
+        scoped_contract(&InMemoryRepository::default()).await;
+        scoped_contract(&SqliteRepository::open_in_memory().await.unwrap()).await;
+    }
+    /// Scoped reads return exactly the records of the named tasks.
+    async fn scoped_contract<R: Repository>(r: &R) {
+        let mine = Task::root(AgentId::new(), "mine", vec![], TaskLimits::default());
+        let other = Task::root(AgentId::new(), "other", vec![], TaskLimits::default());
+        for task in [&mine, &other] {
+            r.save_task(task.clone()).await.unwrap();
+            r.save_artifact(Artifact {
+                id: ArtifactId::new(),
+                producer: task.id,
+                kind: "note".into(),
+                location: task.objective.clone(),
+                digest: String::new(),
+                preview: String::new(),
+            })
+            .await
+            .unwrap();
+            r.save_dependency(TaskDependency {
+                task_id: task.id,
+                depends_on: TaskId::new(),
+            })
+            .await
+            .unwrap();
+        }
+        let tasks = r.tasks_by_ids(&[mine.id]).await.unwrap();
+        assert_eq!(tasks.iter().map(|t| t.id).collect::<Vec<_>>(), [mine.id]);
+        let artifacts = r.artifacts_for_tasks(&[mine.id]).await.unwrap();
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].producer, mine.id);
+        let dependencies = r.dependencies_for_tasks(&[mine.id]).await.unwrap();
+        assert_eq!(dependencies.len(), 1);
+        assert_eq!(dependencies[0].task_id, mine.id);
+        assert!(r.tasks_by_ids(&[]).await.unwrap().is_empty());
+    }
+    /// The scoped reads use their indexes: none scans a whole table, so
+    /// their cost does not grow with other sessions' records.
+    #[tokio::test]
+    async fn sqlite_scoped_reads_use_indexes() {
+        let r = SqliteRepository::open_in_memory().await.unwrap();
+        for query in [
+            ARTIFACTS_FOR_TASKS.to_owned(),
+            APPROVALS_FOR_TASKS.to_owned(),
+            "SELECT data FROM tasks WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY rowid".to_owned(),
+            "SELECT data FROM task_dependencies WHERE task_id IN (SELECT value FROM json_each(?1)) ORDER BY rowid".to_owned(),
+            "SELECT data FROM events WHERE session_id=?1 ORDER BY created_at,rowid".to_owned(),
+        ] {
+            let plan = r
+                .connection
+                .call(move |connection| {
+                    let mut statement =
+                        connection.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;
+                    statement
+                        .query_map(["[]"], |row| row.get::<_, String>(3))?
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .await
+                .unwrap();
+            let plan = plan.join(" | ");
+            let table = ["artifacts", "approvals", "tasks", "task_dependencies", "events"]
+                .into_iter()
+                .find(|table| plan.contains(&format!("SEARCH {table} ")))
+                .unwrap_or_else(|| panic!("no indexed search: {plan}"));
+            assert!(
+                !plan.contains(&format!("SCAN {table}")),
+                "{table} is scanned: {plan}"
+            );
+        }
     }
     async fn transcript_contract<R: Repository>(r: &R) {
         let task = TaskId::new();

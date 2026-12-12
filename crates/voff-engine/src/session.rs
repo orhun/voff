@@ -242,9 +242,7 @@ impl<R: Repository + 'static> Engine<R> {
                 CanonicalEventKind::ArtifactPublished { artifact_id, kind } if kind != "patch" => {
                     if artifacts.is_none() {
                         artifacts = Some(
-                            self.repo
-                                .artifacts()
-                                .await?
+                            self.session_artifacts().await?
                                 .into_iter()
                                 .filter(|artifact| artifact.producer == task)
                                 .map(|artifact| (artifact.id, artifact))

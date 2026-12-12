@@ -143,7 +143,7 @@ impl<R: Repository + 'static> Engine<R> {
         task: &Task,
         events: &[CanonicalEvent],
     ) -> Result<bool, EngineError> {
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let approvals = self.repo.approvals(self.session).await?;
         let stalled = stalled_attempts(task.id, &tasks, &approvals, events);
         if stalled >= self.max_stalled_attempts {
@@ -194,7 +194,7 @@ impl<R: Repository + 'static> Engine<R> {
         digest: &str,
         summary: &str,
     ) -> Result<bool, EngineError> {
-        Ok(self.repo.artifacts().await?.iter().any(|artifact| {
+        Ok(self.session_artifacts().await?.iter().any(|artifact| {
             artifact.producer == id
                 && artifact.kind == "workflow_feedback"
                 && artifact.location == action
@@ -209,7 +209,7 @@ impl<R: Repository + 'static> Engine<R> {
                 "this task is at the delegation depth limit, so it cannot delegate at all".into(),
             ));
         }
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let active = tasks
             .iter()
             .filter(|child| child.parent == Some(task.id))
