@@ -1,4 +1,5 @@
 //! Bounded, cancellation-aware orchestration engine.
+mod actions;
 mod budget;
 mod coordination;
 mod integrated;
@@ -990,19 +991,26 @@ impl<R: Repository + 'static> Engine<R> {
         if Box::pin(self.exhaust_spent_turns(id, &self.repo.events(self.session).await?)).await? {
             return Ok(());
         }
-        let agent = self.repo.agent(task.owner).await?.unwrap_or(AgentProfile {
-            id: task.owner,
-            name: "Default Agent".into(),
-            role: "software_developer".into(),
-            provider: self.default_provider.clone(),
-            model: self.default_model.clone(),
-            system_prompt: self.system_prompt.clone(),
-            tools: vec!["file.patch".into(), "process.test".into()],
-            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
-            enabled: true,
-            allowed_targets: vec![],
-            delegation_limits: None,
-        });
+        // Actions queued behind an approved decision run without a model
+        // call; after a denial they are dropped and the worker is told.
+        if session::uses_session(&task, mode) {
+            match self.pending_queue(id).await? {
+                Some((actions, true)) => {
+                    self.clear_queue(
+                        id,
+                        &actions,
+                        Some("the action before them was denied, so they no longer apply"),
+                    )
+                    .await?;
+                }
+                Some((_, false)) => {
+                    drop(start_guard);
+                    return Box::pin(self.run_queued_actions(id)).await.map(|_| ());
+                }
+                None => {}
+            }
+        }
+        let agent = self.agent_or_default(task.owner).await?;
         let provider_route = if agent.provider.trim().is_empty() {
             &self.default_provider
         } else {
@@ -1408,6 +1416,19 @@ impl<R: Repository + 'static> Engine<R> {
         if session::uses_session(&task, mode) {
             Box::pin(self.record_session_turn(id, &response)).await?;
         }
+        Box::pin(self.process_response(id, &task, &agent, mode, response)).await
+    }
+
+    /// Act on one complete response: run its tool calls in order, ask for
+    /// approvals, and settle the task's state for the next turn.
+    async fn process_response(
+        &self,
+        id: TaskId,
+        task: &Task,
+        agent: &AgentProfile,
+        mode: RunMode,
+        response: Vec<ProviderEvent>,
+    ) -> Result<(), EngineError> {
         let mut waiting_approval = false;
         let mut inspected_workspace = false;
         let mut response_text = String::new();
@@ -1423,6 +1444,15 @@ impl<R: Repository + 'static> Engine<R> {
         let mut seen_inspections = HashSet::new();
         let mut repeated_inspections = HashSet::new();
         let mut direct_answer: Option<(String, ArtifactId)> = None;
+        // A work response runs in order: protocol mistakes become feedback,
+        // and actions after the first one that waits are queued.
+        let (response, queued, notes) = if session::uses_session(task, mode) {
+            let plan = actions::plan_work_response(response);
+            (plan.now, plan.queued, plan.notes)
+        } else {
+            (response, Vec::new(), Vec::new())
+        };
+        self.protocol_feedback(id, &notes).await?;
         let has_inspections = response.iter().any(|event| {
             matches!(event, ProviderEvent::ToolRequest(call) if matches!(call.name.as_str(), "file.read" | "search.text"))
         });
@@ -1453,14 +1483,14 @@ impl<R: Repository + 'static> Engine<R> {
                 }
                 if task.work.is_some() && call.name == "task.delegate" {
                     match self
-                        .validate_integrated_plan(&task, &agent, &call.arguments_json)
+                        .validate_integrated_plan(task, agent, &call.arguments_json)
                         .await
                     {
                         Ok(()) => {}
                         Err(error @ EngineError::InvalidDelegationPlan(_))
                         | Err(error @ EngineError::InvalidToolArguments(_)) => {
                             Box::pin(self.reject_work_action(
-                                &task,
+                                task,
                                 "task.delegate",
                                 &call.arguments_json,
                                 &error,
@@ -1482,10 +1512,10 @@ impl<R: Repository + 'static> Engine<R> {
                     }
                     "task.complete" if task.work.is_some() => {
                         if let Err(error) =
-                            self.validate_completion(&task, &call.arguments_json).await
+                            self.validate_completion(task, &call.arguments_json).await
                         {
                             Box::pin(self.reject_work_action(
-                                &task,
+                                task,
                                 "task.complete",
                                 &call.arguments_json,
                                 &error,
@@ -1608,7 +1638,7 @@ impl<R: Repository + 'static> Engine<R> {
             ));
         }
         if !proposals.is_empty() {
-            self.validate_delegation_proposals(&task, &agent, &proposals)
+            self.validate_delegation_proposals(task, agent, &proposals)
                 .await?;
         }
         for event in response {
@@ -1709,7 +1739,7 @@ impl<R: Repository + 'static> Engine<R> {
                             )?]
                         };
                         if let Err(error) = self
-                            .validate_delegation_proposals(&task, &agent, &proposals)
+                            .validate_delegation_proposals(task, agent, &proposals)
                             .await
                         {
                             self.record(
@@ -1898,7 +1928,7 @@ impl<R: Repository + 'static> Engine<R> {
                             continue;
                         }
                         "task.complete" if task.work.is_some() => {
-                            self.validate_completion(&task, &request.arguments_json)
+                            self.validate_completion(task, &request.arguments_json)
                                 .await?;
                         }
                         "file.patch" => {
@@ -1923,7 +1953,7 @@ impl<R: Repository + 'static> Engine<R> {
                                 .ok_or(EngineError::WorkflowNotConfigured)?;
                             let mut proposals = Vec::new();
                             for patch in args.into_patches() {
-                                if !integrated::task_owns_path(&task, &patch.path) {
+                                if !integrated::task_owns_path(task, &patch.path) {
                                     return Err(ToolError::OutsideWorkspace.into());
                                 }
                                 proposals.push(workspace.propose_replacement(
@@ -1957,7 +1987,7 @@ impl<R: Repository + 'static> Engine<R> {
                                 serde_json::from_str(&request.arguments_json)?;
                             command_spec(&args, Path::new("."))?;
                             if let Some(report_id) =
-                                self.reusable_verification_report(&task, &args).await?
+                                self.reusable_verification_report(task, &args).await?
                             {
                                 let feedback = format!(
                                     "This exact verification already passed after the latest approved workspace patch. Reuse test_report artifact {report_id} and continue to task.complete when acceptance criteria are met. Do not rerun it unless a later approved patch changes the workspace."
@@ -2013,8 +2043,27 @@ impl<R: Repository + 'static> Engine<R> {
             self.finish_task(id, summary, vec![artifact_id]).await?;
             return Ok(());
         }
+        if !queued.is_empty() {
+            let status = self
+                .repo
+                .task(id)
+                .await?
+                .ok_or(EngineError::TaskNotFound)?
+                .status;
+            if matches!(status, TaskStatus::Running | TaskStatus::WaitingApproval) {
+                self.record(
+                    Some(id),
+                    CanonicalEventKind::ActionsQueued { actions: queued },
+                )
+                .await?;
+                inspected_workspace = true;
+            } else {
+                self.clear_queue(id, &queued, Some("the action before them stopped the task"))
+                    .await?;
+            }
+        }
         if !waiting_approval {
-            if inspected_workspace {
+            if inspected_workspace || !notes.is_empty() {
                 self.transition(id, TaskStatus::Ready).await?;
                 return Ok(());
             }
@@ -2029,6 +2078,22 @@ impl<R: Repository + 'static> Engine<R> {
             self.finish_task(id, response_text, vec![]).await?;
         }
         Ok(())
+    }
+
+    async fn agent_or_default(&self, owner: AgentId) -> Result<AgentProfile, EngineError> {
+        Ok(self.repo.agent(owner).await?.unwrap_or(AgentProfile {
+            id: owner,
+            name: "Default Agent".into(),
+            role: "software_developer".into(),
+            provider: self.default_provider.clone(),
+            model: self.default_model.clone(),
+            system_prompt: self.system_prompt.clone(),
+            tools: vec!["file.patch".into(), "process.test".into()],
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            enabled: true,
+            allowed_targets: vec![],
+            delegation_limits: None,
+        }))
     }
 
     async fn pause_for_loop_recovery(
@@ -3363,6 +3428,7 @@ impl<R: Repository + 'static> Engine<R> {
             CanonicalEventKind::ProviderStarted => "provider_started",
             CanonicalEventKind::Escalated { .. } => "escalated",
             CanonicalEventKind::AwaitingHumanDecision { .. } => "awaiting_human_decision",
+            CanonicalEventKind::ActionsQueued { .. } => "actions_queued",
             CanonicalEventKind::ProviderCompleted => "provider_completed",
             CanonicalEventKind::ProviderFailed(_) => "request_or_task_failed",
             CanonicalEventKind::ProviderWarning(_) => "provider_warning",
