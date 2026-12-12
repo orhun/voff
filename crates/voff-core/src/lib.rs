@@ -398,6 +398,32 @@ pub enum CanonicalEventKind {
         reason: String,
     },
 }
+/// Who wrote one entry of a task's model session transcript.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TranscriptRole {
+    System,
+    User,
+    Assistant,
+    /// A tool result returned to the model (untrusted data).
+    Tool,
+}
+
+/// One message of a task's persistent, multi-turn model session.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptEntry {
+    pub task_id: TaskId,
+    /// Position in the transcript, from zero.
+    pub seq: u32,
+    pub role: TranscriptRole,
+    pub content: String,
+    /// Number of session events already reflected in the transcript when
+    /// this entry was written; later events are synced as tool results.
+    pub cursor: u64,
+    /// Shortened to keep the session within its context window.
+    #[serde(default)]
+    pub condensed: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CanonicalEvent {
     pub id: EventId,

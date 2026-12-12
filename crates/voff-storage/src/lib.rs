@@ -43,6 +43,16 @@ pub trait Repository: Send + Sync {
         to: TaskStatus,
         event: CanonicalEvent,
     ) -> Result<Task, RepositoryError>;
+    /// Append one entry to a task's model session transcript.
+    async fn append_transcript(&self, entry: TranscriptEntry) -> Result<(), RepositoryError>;
+    /// A task's transcript, in order.
+    async fn transcript(&self, task: TaskId) -> Result<Vec<TranscriptEntry>, RepositoryError>;
+    /// Replace a task's transcript (used to condense it in place).
+    async fn replace_transcript(
+        &self,
+        task: TaskId,
+        entries: Vec<TranscriptEntry>,
+    ) -> Result<(), RepositoryError>;
 }
 #[derive(Default)]
 struct State {
@@ -53,6 +63,7 @@ struct State {
     approvals: HashMap<ApprovalId, Approval>,
     artifacts: HashMap<ArtifactId, Artifact>,
     dependencies: Vec<TaskDependency>,
+    transcripts: HashMap<TaskId, Vec<TranscriptEntry>>,
 }
 #[derive(Clone, Default)]
 pub struct InMemoryRepository {
@@ -173,6 +184,34 @@ impl Repository for InMemoryRepository {
         let result = task.clone();
         state.events.push(event);
         Ok(result)
+    }
+    async fn append_transcript(&self, entry: TranscriptEntry) -> Result<(), RepositoryError> {
+        self.state
+            .write()
+            .await
+            .transcripts
+            .entry(entry.task_id)
+            .or_default()
+            .push(entry);
+        Ok(())
+    }
+    async fn transcript(&self, task: TaskId) -> Result<Vec<TranscriptEntry>, RepositoryError> {
+        Ok(self
+            .state
+            .read()
+            .await
+            .transcripts
+            .get(&task)
+            .cloned()
+            .unwrap_or_default())
+    }
+    async fn replace_transcript(
+        &self,
+        task: TaskId,
+        entries: Vec<TranscriptEntry>,
+    ) -> Result<(), RepositoryError> {
+        self.state.write().await.transcripts.insert(task, entries);
+        Ok(())
     }
 }
 
@@ -736,6 +775,67 @@ impl Repository for SqliteRepository {
         })
         .await
     }
+
+    async fn append_transcript(&self, entry: TranscriptEntry) -> Result<(), RepositoryError> {
+        let task_id = entry.task_id.to_string();
+        let seq = entry.seq;
+        let data = Self::encode(&entry)?;
+        self.call(move |connection| {
+            connection
+                .execute(
+                    "INSERT OR REPLACE INTO transcripts(task_id,seq,data) VALUES(?1,?2,?3)",
+                    rusqlite::params![task_id, seq, data],
+                )
+                .map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn transcript(&self, task: TaskId) -> Result<Vec<TranscriptEntry>, RepositoryError> {
+        self.call(move |connection| {
+            let mut query = connection
+                .prepare("SELECT data FROM transcripts WHERE task_id=?1 ORDER BY seq")
+                .map_err(db)?;
+            query
+                .query_map([task.to_string()], |row| row.get::<_, String>(0))
+                .map_err(db)?
+                .map(|value| Self::decode(value.map_err(db)?))
+                .collect()
+        })
+        .await
+    }
+
+    async fn replace_transcript(
+        &self,
+        task: TaskId,
+        entries: Vec<TranscriptEntry>,
+    ) -> Result<(), RepositoryError> {
+        let encoded = entries
+            .iter()
+            .map(|entry| Ok((entry.seq, Self::encode(entry)?)))
+            .collect::<Result<Vec<_>, RepositoryError>>()?;
+        self.call(move |connection| {
+            let transaction = connection.transaction().map_err(db)?;
+            transaction
+                .execute(
+                    "DELETE FROM transcripts WHERE task_id=?1",
+                    [task.to_string()],
+                )
+                .map_err(db)?;
+            for (seq, data) in encoded {
+                transaction
+                    .execute(
+                        "INSERT INTO transcripts(task_id,seq,data) VALUES(?1,?2,?3)",
+                        rusqlite::params![task.to_string(), seq, data],
+                    )
+                    .map_err(db)?;
+            }
+            transaction.commit().map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 fn load_task(transaction: &rusqlite::Transaction<'_>, id: TaskId) -> Result<Task, RepositoryError> {
@@ -788,6 +888,66 @@ mod tests {
                 .status,
             TaskStatus::Ready
         );
+        transcript_contract(r).await;
+    }
+    async fn transcript_contract<R: Repository>(r: &R) {
+        let task = TaskId::new();
+        let other = TaskId::new();
+        let entry = |task_id, seq, role, content: &str| TranscriptEntry {
+            task_id,
+            seq,
+            role,
+            content: content.into(),
+            cursor: u64::from(seq),
+            condensed: false,
+        };
+        r.append_transcript(entry(task, 0, TranscriptRole::System, "system"))
+            .await
+            .unwrap();
+        r.append_transcript(entry(other, 0, TranscriptRole::System, "other"))
+            .await
+            .unwrap();
+        r.append_transcript(entry(task, 1, TranscriptRole::User, "objective"))
+            .await
+            .unwrap();
+        r.append_transcript(entry(task, 2, TranscriptRole::Tool, "long result"))
+            .await
+            .unwrap();
+        let read = r.transcript(task).await.unwrap();
+        assert_eq!(
+            read.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(),
+            ["system", "objective", "long result"]
+        );
+        let mut condensed = read.clone();
+        condensed[2].content = "short".into();
+        condensed[2].condensed = true;
+        r.replace_transcript(task, condensed.clone()).await.unwrap();
+        assert_eq!(r.transcript(task).await.unwrap(), condensed);
+        assert_eq!(r.transcript(other).await.unwrap().len(), 1);
+        assert!(r.transcript(TaskId::new()).await.unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn sqlite_transcripts_survive_reopen() {
+        let path = std::env::temp_dir().join(format!("voff-tr-{}.db", uuid::Uuid::new_v4()));
+        let task = TaskId::new();
+        {
+            let r = SqliteRepository::open(&path).await.unwrap();
+            r.append_transcript(TranscriptEntry {
+                task_id: task,
+                seq: 0,
+                role: TranscriptRole::Assistant,
+                content: "calls".into(),
+                cursor: 7,
+                condensed: false,
+            })
+            .await
+            .unwrap();
+        }
+        let r = SqliteRepository::open(&path).await.unwrap();
+        let read = r.transcript(task).await.unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].cursor, 7);
+        let _ = std::fs::remove_file(path);
     }
     #[tokio::test]
     async fn memory_contract() {
@@ -876,6 +1036,7 @@ mod tests {
                 "task_dependencies",
                 "tasks",
                 "team_settings",
+                "transcripts",
             ]
         );
     }

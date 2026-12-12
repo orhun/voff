@@ -57,3 +57,10 @@ CREATE TABLE IF NOT EXISTS composer_history (
 
 CREATE INDEX IF NOT EXISTS composer_history_workspace_id
     ON composer_history(workspace, id);
+
+CREATE TABLE IF NOT EXISTS transcripts (
+    task_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (task_id, seq)
+);

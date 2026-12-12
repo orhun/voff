@@ -3,6 +3,7 @@ mod budget;
 mod coordination;
 mod integrated;
 mod loops;
+mod session;
 mod supervisor;
 mod waiting;
 pub use budget::{
@@ -13,6 +14,7 @@ pub use coordination::{
 };
 pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
 use serde::{Deserialize, Serialize};
+pub use session::{CONDENSED_MARKER, DEFAULT_CONTEXT_WINDOW_CHARS};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -121,6 +123,7 @@ pub struct Engine<R: Repository> {
     max_turns: u32,
     /// Consecutive attempts without new evidence before a task escalates.
     max_stalled_attempts: u32,
+    context_window_chars: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -443,6 +446,7 @@ impl<R: Repository + 'static> Engine<R> {
             max_repairs: budget::DEFAULT_MAX_REPAIRS,
             max_turns: budget::DEFAULT_MAX_TURNS,
             max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
+            context_window_chars: session::DEFAULT_CONTEXT_WINDOW_CHARS,
         }
     }
     /// Longest pause between two background supervisor passes. Events wake
@@ -1160,84 +1164,123 @@ impl<R: Repository + 'static> Engine<R> {
             owner_prompt
         };
         let tool_choice = ToolChoice::Auto;
-        let dependency_context = self.dependency_context(id).await?;
-        let user_content = dependency_context.map_or_else(
-            || task.objective.clone(),
-            |context| prompts::dependency_results(&task.objective, &context),
-        );
-        let user_content = if let Some(previous) = task.retry_of {
-            let proposals = self
-                .repo
-                .approvals(self.session)
-                .await?
-                .into_iter()
-                .filter(|approval| {
-                    approval.task_id == previous && approval.decision == ApprovalDecision::Denied
-                })
-                .map(|approval| compact_denied_action(&approval.action, &approval.reason))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let feedback = self
-                .repo
-                .events(self.session)
-                .await?
-                .into_iter()
-                .filter(|event| event.task_id == Some(previous))
-                .filter_map(|event| match event.kind {
-                    CanonicalEventKind::LeadReviewFinished {
-                        approved: false,
-                        reason,
-                        ..
-                    } => Some(reason),
-                    _ => None,
-                })
-                .rev()
-                .take(2)
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!(
-                "{user_content}\n\n{}",
-                revision_context(&feedback, &proposals)
-            )
+        // A session that already started resends its transcript; only a
+        // first turn builds the system and user messages.
+        let continuing = if session::uses_session(&task, mode) {
+            Box::pin(self.continue_session(&task)).await?
         } else {
-            user_content
+            None
         };
-        let user_content = if task.retry_of.is_none() {
-            let artifacts = self.repo.artifacts().await?;
-            let events = self.repo.events(self.session).await?;
-            let feedback_times = events
-                .iter()
-                .filter_map(|event| match event.kind {
-                    CanonicalEventKind::ArtifactPublished { artifact_id, .. } => {
-                        Some((artifact_id, event.created_at))
-                    }
-                    _ => None,
-                })
-                .collect::<HashMap<_, _>>();
-            let feedback = artifacts
-                .into_iter()
-                .filter(|artifact| {
-                    artifact.producer == task.id
-                        && artifact.kind == "workflow_feedback"
-                        && artifact.location == "automatic-repair"
-                })
-                .max_by_key(|artifact| feedback_times.get(&artifact.id));
-            feedback.map_or(user_content.clone(), |artifact| {
+        let messages = if let Some(messages) = continuing {
+            messages
+        } else {
+            let dependency_context = self.dependency_context(id).await?;
+            let user_content = dependency_context.map_or_else(
+                || task.objective.clone(),
+                |context| prompts::dependency_results(&task.objective, &context),
+            );
+            let user_content = if let Some(previous) = task.retry_of {
+                let proposals = self
+                    .repo
+                    .approvals(self.session)
+                    .await?
+                    .into_iter()
+                    .filter(|approval| {
+                        approval.task_id == previous
+                            && approval.decision == ApprovalDecision::Denied
+                    })
+                    .map(|approval| compact_denied_action(&approval.action, &approval.reason))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let feedback = self
+                    .repo
+                    .events(self.session)
+                    .await?
+                    .into_iter()
+                    .filter(|event| event.task_id == Some(previous))
+                    .filter_map(|event| match event.kind {
+                        CanonicalEventKind::LeadReviewFinished {
+                            approved: false,
+                            reason,
+                            ..
+                        } => Some(reason),
+                        _ => None,
+                    })
+                    .rev()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 format!(
-                    "{user_content}\n\nLatest automatic repair feedback:\n{}",
-                    artifact.preview
+                    "{user_content}\n\n{}",
+                    revision_context(&feedback, &proposals)
                 )
-            })
-        } else {
-            user_content
+            } else {
+                user_content
+            };
+            let user_content = if task.retry_of.is_none() {
+                let artifacts = self.repo.artifacts().await?;
+                let events = self.repo.events(self.session).await?;
+                let feedback_times = events
+                    .iter()
+                    .filter_map(|event| match event.kind {
+                        CanonicalEventKind::ArtifactPublished { artifact_id, .. } => {
+                            Some((artifact_id, event.created_at))
+                        }
+                        _ => None,
+                    })
+                    .collect::<HashMap<_, _>>();
+                let feedback = artifacts
+                    .into_iter()
+                    .filter(|artifact| {
+                        artifact.producer == task.id
+                            && artifact.kind == "workflow_feedback"
+                            && artifact.location == "automatic-repair"
+                    })
+                    .max_by_key(|artifact| feedback_times.get(&artifact.id));
+                feedback.map_or(user_content.clone(), |artifact| {
+                    format!(
+                        "{user_content}\n\nLatest automatic repair feedback:\n{}",
+                        artifact.preview
+                    )
+                })
+            } else {
+                user_content
+            };
+            let criteria = task
+                .acceptance_criteria
+                .iter()
+                .map(|criterion| format!("- {criterion}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let user_content = prompts::acceptance_criteria(&user_content, &criteria);
+            let messages = vec![
+                CanonicalMessage {
+                    id: MessageId::new(),
+                    role: MessageRole::System,
+                    content: {
+                        let context = self.workspace_context_for_task(&task).await?;
+                        context.map_or_else(
+                            || owner_prompt.clone(),
+                            |context| {
+                                prompts::system_prompt_with_workspace_context(
+                                    &owner_prompt,
+                                    &context,
+                                )
+                            },
+                        )
+                    },
+                },
+                CanonicalMessage {
+                    id: MessageId::new(),
+                    role: MessageRole::User,
+                    content: user_content,
+                },
+            ];
+            if session::uses_session(&task, mode) {
+                Box::pin(self.start_session(&task, &messages)).await?;
+            }
+            messages
         };
-        let criteria = task
-            .acceptance_criteria
-            .iter()
-            .map(|criterion| format!("- {criterion}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let user_content = prompts::acceptance_criteria(&user_content, &criteria);
         let approved_continuation = self
             .repo
             .approvals(self.session)
@@ -1262,29 +1305,7 @@ impl<R: Repository + 'static> Engine<R> {
             } else {
                 agent.model.clone()
             },
-            messages: vec![
-                CanonicalMessage {
-                    id: MessageId::new(),
-                    role: MessageRole::System,
-                    content: {
-                        let context = self.workspace_context_for_task(&task).await?;
-                        context.map_or_else(
-                            || owner_prompt.clone(),
-                            |context| {
-                                prompts::system_prompt_with_workspace_context(
-                                    &owner_prompt,
-                                    &context,
-                                )
-                            },
-                        )
-                    },
-                },
-                CanonicalMessage {
-                    id: MessageId::new(),
-                    role: MessageRole::User,
-                    content: user_content,
-                },
-            ],
+            messages,
             tools,
             tool_choice,
             max_output_tokens: Some(output_tokens),
@@ -1384,6 +1405,9 @@ impl<R: Repository + 'static> Engine<R> {
             }
             other => other?,
         };
+        if session::uses_session(&task, mode) {
+            Box::pin(self.record_session_turn(id, &response)).await?;
+        }
         let mut waiting_approval = false;
         let mut inspected_workspace = false;
         let mut response_text = String::new();
