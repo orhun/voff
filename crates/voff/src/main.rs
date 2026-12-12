@@ -447,6 +447,19 @@ async fn save_team(repository: &SqliteRepository, draft: &SetupDraft) -> Result<
     Ok(())
 }
 
+/// Write a default `.voff/policy.json` for the workspace's languages when it
+/// has none, and say what happened. An existing policy is left unchanged.
+fn default_policy_notice(workspace: &Path) -> String {
+    match voff_engine::write_default_project_policy(workspace) {
+        Ok(Some(path)) => format!(
+            " Default project policy written to {}; edit it to change the checks and allowed commands.",
+            path.display()
+        ),
+        Ok(None) => String::new(),
+        Err(error) => format!(" Default project policy was not written: {error}."),
+    }
+}
+
 fn save_workspace_team_config(
     draft: &SetupDraft,
     setup_prompts: &onboarding::SetupPrompts,
@@ -894,16 +907,19 @@ async fn run(
                 let update_notice = startup_notice
                     .take()
                     .unwrap_or_else(|| default_notice.into());
-                startup_notice = Some(
-                    match save_workspace_team_config(&draft, &startup.setup_prompts) {
-                        Ok(path) => {
-                            format!("{update_notice} Team config saved to {}.", path.display())
-                        }
-                        Err(error) => {
-                            format!("{update_notice} Team config was not saved: {error}.")
-                        }
-                    },
-                );
+                let config_notice = match save_workspace_team_config(&draft, &startup.setup_prompts)
+                {
+                    Ok(path) => {
+                        format!("{update_notice} Team config saved to {}.", path.display())
+                    }
+                    Err(error) => {
+                        format!("{update_notice} Team config was not saved: {error}.")
+                    }
+                };
+                startup_notice = Some(format!(
+                    "{config_notice}{}",
+                    default_policy_notice(&draft.working_directory)
+                ));
             }
             Some((tui::TuiExit::Workspace(workspace), _)) => return Ok(Some(workspace)),
             None => return Ok(None),
@@ -1429,6 +1445,29 @@ mod tests {
         let mut unsupported = setup;
         unsupported.developers[0].provider = ProviderChoice::Ollama;
         assert!(config_from_setup(&unsupported).is_err());
+    }
+
+    #[test]
+    fn onboarding_writes_a_default_policy_once() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("Cargo.toml"), "[package]\n").unwrap();
+        let notice = default_policy_notice(directory.path());
+        assert!(
+            notice.contains("Default project policy written"),
+            "{notice}"
+        );
+        let path = directory.path().join(voff_engine::PROJECT_POLICY_PATH);
+        let policy = voff_engine::ProjectPolicy::load(directory.path()).unwrap();
+        assert!(policy.allows_command(&["cargo".into(), "check".into()]));
+        fs::write(&path, "{\"max_patch_lines\": 9}").unwrap();
+        assert_eq!(default_policy_notice(directory.path()), "");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{\"max_patch_lines\": 9}"
+        );
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(default_policy_notice(empty.path()), "");
+        assert!(!empty.path().join(".voff").exists());
     }
 
     #[test]

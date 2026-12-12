@@ -29,6 +29,30 @@ neither read nor change it, and nothing in it comes from a model.
 No entry may be a shell. A malformed file stops Voff from starting, so
 it never runs without the checks you wrote.
 
+## The default policy
+
+When setup finishes and the workspace has no `.voff/policy.json`, Voff
+writes one for the languages it finds. It never changes an existing
+file, so your edits stay. If no known language is found, nothing is
+written.
+
+| Found | Checks | Allowed commands |
+|---|---|---|
+| `Cargo.toml` | none | `cargo check *`, `cargo test *` |
+| `tsconfig.json` | `node --check` on `.js`, `.mjs`, `.cjs` | `npx --no-install tsc --noEmit` |
+| `package.json` | `node --check` on `.js`, `.mjs`, `.cjs` | `npm test` |
+| `pyproject.toml`, `requirements.txt` or `setup.py` | `ruff check` if ruff is configured, else `python3 -m py_compile`, on `.py` | `python3 -m pytest *` |
+
+A check runs on a private copy of one proposed file, before the patch
+is applied. `cargo check` and `tsc --noEmit` judge the whole project,
+so they cannot see a patch that is not applied yet. They are allowed
+commands instead: an agent runs them after its patch is applied,
+without a review. Rust and TypeScript patches therefore go to the Team
+Lead.
+
+A check is added only when its program is installed. A missing program
+would fail every patch it covers.
+
 ## Who approves what
 
 Each proposed action goes through a fixed rule table. The first matching
