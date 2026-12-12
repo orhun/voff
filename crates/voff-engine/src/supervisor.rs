@@ -30,13 +30,10 @@ pub async fn recover_interrupted_turns<R: Repository + ?Sized>(
         .await?
         .into_iter()
         .filter_map(|event| event.task_id)
-        .collect::<HashSet<_>>();
-    let tasks = repo
-        .tasks()
-        .await?
+        .collect::<HashSet<_>>()
         .into_iter()
-        .filter(|task| session_tasks.contains(&task.id))
         .collect::<Vec<_>>();
+    let tasks = repo.tasks_by_ids(&session_tasks).await?;
     let mut recovered = Vec::new();
     for task in tasks.iter().filter(|task| {
         task.status == TaskStatus::Running
@@ -146,8 +143,7 @@ impl<R: Repository + 'static> Engine<R> {
         }
         let session_tasks = self.session_task_ids().await?;
         let tasks = self
-            .repo
-            .tasks()
+            .session_tasks()
             .await?
             .into_iter()
             .filter(|task| session_tasks.contains(&task.id))
@@ -167,7 +163,7 @@ impl<R: Repository + 'static> Engine<R> {
         {
             return Ok(true);
         }
-        let dependencies = self.repo.dependencies().await?;
+        let dependencies = self.session_dependencies().await?;
         let startable = |task: &Task| {
             !tasks.iter().any(|retry| retry.retry_of == Some(task.id))
                 && parent_allows_scheduling(task, &tasks)

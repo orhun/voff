@@ -944,11 +944,8 @@ async fn run_session(
     let existing_agents = repo.agents().await?;
     let session_tasks = session_task_ids(repo.as_ref(), session.id).await?;
     let mut existing_tasks = repo
-        .tasks()
-        .await?
-        .into_iter()
-        .filter(|task| session_tasks.contains(&task.id))
-        .collect::<Vec<_>>();
+        .tasks_by_ids(&session_tasks.iter().copied().collect::<Vec<_>>())
+        .await?;
     existing_tasks.sort_by_key(|task| std::cmp::Reverse(task.created_at));
     let mut agent_profiles = Vec::new();
     let mut agent_provider_kinds = HashMap::new();
@@ -1072,19 +1069,10 @@ async fn run_session(
         .iter()
         .filter_map(|event| event.task_id)
         .collect::<HashSet<_>>();
-    let tasks = repo
-        .tasks()
-        .await?
-        .into_iter()
-        .filter(|task| task_ids.contains(&task.id))
-        .collect::<Vec<_>>();
+    let scoped_ids = task_ids.iter().copied().collect::<Vec<_>>();
+    let tasks = repo.tasks_by_ids(&scoped_ids).await?;
     let approvals = repo.approvals(session.id).await?;
-    let artifacts = repo
-        .artifacts()
-        .await?
-        .into_iter()
-        .filter(|artifact| task_ids.contains(&artifact.producer))
-        .collect();
+    let artifacts = repo.artifacts_for_tasks(&scoped_ids).await?;
     let known_agents = repo
         .agents()
         .await?

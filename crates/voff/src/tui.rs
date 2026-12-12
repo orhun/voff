@@ -2276,6 +2276,18 @@ fn format_event(kind: &CanonicalEventKind) -> String {
         CanonicalEventKind::Escalated { reason } => {
             format!("escalated · automatic work stopped: {}", sanitize(reason))
         }
+        CanonicalEventKind::ActionsQueued { actions } if actions.is_empty() => {
+            "queued actions resumed".into()
+        }
+        CanonicalEventKind::ActionsQueued { actions } => format!(
+            "{} queued action(s) run after the pending approval: {}",
+            actions.len(),
+            actions
+                .iter()
+                .map(|action| action.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         CanonicalEventKind::AwaitingHumanDecision { reason } => format!(
             "awaiting human decision · retry, re-plan or cancel: {}",
             sanitize(reason)

@@ -345,7 +345,7 @@ async fn related_outputs_are_integrated_and_tested_before_parent_completion() {
         requests
             .iter()
             .filter(|r| r.task_id == integration.id)
-            .any(|r| r.messages[0].content.contains("test_report"))
+            .any(|r| r.messages.iter().any(|m| m.content.contains("test_report")))
     );
 }
 
@@ -411,14 +411,17 @@ async fn incomplete_completion_feedback_keeps_work_active_for_correction() {
     );
     let requests = provider.requests.lock().await;
     assert_eq!(requests.len(), 3);
+    // The second turn continues the task's session: the feedback reaches
+    // the model as a tool result instead of a rebuilt system prompt.
+    let second = requests[1]
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(second.contains("workflow_feedback"), "{second}");
     assert!(
-        requests[1].messages[0]
-            .content
-            .contains("Host workflow feedback")
-    );
-    assert!(
-        requests[1].messages[0]
-            .content
-            .contains("missing evidence entries for criterion(s): 1")
+        second.contains("missing evidence entries for criterion(s): 1"),
+        "{second}"
     );
 }

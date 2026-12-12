@@ -57,3 +57,14 @@ CREATE TABLE IF NOT EXISTS composer_history (
 
 CREATE INDEX IF NOT EXISTS composer_history_workspace_id
     ON composer_history(workspace, id);
+
+CREATE TABLE IF NOT EXISTS transcripts (
+    task_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (task_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS events_session ON events(session_id, created_at);
+CREATE INDEX IF NOT EXISTS approvals_task ON approvals(task_id);
+CREATE INDEX IF NOT EXISTS artifacts_task ON artifacts(task_id);
