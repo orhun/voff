@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 pub mod capture;
 pub mod counting;
+pub mod work;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;

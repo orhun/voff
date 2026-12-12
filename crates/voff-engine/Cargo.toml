@@ -20,6 +20,7 @@ tracing.workspace = true
 voff-prompts = { version = "0.1.1", path = "../voff-prompts" }
 sha2.workspace = true
 futures-util = "0.3"
+tempfile = "3"
 [dev-dependencies]
 async-trait.workspace = true
 voff-provider = { workspace = true, features = ["test-support"] }

@@ -4,6 +4,7 @@ mod budget;
 mod coordination;
 mod integrated;
 mod loops;
+mod policy;
 mod session;
 mod supervisor;
 mod waiting;
@@ -14,6 +15,7 @@ pub use coordination::{
     CHILD_COMPLETED_PREFIX, DEPENDENCY_FAILED_PREFIX, INTERRUPTED_REVIEW_PREFIX,
 };
 pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
+pub use policy::{PROJECT_POLICY_PATH, PatchCheck, ProjectPolicy};
 use serde::{Deserialize, Serialize};
 pub use session::{CONDENSED_MARKER, DEFAULT_CONTEXT_WINDOW_CHARS};
 use std::{
@@ -69,6 +71,8 @@ pub enum EngineError {
     ContinuationLimit,
     #[error("invalid delegation plan: {0}")]
     InvalidDelegationPlan(String),
+    #[error("invalid project policy: {0}")]
+    InvalidProjectPolicy(String),
     #[error("team coordination must go through the configured Team Lead")]
     TeamLeadRequired,
     #[error(
@@ -102,6 +106,8 @@ pub struct Engine<R: Repository> {
     workspace_context: Option<String>,
     workspace: Option<ScopedWorkspace>,
     executor: Option<ControlledExecutor>,
+    /// The workspace's own policy file; the default without one.
+    project_policy: ProjectPolicy,
     approval_lock: Mutex<()>,
     scheduler_lock: Mutex<()>,
     task_start_lock: Mutex<()>,
@@ -479,6 +485,7 @@ impl<R: Repository + 'static> Engine<R> {
             workspace_context: None,
             workspace: None,
             executor: None,
+            project_policy: ProjectPolicy::default(),
             approval_lock: Mutex::new(()),
             scheduler_lock: Mutex::new(()),
             task_start_lock: Mutex::new(()),
@@ -513,6 +520,7 @@ impl<R: Repository + 'static> Engine<R> {
     pub fn with_safe_workflow(mut self, root: &Path) -> Result<Self, EngineError> {
         self.workspace = Some(ScopedWorkspace::new(root, 1024 * 1024)?);
         self.executor = Some(ControlledExecutor::new(root)?);
+        self.project_policy = ProjectPolicy::load(root)?;
         Ok(self)
     }
     /// Route routine approvals and recoverable failures through the configured
@@ -2036,6 +2044,11 @@ impl<R: Repository + 'static> Engine<R> {
                                     },
                                 };
                                 proposals.push(proposal);
+                            }
+                            // Deterministic checks run before any review: a
+                            // failing patch never reaches a reviewer.
+                            if problem.is_none() {
+                                problem = Box::pin(self.precheck_patch(&proposals)).await?;
                             }
                             if let Some(problem) = problem {
                                 self.protocol_feedback(
