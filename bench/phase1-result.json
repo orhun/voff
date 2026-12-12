@@ -1,0 +1,107 @@
+{
+  "baseline": {
+    "input_chars_total": 82725,
+    "model_calls": 8
+  },
+  "exp6": {
+    "calls_by_role": {
+      "lead": 1,
+      "review": 1,
+      "worker": 2
+    },
+    "foreign_artifacts": 0,
+    "input_chars_by_role": {
+      "lead": 9529,
+      "review": 7276,
+      "worker": 13347
+    },
+    "input_chars_total": 30152,
+    "model_calls": 4,
+    "requests": [
+      {
+        "input_chars": 9529,
+        "kind": "work",
+        "message_chars": 4116,
+        "role": "lead",
+        "tool_chars": 5413
+      },
+      {
+        "input_chars": 6140,
+        "kind": "work",
+        "message_chars": 2604,
+        "role": "worker",
+        "tool_chars": 3536
+      },
+      {
+        "input_chars": 7207,
+        "kind": "work",
+        "message_chars": 3671,
+        "role": "worker",
+        "tool_chars": 3536
+      },
+      {
+        "input_chars": 7276,
+        "kind": "task.complete",
+        "message_chars": 6348,
+        "role": "review",
+        "tool_chars": 928
+      }
+    ],
+    "scenario": "EXP-6",
+    "storage_read_calls": 395,
+    "storage_read_calls_per_model_call": 98.75,
+    "storage_rows_per_model_call": 1433.25,
+    "storage_rows_read": 5733
+  },
+  "exp6_with_foreign_history": {
+    "calls_by_role": {
+      "lead": 1,
+      "review": 1,
+      "worker": 2
+    },
+    "foreign_artifacts": 1000,
+    "input_chars_by_role": {
+      "lead": 9529,
+      "review": 7276,
+      "worker": 13347
+    },
+    "input_chars_total": 30152,
+    "model_calls": 4,
+    "requests": [
+      {
+        "input_chars": 9529,
+        "kind": "work",
+        "message_chars": 4116,
+        "role": "lead",
+        "tool_chars": 5413
+      },
+      {
+        "input_chars": 6140,
+        "kind": "work",
+        "message_chars": 2604,
+        "role": "worker",
+        "tool_chars": 3536
+      },
+      {
+        "input_chars": 7207,
+        "kind": "work",
+        "message_chars": 3671,
+        "role": "worker",
+        "tool_chars": 3536
+      },
+      {
+        "input_chars": 7276,
+        "kind": "task.complete",
+        "message_chars": 6348,
+        "role": "review",
+        "tool_chars": 928
+      }
+    ],
+    "scenario": "EXP-6",
+    "storage_read_calls": 395,
+    "storage_read_calls_per_model_call": 98.75,
+    "storage_rows_per_model_call": 1433.25,
+    "storage_rows_read": 5733
+  },
+  "input_chars_saved_percent": 63.6
+}

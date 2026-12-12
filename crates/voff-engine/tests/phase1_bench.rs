@@ -6,6 +6,14 @@
 //! unrelated history in other sessions. Set `VOFF_BENCH_OUT` to a path to
 //! write the measurement as JSON (bench/phase1-baseline.json was recorded
 //! this way before any Phase 1 change).
+//!
+//! Two workers run the same scenario. The baseline worker takes one action
+//! per turn, as the pre-Phase-1 protocol required. The Phase 1 worker uses
+//! what Phase 1 added: it edits from the workspace snapshot it was given,
+//! sends the edit and its node check in one response, and the project's
+//! policy file lets the checked edit and the allow-listed command run
+//! without a review. `VOFF_BENCH_RESULT_OUT` writes its measurement
+//! (bench/phase1-result.json).
 mod common;
 
 use common::counting::Counting;
@@ -123,6 +131,51 @@ fn worker_step(c: &Call<'_>) -> Response {
     }
 }
 
+/// The Phase 1 worker: one edit and its check in one response, then the
+/// completion citing the test report.
+fn phase1_worker_step(c: &Call<'_>) -> Response {
+    let patched = own_artifacts(c, "task_checkpoint")
+        .iter()
+        .any(|a| a.preview.contains("workspace patch was applied"));
+    if let Some(report) = own_artifacts(c, "test_report").last() {
+        return complete(c, &[report.id]);
+    }
+    let test = ProviderEvent::ToolRequest(StructuredToolRequest {
+        id: ToolCallId::new(),
+        name: "process.test".into(),
+        arguments_json: serde_json::json!({"program": "node", "args": ["app.js"], "purpose": "Run app.js with node", "verification": true}).to_string(),
+    });
+    if patched {
+        return Ok(vec![test, ProviderEvent::Completed]);
+    }
+    let edit = ProviderEvent::ToolRequest(StructuredToolRequest {
+        id: ToolCallId::new(),
+        name: "file.patch".into(),
+        arguments_json: serde_json::json!({"path": "app.js", "edits": [{"old_text": "\"hello\"", "new_text": "\"hi\""}]}).to_string(),
+    });
+    Ok(vec![edit, test, ProviderEvent::Completed])
+}
+
+/// The project policy of the Phase 1 run: JavaScript is parsed before any
+/// patch is approved, and running app.js is allow-listed.
+const PROJECT_POLICY: &str = r#"{
+    "checks": [{"extensions": ["js"], "program": "node", "args": ["--check", "{file}"]}],
+    "allowed_commands": [["node", "app.js"]]
+}"#;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Worker {
+    OneActionPerTurn,
+    Phase1,
+}
+
+fn phase1_script(c: &Call<'_>) -> Option<Response> {
+    match (&c.kind, c.agent) {
+        (Kind::Work, "Api") => Some(phase1_worker_step(c)),
+        _ => script(c),
+    }
+}
+
 fn script(c: &Call<'_>) -> Option<Response> {
     match (&c.kind, c.agent) {
         (Kind::Work, "Lead") => Some(call(
@@ -188,8 +241,16 @@ async fn seed_foreign_history(repo: &InMemoryRepository, owner: AgentId, artifac
 }
 
 async fn run_exp6(foreign_artifacts: usize) -> Measurement {
+    run_exp6_with(foreign_artifacts, Worker::OneActionPerTurn).await
+}
+
+async fn run_exp6_with(foreign_artifacts: usize, worker: Worker) -> Measurement {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("app.js"), ORIGINAL).unwrap();
+    if worker == Worker::Phase1 {
+        std::fs::create_dir_all(dir.path().join(".voff")).unwrap();
+        std::fs::write(dir.path().join(".voff/policy.json"), PROJECT_POLICY).unwrap();
+    }
     let options = Options::default();
     let agents = agents(&options);
     let inner = InMemoryRepository::default();
@@ -200,7 +261,10 @@ async fn run_exp6(foreign_artifacts: usize) -> Measurement {
     let repo = Arc::new(Counting::new(inner.clone()));
     let observer: Arc<dyn Repository> = Arc::new(inner.clone());
     let recorder = Arc::new(Recorder {
-        team: Arc::new(Team::new(observer.clone(), script)),
+        team: Arc::new(match worker {
+            Worker::OneActionPerTurn => Team::new(observer.clone(), script),
+            Worker::Phase1 => Team::new(observer.clone(), phase1_script),
+        }),
         repo: observer,
         requests: Mutex::new(vec![]),
     });
@@ -295,4 +359,45 @@ async fn storage_reads_per_turn_do_not_grow_with_other_sessions() {
         plain.storage_rows_read, with_history.storage_rows_read,
         "rows read per turn grew with 1000 foreign artifacts"
     );
+}
+
+/// Phase 1 acceptance: EXP-6 completes in at most 4 model calls with at
+/// least 40% fewer input characters than bench/phase1-baseline.json.
+#[tokio::test]
+async fn exp6_meets_the_phase1_targets() {
+    let baseline: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../bench/phase1-baseline.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let baseline_chars = baseline["exp6"]["input_chars_total"].as_u64().unwrap() as usize;
+    let baseline_calls = baseline["exp6"]["model_calls"].as_u64().unwrap() as usize;
+    let result = run_exp6_with(0, Worker::Phase1).await;
+    let with_history = run_exp6_with(1_000, Worker::Phase1).await;
+    let saved = 1.0 - result.input_chars_total as f64 / baseline_chars as f64;
+    let report = serde_json::json!({
+        "baseline": {"model_calls": baseline_calls, "input_chars_total": baseline_chars},
+        "exp6": result,
+        "exp6_with_foreign_history": with_history,
+        "input_chars_saved_percent": (saved * 1000.0).round() / 10.0,
+    });
+    let json = serde_json::to_string_pretty(&report).unwrap();
+    println!("{json}");
+    if let Ok(path) = std::env::var("VOFF_BENCH_RESULT_OUT") {
+        std::fs::write(path, format!("{json}\n")).unwrap();
+    }
+    assert!(
+        result.model_calls <= 4,
+        "{} model calls",
+        result.model_calls
+    );
+    assert!(
+        result.input_chars_total * 10 <= baseline_chars * 6,
+        "{} input characters against a baseline of {baseline_chars}",
+        result.input_chars_total
+    );
+    assert_eq!(result.storage_rows_read, with_history.storage_rows_read);
 }
