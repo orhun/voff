@@ -28,6 +28,20 @@ pub trait Repository: Send + Sync {
     async fn tasks(&self) -> Result<Vec<Task>, RepositoryError>;
     async fn append_event(&self, v: CanonicalEvent) -> Result<(), RepositoryError>;
     async fn events(&self, s: SessionId) -> Result<Vec<CanonicalEvent>, RepositoryError>;
+    /// This session's events recorded after `cursor`, in the order they
+    /// were recorded, and the cursor for the next call. Start from 0.
+    /// Events are never removed, so a caller that keeps what it read sees
+    /// every event exactly once and reads only the new ones.
+    async fn events_after(
+        &self,
+        s: SessionId,
+        cursor: u64,
+    ) -> Result<(Vec<CanonicalEvent>, u64), RepositoryError> {
+        let events = self.events(s).await?;
+        let next = events.len() as u64;
+        let skip = usize::try_from(cursor).unwrap_or(usize::MAX);
+        Ok((events.into_iter().skip(skip).collect(), next.max(cursor)))
+    }
     async fn save_approval(&self, v: Approval) -> Result<(), RepositoryError>;
     async fn approval(&self, id: ApprovalId) -> Result<Option<Approval>, RepositoryError>;
     async fn approvals(&self, s: SessionId) -> Result<Vec<Approval>, RepositoryError>;
@@ -149,6 +163,23 @@ impl Repository for InMemoryRepository {
             .filter(|e| e.session_id == s)
             .cloned()
             .collect())
+    }
+    async fn events_after(
+        &self,
+        s: SessionId,
+        cursor: u64,
+    ) -> Result<(Vec<CanonicalEvent>, u64), RepositoryError> {
+        // The cursor is a position in the log of every session.
+        let state = self.state.read().await;
+        let skip = usize::try_from(cursor).unwrap_or(usize::MAX);
+        let events = state
+            .events
+            .iter()
+            .skip(skip)
+            .filter(|e| e.session_id == s)
+            .cloned()
+            .collect();
+        Ok((events, (state.events.len() as u64).max(cursor)))
     }
     async fn save_approval(&self, v: Approval) -> Result<(), RepositoryError> {
         self.state.write().await.approvals.insert(v.id, v);
@@ -474,6 +505,8 @@ fn db(error: rusqlite::Error) -> RepositoryError {
 }
 
 /// Artifacts of a set of tasks, through the task index.
+const EVENTS_AFTER: &str =
+    "SELECT rowid, data FROM events WHERE session_id=?1 AND rowid>?2 ORDER BY rowid";
 const ARTIFACTS_FOR_TASKS: &str =
     "SELECT data FROM artifacts WHERE task_id IN (SELECT value FROM json_each(?1)) ORDER BY rowid";
 /// Approvals of a set of tasks, through the task index.
@@ -824,6 +857,34 @@ impl Repository for SqliteRepository {
         .await
     }
 
+    async fn events_after(
+        &self,
+        session: SessionId,
+        cursor: u64,
+    ) -> Result<(Vec<CanonicalEvent>, u64), RepositoryError> {
+        // The cursor is the newest rowid read; events are never deleted, so
+        // rowids only grow.
+        self.call(move |connection| {
+            let mut query = connection.prepare(EVENTS_AFTER).map_err(db)?;
+            let after = i64::try_from(cursor).unwrap_or(i64::MAX);
+            let rows = query
+                .query_map(rusqlite::params![session.to_string(), after], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(db)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db)?;
+            let mut next = cursor;
+            let mut events = Vec::with_capacity(rows.len());
+            for (rowid, data) in rows {
+                next = next.max(u64::try_from(rowid).unwrap_or(0));
+                events.push(Self::decode(data)?);
+            }
+            Ok((events, next))
+        })
+        .await
+    }
+
     async fn update_task_status(
         &self,
         id: TaskId,
@@ -987,6 +1048,47 @@ mod tests {
         scoped_contract(&InMemoryRepository::default()).await;
         scoped_contract(&SqliteRepository::open_in_memory().await.unwrap()).await;
     }
+    #[tokio::test]
+    async fn events_after_returns_only_new_events_of_the_session() {
+        events_after_contract(&InMemoryRepository::default()).await;
+        events_after_contract(&SqliteRepository::open_in_memory().await.unwrap()).await;
+    }
+    /// Incremental event reads return each of the session's events once.
+    async fn events_after_contract<R: Repository>(r: &R) {
+        let session = SessionId::new();
+        let other = SessionId::new();
+        let event = |session_id, title: &str| CanonicalEvent {
+            id: EventId::new(),
+            session_id,
+            task_id: None,
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::TextDelta(title.into()),
+        };
+        let (empty, start) = r.events_after(session, 0).await.unwrap();
+        assert!(empty.is_empty());
+        for (session_id, title) in [(session, "a"), (other, "x"), (session, "b")] {
+            r.append_event(event(session_id, title)).await.unwrap();
+        }
+        let (first, cursor) = r.events_after(session, start).await.unwrap();
+        let kinds = |events: &[CanonicalEvent]| {
+            events
+                .iter()
+                .map(|event| match &event.kind {
+                    CanonicalEventKind::TextDelta(text) => text.clone(),
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&first), ["a", "b"]);
+        let (none, same) = r.events_after(session, cursor).await.unwrap();
+        assert!(none.is_empty());
+        assert_eq!(same, cursor);
+        r.append_event(event(other, "y")).await.unwrap();
+        r.append_event(event(session, "c")).await.unwrap();
+        let (next, later) = r.events_after(session, cursor).await.unwrap();
+        assert_eq!(kinds(&next), ["c"]);
+        assert!(later > cursor);
+    }
     /// Scoped reads return exactly the records of the named tasks.
     async fn scoped_contract<R: Repository>(r: &R) {
         let mine = Task::root(AgentId::new(), "mine", vec![], TaskLimits::default());
@@ -1031,6 +1133,7 @@ mod tests {
             "SELECT data FROM tasks WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY rowid".to_owned(),
             "SELECT data FROM task_dependencies WHERE task_id IN (SELECT value FROM json_each(?1)) ORDER BY rowid".to_owned(),
             "SELECT data FROM events WHERE session_id=?1 ORDER BY created_at,rowid".to_owned(),
+            EVENTS_AFTER.replace("?2", "0"),
         ] {
             let plan = r
                 .connection
