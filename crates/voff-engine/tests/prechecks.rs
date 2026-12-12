@@ -65,14 +65,23 @@ async fn a_patch_that_fails_the_project_check_never_reaches_review() {
     );
     assert!(notes.contains("app.js"), "{notes}");
     assert!(notes.contains("process.test not run"), "{notes}");
-    // Only the corrected patch was ever shown to a reviewer.
+    // No reviewer ever saw a patch: the broken one stopped at the check,
+    // and the corrected one passed it and was approved by policy.
     let log = run.team.log.lock().await.clone();
-    assert_eq!(patch_reviews(&log), 1, "{log:#?}");
+    assert_eq!(patch_reviews(&log), 0, "{log:#?}");
     let approvals = run.repo.approvals(run.session).await.unwrap();
     assert!(
         !approvals
             .iter()
             .any(|a| a.reason.contains("console.log(greeting;"))
+    );
+    assert_eq!(
+        approvals
+            .iter()
+            .filter(|a| a.action == "file.patch")
+            .count(),
+        1,
+        "only the corrected patch asked for approval"
     );
     assert_eq!(
         std::fs::read_to_string(run.dir.path().join("app.js")).unwrap(),
@@ -117,8 +126,17 @@ async fn a_patch_over_the_size_limit_never_reaches_review() {
         notes.contains("more than the project's limit of 4"),
         "{notes}"
     );
+    let approvals = run.repo.approvals(run.session).await.unwrap();
+    assert_eq!(
+        approvals
+            .iter()
+            .filter(|a| a.action == "file.patch")
+            .count(),
+        1,
+        "only the small patch asked for approval"
+    );
     let log = run.team.log.lock().await.clone();
-    assert_eq!(patch_reviews(&log), 1, "only the small patch was reviewed");
+    assert_eq!(patch_reviews(&log), 0, "checked patches need no review");
 }
 
 /// A malformed project policy stops the engine from starting instead of
