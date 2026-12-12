@@ -198,3 +198,33 @@ async fn an_allow_listed_dependency_install_still_needs_a_person() {
             .any(|e| matches!(e.kind, CanonicalEventKind::ProcessFinished { .. }))
     );
 }
+
+/// The narrow rule: one unchecked file is enough to send the whole patch
+/// set to the Lead, even when its other files passed their checks.
+#[tokio::test]
+async fn a_patch_with_one_unchecked_file_goes_to_the_lead() {
+    let run = start_in(project_policy, |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") => Some(call(
+            "task.delegate",
+            serde_json::json!({
+                "target_agent": "Api",
+                "objective": "Change the greeting and note it.",
+                "owned_paths": ["app.js", "NOTES.md"],
+                "acceptance_criteria": ["app.js prints hi"],
+            }),
+        )),
+        (Kind::Work, "Api") if !patched(c) => Some(calls(&[(
+            "file.patch",
+            serde_json::json!({"patches": [
+                {"path": "app.js", "replacement": CHANGED},
+                {"path": "NOTES.md", "replacement": "The app says hi.\n"}
+            ]}),
+        )])),
+        (Kind::Work, "Api") => Some(worker_after_read(c, false)),
+        _ => None,
+    })
+    .await;
+    let _ = run.drive().await;
+    let log = run.team.log.lock().await.clone();
+    assert_eq!(reviews(&log, "file.patch"), 1, "{log:#?}");
+}

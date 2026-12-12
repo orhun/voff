@@ -117,6 +117,10 @@ After setup, Voff saves the team to `.voff/config.toml`; edit this file to
 customize your team. See [`config/example.toml`](config/example.toml) for an
 example you can copy to `.voff/config.toml` and adapt.
 
+`.voff/policy.json` sets the project's checks and the commands that run
+without review. It also decides who approves each action. See
+[`docs/project-policy.md`](docs/project-policy.md).
+
 ## Logo
 
 Meet **Pasha** 🧡 Voff's mascot and unofficial moral supporter.
