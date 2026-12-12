@@ -4,6 +4,7 @@
 //! state instead of a fixed queue. Each test overrides only the behavior it
 //! injects (a blocker, a transient review, a rejected plan, ...).
 #![allow(dead_code)]
+pub mod capture;
 pub mod counting;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, mpsc};

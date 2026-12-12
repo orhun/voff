@@ -128,4 +128,17 @@ impl<R: Repository> Repository for Counting<R> {
     ) -> Result<Task, RepositoryError> {
         self.inner.transition_task_with_event(id, to, event).await
     }
+    async fn append_transcript(&self, entry: TranscriptEntry) -> Result<(), RepositoryError> {
+        self.inner.append_transcript(entry).await
+    }
+    async fn transcript(&self, task: TaskId) -> Result<Vec<TranscriptEntry>, RepositoryError> {
+        read_many!(self, self.inner.transcript(task).await)
+    }
+    async fn replace_transcript(
+        &self,
+        task: TaskId,
+        entries: Vec<TranscriptEntry>,
+    ) -> Result<(), RepositoryError> {
+        self.inner.replace_transcript(task, entries).await
+    }
 }
