@@ -379,6 +379,36 @@ impl<R: Repository + 'static> Engine<R> {
     }
 
     /// Review pending work once, outside the render loop and approval lock.
+    /// Announce, once, that an approval waits for a person.
+    async fn announce_person_approval(
+        &self,
+        task: &Task,
+        approval: &Approval,
+        rule: &str,
+    ) -> Result<(), EngineError> {
+        let events = self.repo.events(self.session).await?;
+        let announced = events
+            .iter()
+            .rev()
+            .find(|event| event.task_id == Some(task.id))
+            .is_some_and(|event| {
+                matches!(event.kind, CanonicalEventKind::AwaitingHumanDecision { .. })
+            });
+        if !announced {
+            self.record(
+                Some(task.id),
+                CanonicalEventKind::AwaitingHumanDecision {
+                    reason: format!(
+                        "{} needs a person's approval ({rule})",
+                        approval_event_summary(approval)
+                    ),
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub async fn coordinate_pending(&self) -> Result<(), EngineError> {
         if !self.automatic_review {
             return Ok(());
@@ -433,6 +463,14 @@ impl<R: Repository + 'static> Engine<R> {
             // Any action, not only completions: the same proposal over and
             // over is a loop even when each one was approved.
             if Box::pin(self.stop_repeated_action(&task, &approval, &approvals)).await? {
+                continue;
+            }
+            // The rule table decides who approves. A person's approval is
+            // never replaced: such an action waits, announced once, and no
+            // automatic step below can reach it.
+            let (route, rule) = self.approval_route(&approval);
+            if route == policy::Route::Person {
+                Box::pin(self.announce_person_approval(&task, &approval, rule)).await?;
                 continue;
             }
             if has_approved_verification(&approval, &approvals) {
@@ -490,13 +528,9 @@ impl<R: Repository + 'static> Engine<R> {
             if retry_later {
                 continue;
             }
-            // Task-start authority covers bounded workspace reads and
-            // validated delegation. Workspace edits still get lead review.
-            let auto_approve = !started
-                && matches!(
-                    approval.action.as_str(),
-                    "task.delegate" | "review.request" | "task.plan" | "file.read"
-                );
+            // Task-start authority, owned patches that passed the
+            // deterministic checks and allow-listed commands need no review.
+            let auto_approve = !started && route == policy::Route::Automatic;
             if auto_approve {
                 self.decide_approval(approval.id, ApprovalDecision::ApprovedOnce)
                     .await?;
@@ -591,6 +625,7 @@ impl<R: Repository + 'static> Engine<R> {
                 .task(task.id)
                 .await?
                 .is_some_and(|t| t.status == TaskStatus::WaitingApproval)
+                && !(verdict.approve && self.approval_route(&approval).0 == policy::Route::Person)
             {
                 self.decide_approval(
                     approval.id,
