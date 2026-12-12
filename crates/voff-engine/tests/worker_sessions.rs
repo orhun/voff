@@ -186,7 +186,7 @@ async fn a_worker_turn_continues_its_session() {
 /// place: old tool results are shortened, nothing is deleted.
 #[tokio::test]
 async fn a_long_session_is_condensed_not_deleted() {
-    let run = start(Some(10_000)).await;
+    let run = start(Some(5_000)).await;
     finish(&run).await;
     let child = run
         .repo
