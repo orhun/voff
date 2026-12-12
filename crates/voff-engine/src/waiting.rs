@@ -116,13 +116,12 @@ impl<R: Repository + 'static> Engine<R> {
         }
         let session_tasks = self.session_task_ids().await?;
         let tasks = self
-            .repo
-            .tasks()
+            .session_tasks()
             .await?
             .into_iter()
             .filter(|task| session_tasks.contains(&task.id))
             .collect::<Vec<_>>();
-        let dependencies = self.repo.dependencies().await?;
+        let dependencies = self.session_dependencies().await?;
         let events = self.repo.events(self.session).await?;
         for task in &tasks {
             if let Some(reason) = unannounced_human_wait(task, &tasks, &dependencies, &events) {

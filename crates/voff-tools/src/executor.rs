@@ -24,20 +24,28 @@ pub struct CommandSpec {
 }
 #[derive(Clone, Debug)]
 pub struct ExecutionGrant {
-    approval_id: ApprovalId,
+    /// The approval that allowed this run; None for a check the user's own
+    /// project policy file configures.
+    approval_id: Option<ApprovalId>,
 }
 impl ExecutionGrant {
+    /// A deterministic check named in the project's policy file, which the
+    /// user writes and the model can neither read nor change.
+    #[must_use]
+    pub const fn project_check() -> Self {
+        Self { approval_id: None }
+    }
     pub fn from_approval(approval: &voff_core::Approval) -> Result<Self, ExecutorError> {
         if approval.decision != ApprovalDecision::ApprovedOnce || approval.action != "process.test"
         {
             return Err(ExecutorError::ApprovalRequired);
         }
         Ok(Self {
-            approval_id: approval.id,
+            approval_id: Some(approval.id),
         })
     }
     #[must_use]
-    pub const fn approval_id(&self) -> ApprovalId {
+    pub const fn approval_id(&self) -> Option<ApprovalId> {
         self.approval_id
     }
 }
@@ -318,7 +326,7 @@ mod tests {
             output_limit: 100,
         };
         let grant = ExecutionGrant {
-            approval_id: ApprovalId::new(),
+            approval_id: Some(ApprovalId::new()),
         };
         assert!(matches!(
             ex.execute(&spec, grant).await,

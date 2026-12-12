@@ -1,0 +1,758 @@
+//! The project's own policy, read from `.voff/policy.json` in the workspace.
+//!
+//! The file is written by the user. `.voff` is a sensitive path, so the
+//! model can neither read nor change it: nothing in it comes from a model.
+//! It names the deterministic checks every patch passes before any review,
+//! the size limit of one patch set, and the build and test commands that
+//! run without a review.
+//!
+//! The rule table below decides who approves each proposed action:
+//! automatic approval, the Team Lead's review, or a person. A person's
+//! approval is never replaced by anything automatic.
+use super::*;
+
+/// Where the project policy lives, relative to the workspace root.
+pub const PROJECT_POLICY_PATH: &str = ".voff/policy.json";
+/// Placeholder in a check's arguments for the checked file.
+pub const CHECKED_FILE: &str = "{file}";
+const DEFAULT_MAX_PATCH_LINES: usize = 400;
+const CHECK_TIMEOUT_SECONDS: u64 = 60;
+const CHECK_OUTPUT_CHARS: usize = 4_000;
+
+fn default_max_patch_lines() -> usize {
+    DEFAULT_MAX_PATCH_LINES
+}
+
+/// A parse or lint command run on every patched file with one of its
+/// extensions, before any review.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchCheck {
+    /// File extensions without the dot, e.g. `["js", "mjs"]`.
+    pub extensions: Vec<String>,
+    pub program: String,
+    /// Arguments; `{file}` is replaced by the path of the proposed content.
+    pub args: Vec<String>,
+}
+
+/// The project's policy file.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectPolicy {
+    /// Most changed lines (removed plus added) in one patch set.
+    #[serde(default = "default_max_patch_lines")]
+    pub max_patch_lines: usize,
+    #[serde(default)]
+    pub checks: Vec<PatchCheck>,
+    /// Build and test commands that run without a review, each an exact
+    /// argv. A final `"*"` allows any further arguments.
+    #[serde(default)]
+    pub allowed_commands: Vec<Vec<String>>,
+}
+
+impl Default for ProjectPolicy {
+    fn default() -> Self {
+        Self {
+            max_patch_lines: DEFAULT_MAX_PATCH_LINES,
+            checks: Vec::new(),
+            allowed_commands: Vec::new(),
+        }
+    }
+}
+
+impl ProjectPolicy {
+    /// Read the policy of the workspace at `root`; a missing file is the
+    /// default policy, a malformed one is an error.
+    pub fn load(root: &Path) -> Result<Self, EngineError> {
+        let path = root.join(PROJECT_POLICY_PATH);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(ToolError::Io(error).into()),
+        };
+        let policy: Self = serde_json::from_str(&text).map_err(|error| {
+            EngineError::InvalidProjectPolicy(format!("{PROJECT_POLICY_PATH}: {error}"))
+        })?;
+        for check in &policy.checks {
+            validate_process_argv(&check.program, &check.args).map_err(|error| {
+                EngineError::InvalidProjectPolicy(format!(
+                    "{PROJECT_POLICY_PATH}: check {}: {error}",
+                    check.program
+                ))
+            })?;
+            if check.extensions.is_empty() {
+                return Err(EngineError::InvalidProjectPolicy(format!(
+                    "{PROJECT_POLICY_PATH}: check {} names no extensions",
+                    check.program
+                )));
+            }
+        }
+        for command in &policy.allowed_commands {
+            let Some((program, args)) = command.split_first() else {
+                return Err(EngineError::InvalidProjectPolicy(format!(
+                    "{PROJECT_POLICY_PATH}: an allowed command is empty"
+                )));
+            };
+            validate_process_argv(program, args).map_err(|error| {
+                EngineError::InvalidProjectPolicy(format!(
+                    "{PROJECT_POLICY_PATH}: allowed command {program}: {error}"
+                ))
+            })?;
+        }
+        Ok(policy)
+    }
+
+    /// Whether a project check covers this path.
+    #[must_use]
+    pub fn checks_path(&self, path: &Path) -> bool {
+        let extension = path
+            .extension()
+            .map(|extension| extension.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.checks
+            .iter()
+            .any(|check| check.extensions.contains(&extension))
+    }
+
+    /// Whether this exact argv is on the project's allow-list.
+    #[must_use]
+    pub fn allows_command(&self, argv: &[String]) -> bool {
+        self.allowed_commands
+            .iter()
+            .any(|allowed| match allowed.split_last() {
+                Some((last, fixed)) if last == "*" => {
+                    argv.len() >= fixed.len() && argv[..fixed.len()] == *fixed
+                }
+                _ => allowed.as_slice() == argv,
+            })
+    }
+}
+
+/// Who approves a proposed action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Route {
+    /// Approved without a review.
+    Automatic,
+    /// Reviewed by the Team Lead.
+    LeadReview,
+    /// Approved only by a person; nothing automatic may approve it.
+    Person,
+}
+
+/// What the rules look at in a proposed action. The engine fills it from
+/// the approval and the workspace; the model's own claims are not used.
+#[derive(Clone, Debug, Default)]
+pub struct ActionFacts {
+    pub action: String,
+    /// Paths a patch writes.
+    pub paths: Vec<PathBuf>,
+    /// The patch empties an existing file.
+    pub empties_file: bool,
+    /// Every file of the patch is covered by a project check, which it
+    /// passed before its approval was asked.
+    pub checked: bool,
+    /// A process's argv.
+    pub argv: Vec<String>,
+    /// The process is on the project's allow-list.
+    pub allow_listed: bool,
+    /// The action's arguments could not be read; it goes to a person.
+    pub unreadable: bool,
+}
+
+const DEPENDENCY_MANIFESTS: &[&str] = &[
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "Cargo.toml",
+    "Cargo.lock",
+    "requirements.txt",
+    "requirements-dev.txt",
+    "pyproject.toml",
+    "poetry.lock",
+    "Pipfile",
+    "Pipfile.lock",
+    "go.mod",
+    "go.sum",
+    "Gemfile",
+    "Gemfile.lock",
+    "composer.json",
+    "composer.lock",
+    "build.gradle",
+    "pom.xml",
+];
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn writes_outside_workspace(facts: &ActionFacts) -> bool {
+    facts.paths.iter().any(|path| {
+        path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+    })
+}
+
+fn touches_secrets(facts: &ActionFacts) -> bool {
+    let secret_path = facts.paths.iter().any(|path| {
+        let name = file_name(path).to_ascii_lowercase();
+        name == ".env"
+            || name.starts_with(".env.")
+            || name.ends_with(".pem")
+            || name.ends_with(".key")
+            || name.starts_with("id_rsa")
+            || name.starts_with("id_ed25519")
+            || name.contains("credential")
+            || name.contains("secret")
+    });
+    let secret_argument = facts.argv.iter().skip(1).any(|arg| {
+        let upper = arg.to_ascii_uppercase();
+        arg.contains('=')
+            && [
+                "TOKEN",
+                "SECRET",
+                "PASSWORD",
+                "API_KEY",
+                "APIKEY",
+                "PRIVATE_KEY",
+            ]
+            .iter()
+            .any(|word| upper.split('=').next().unwrap_or_default().contains(word))
+    });
+    secret_path || secret_argument
+}
+
+fn changes_dependencies(facts: &ActionFacts) -> bool {
+    let manifest = facts
+        .paths
+        .iter()
+        .any(|path| DEPENDENCY_MANIFESTS.contains(&file_name(path).as_str()));
+    let words = facts.argv.iter().map(String::as_str).collect::<Vec<_>>();
+    let command = matches!(
+        words.as_slice(),
+        [
+            "npm" | "pnpm",
+            "install" | "i" | "add" | "update" | "uninstall" | "remove",
+            ..
+        ] | ["yarn", "add" | "remove" | "upgrade" | "install", ..]
+            | ["cargo", "add" | "remove" | "update" | "install", ..]
+            | [
+                "pip" | "pip3" | "uv" | "poetry",
+                "install" | "add" | "uninstall" | "remove",
+                ..
+            ]
+            | ["go", "get" | "install", ..]
+            | ["gem" | "bundle", "install" | "add" | "update", ..]
+    );
+    manifest || command
+}
+
+fn uses_network(facts: &ActionFacts) -> bool {
+    let words = facts.argv.iter().map(String::as_str).collect::<Vec<_>>();
+    let program = matches!(
+        words.first().copied().unwrap_or_default(),
+        "curl" | "wget" | "ssh" | "scp" | "sftp" | "rsync" | "nc" | "ncat" | "telnet" | "ftp"
+    );
+    let subcommand = matches!(
+        words.as_slice(),
+        [
+            "git",
+            "push" | "pull" | "fetch" | "clone" | "remote" | "submodule",
+            ..
+        ] | ["npm" | "pnpm" | "yarn", "publish" | "login", ..]
+            | ["cargo", "publish" | "login", ..]
+            | ["docker", "push" | "pull" | "login", ..]
+            | ["gh", ..]
+    );
+    let url = facts
+        .argv
+        .iter()
+        .any(|arg| arg.contains("://") && !arg.starts_with("file://"));
+    program || subcommand || url
+}
+
+fn deletes(facts: &ActionFacts) -> bool {
+    let words = facts.argv.iter().map(String::as_str).collect::<Vec<_>>();
+    let command = matches!(
+        words.as_slice(),
+        ["rm" | "rmdir" | "unlink" | "shred" | "truncate" | "dd", ..]
+            | ["git", "rm" | "clean" | "reset" | "checkout" | "restore", ..]
+    ) || words.contains(&"-delete");
+    facts.empties_file || command
+}
+
+type Rule = (&'static str, fn(&ActionFacts) -> bool, Route);
+
+/// The rule table, first match wins. Every person-only rule comes first,
+/// so no later rule can approve what a person must decide.
+pub const RULES: &[Rule] = &[
+    (
+        "person: unreadable action",
+        |facts| facts.unreadable,
+        Route::Person,
+    ),
+    (
+        "person: writes outside the workspace",
+        writes_outside_workspace,
+        Route::Person,
+    ),
+    ("person: secrets", touches_secrets, Route::Person),
+    (
+        "person: dependency change",
+        changes_dependencies,
+        Route::Person,
+    ),
+    ("person: network access", uses_network, Route::Person),
+    ("person: deletion", deletes, Route::Person),
+    (
+        "automatic: task start authority",
+        |facts| {
+            matches!(
+                facts.action.as_str(),
+                "file.read" | "task.delegate" | "task.plan" | "review.request"
+            )
+        },
+        Route::Automatic,
+    ),
+    (
+        "automatic: owned patch that passed the project's checks",
+        |facts| facts.action == "file.patch" && facts.checked,
+        Route::Automatic,
+    ),
+    (
+        "automatic: allow-listed build or test command",
+        |facts| facts.action == "process.test" && facts.allow_listed,
+        Route::Automatic,
+    ),
+    (
+        "lead: patch no project check covers",
+        |facts| facts.action == "file.patch",
+        Route::LeadReview,
+    ),
+    (
+        "lead: completion with its full diff and evidence",
+        |facts| facts.action == "task.complete",
+        Route::LeadReview,
+    ),
+    (
+        "lead: command outside the allow-list",
+        |facts| facts.action == "process.test",
+        Route::LeadReview,
+    ),
+];
+
+/// Route an action through the rule table. An action no rule names goes
+/// to a person.
+#[must_use]
+pub fn route(facts: &ActionFacts) -> (Route, &'static str) {
+    RULES.iter().find(|(_, applies, _)| applies(facts)).map_or(
+        (Route::Person, "person: unknown action"),
+        |(name, _, route)| (*route, *name),
+    )
+}
+
+/// Lines a replacement changes: everything between the common first and
+/// last lines, counted on both sides.
+pub(super) fn changed_lines(before: &str, after: &str) -> usize {
+    let old = before.lines().collect::<Vec<_>>();
+    let new = after.lines().collect::<Vec<_>>();
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    (old.len() - prefix - suffix) + (new.len() - prefix - suffix)
+}
+
+fn bounded(text: &str) -> String {
+    let mut kept = text.chars().take(CHECK_OUTPUT_CHARS).collect::<String>();
+    if kept.len() < text.len() {
+        kept.push_str("\n[output truncated]");
+    }
+    kept
+}
+
+impl<R: Repository + 'static> Engine<R> {
+    /// Run the deterministic checks on a proposed patch set. Returns why it
+    /// fails, if it does; a failing patch never reaches a reviewer.
+    pub(super) async fn precheck_patch(
+        &self,
+        proposals: &[PatchProposal],
+    ) -> Result<Option<String>, EngineError> {
+        let workspace = self
+            .workspace
+            .as_ref()
+            .ok_or(EngineError::WorkflowNotConfigured)?;
+        let mut lines = 0;
+        for proposal in proposals {
+            let current = if workspace.existing_len(&proposal.path)?.is_some() {
+                std::fs::read_to_string(workspace.root().join(&proposal.path))
+                    .map_err(ToolError::Io)?
+            } else {
+                String::new()
+            };
+            lines += changed_lines(&current, &proposal.replacement);
+        }
+        let limit = self.project_policy.max_patch_lines;
+        if lines > limit {
+            return Ok(Some(format!(
+                "the patch set changes {lines} lines, more than the project's limit of {limit}; split the change into smaller patches"
+            )));
+        }
+        let executor = self
+            .executor
+            .as_ref()
+            .ok_or(EngineError::WorkflowNotConfigured)?;
+        for proposal in proposals {
+            let extension = proposal
+                .path
+                .extension()
+                .map(|extension| extension.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            for check in self
+                .project_policy
+                .checks
+                .iter()
+                .filter(|check| check.extensions.contains(&extension))
+            {
+                // The proposed content is checked in a private copy; the
+                // workspace is not touched before an approval.
+                let scratch = tempfile::tempdir().map_err(ToolError::Io)?;
+                let file_name = proposal
+                    .path
+                    .file_name()
+                    .map_or_else(|| "checked".into(), |name| name.to_os_string());
+                let copy = scratch.path().join(file_name);
+                std::fs::write(&copy, &proposal.replacement).map_err(ToolError::Io)?;
+                let args = check
+                    .args
+                    .iter()
+                    .map(|arg| arg.replace(CHECKED_FILE, &copy.to_string_lossy()))
+                    .collect::<Vec<_>>();
+                let spec = CommandSpec {
+                    program: check.program.clone(),
+                    args,
+                    cwd: workspace.root().to_path_buf(),
+                    timeout_seconds: CHECK_TIMEOUT_SECONDS,
+                    output_limit: 64 * 1024,
+                };
+                let result = executor
+                    .execute(&spec, ExecutionGrant::project_check())
+                    .await;
+                let failure = match result {
+                    Ok(result) if result.exit_code == Some(0) => None,
+                    Ok(result) => Some(format!(
+                        "exited with {:?}:\n{}",
+                        result.exit_code,
+                        bounded(&result.output.replace(
+                            &*copy.to_string_lossy(),
+                            &proposal.path.display().to_string()
+                        ))
+                    )),
+                    Err(error) => Some(format!("could not run: {error}")),
+                };
+                if let Some(failure) = failure {
+                    return Ok(Some(format!(
+                        "the project check `{} {}` on {} {failure}",
+                        check.program,
+                        check.args.join(" "),
+                        proposal.path.display()
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl<R: Repository + 'static> Engine<R> {
+    /// The facts the rule table looks at, read from the approval itself
+    /// and the workspace.
+    pub(super) fn action_facts(&self, approval: &Approval) -> ActionFacts {
+        let mut facts = ActionFacts {
+            action: approval.action.clone(),
+            ..ActionFacts::default()
+        };
+        match approval.action.as_str() {
+            "file.patch" => match serde_json::from_str::<PatchArguments>(&approval.reason) {
+                Ok(patches) => {
+                    let patches = patches.into_patches();
+                    facts.checked = !patches.is_empty()
+                        && patches
+                            .iter()
+                            .all(|patch| self.project_policy.checks_path(&patch.path));
+                    for patch in patches {
+                        let empties = patch
+                            .replacement
+                            .as_deref()
+                            .is_some_and(|text| text.trim().is_empty())
+                            && self.workspace.as_ref().is_some_and(|workspace| {
+                                workspace
+                                    .existing_len(&patch.path)
+                                    .is_ok_and(|len| len.is_some_and(|len| len > 0))
+                            });
+                        facts.empties_file |= empties;
+                        facts.paths.push(patch.path);
+                    }
+                }
+                Err(_) => facts.unreadable = true,
+            },
+            "process.test" => match serde_json::from_str::<TestArguments>(&approval.reason)
+                .map_err(EngineError::from)
+                .and_then(|args| args.invocation())
+            {
+                Ok((program, args, _, _)) => {
+                    facts.argv = std::iter::once(program).chain(args).collect();
+                    facts.allow_listed = self.project_policy.allows_command(&facts.argv);
+                }
+                Err(_) => facts.unreadable = true,
+            },
+            _ => {}
+        }
+        facts
+    }
+
+    /// Who approves this approval, by the rule table.
+    pub(super) fn approval_route(&self, approval: &Approval) -> (Route, &'static str) {
+        route(&self.action_facts(approval))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn patch(paths: &[&str], checked: bool) -> ActionFacts {
+        ActionFacts {
+            action: "file.patch".into(),
+            paths: paths.iter().map(PathBuf::from).collect(),
+            checked,
+            ..ActionFacts::default()
+        }
+    }
+
+    fn command(argv: &[&str], allow_listed: bool) -> ActionFacts {
+        ActionFacts {
+            action: "process.test".into(),
+            argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+            allow_listed,
+            ..ActionFacts::default()
+        }
+    }
+
+    fn action(name: &str) -> ActionFacts {
+        ActionFacts {
+            action: name.into(),
+            ..ActionFacts::default()
+        }
+    }
+
+    /// One row per rule: the facts, the route and the rule that decides.
+    #[test]
+    fn rule_table() {
+        let rows: Vec<(ActionFacts, Route, &str)> = vec![
+            (
+                patch(&["src/app.js"], true),
+                Route::Automatic,
+                "automatic: owned patch that passed the project's checks",
+            ),
+            (
+                patch(&["src/app.js"], false),
+                Route::LeadReview,
+                "lead: patch no project check covers",
+            ),
+            (
+                command(&["node", "app.js"], true),
+                Route::Automatic,
+                "automatic: allow-listed build or test command",
+            ),
+            (
+                command(&["node", "app.js"], false),
+                Route::LeadReview,
+                "lead: command outside the allow-list",
+            ),
+            (
+                action("task.complete"),
+                Route::LeadReview,
+                "lead: completion with its full diff and evidence",
+            ),
+            (
+                action("file.read"),
+                Route::Automatic,
+                "automatic: task start authority",
+            ),
+            (
+                action("task.plan"),
+                Route::Automatic,
+                "automatic: task start authority",
+            ),
+            (
+                patch(&["../outside.js"], true),
+                Route::Person,
+                "person: writes outside the workspace",
+            ),
+            (
+                patch(&["/etc/hosts"], true),
+                Route::Person,
+                "person: writes outside the workspace",
+            ),
+            (
+                patch(&["config/.env.local"], true),
+                Route::Person,
+                "person: secrets",
+            ),
+            (
+                patch(&["keys/server.pem"], true),
+                Route::Person,
+                "person: secrets",
+            ),
+            (
+                command(&["node", "app.js", "API_TOKEN=abc"], true),
+                Route::Person,
+                "person: secrets",
+            ),
+            (
+                patch(&["package.json"], true),
+                Route::Person,
+                "person: dependency change",
+            ),
+            (
+                patch(&["Cargo.lock"], true),
+                Route::Person,
+                "person: dependency change",
+            ),
+            (
+                command(&["npm", "install", "left-pad"], true),
+                Route::Person,
+                "person: dependency change",
+            ),
+            (
+                command(&["cargo", "add", "serde"], true),
+                Route::Person,
+                "person: dependency change",
+            ),
+            (
+                command(&["curl", "example.com"], true),
+                Route::Person,
+                "person: network access",
+            ),
+            (
+                command(&["git", "push"], true),
+                Route::Person,
+                "person: network access",
+            ),
+            (
+                command(&["node", "fetch.js", "https://example.com"], true),
+                Route::Person,
+                "person: network access",
+            ),
+            (
+                command(&["rm", "-rf", "build"], true),
+                Route::Person,
+                "person: deletion",
+            ),
+            (
+                command(&["git", "clean", "-fd"], true),
+                Route::Person,
+                "person: deletion",
+            ),
+            (
+                ActionFacts {
+                    empties_file: true,
+                    ..patch(&["src/app.js"], true)
+                },
+                Route::Person,
+                "person: deletion",
+            ),
+            (
+                ActionFacts {
+                    unreadable: true,
+                    ..patch(&["src/app.js"], true)
+                },
+                Route::Person,
+                "person: unreadable action",
+            ),
+            (
+                action("shell.exec"),
+                Route::Person,
+                "person: unknown action",
+            ),
+        ];
+        for (facts, expected, rule) in rows {
+            assert_eq!(route(&facts), (expected, rule), "{facts:?}");
+        }
+    }
+
+    /// Being checked or allow-listed never lifts a person-only action.
+    #[test]
+    fn person_rules_come_before_every_automatic_rule() {
+        let first_automatic = RULES
+            .iter()
+            .position(|(_, _, route)| *route != Route::Person)
+            .unwrap();
+        assert!(
+            RULES[first_automatic..]
+                .iter()
+                .all(|(_, _, route)| *route != Route::Person)
+        );
+    }
+
+    #[test]
+    fn allow_list_matches_exact_argv_or_a_trailing_wildcard() {
+        let policy = ProjectPolicy {
+            allowed_commands: vec![
+                vec!["node".into(), "app.js".into()],
+                vec!["cargo".into(), "test".into(), "*".into()],
+            ],
+            ..ProjectPolicy::default()
+        };
+        let argv = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        assert!(policy.allows_command(&argv(&["node", "app.js"])));
+        assert!(!policy.allows_command(&argv(&["node", "app.js", "--inspect"])));
+        assert!(!policy.allows_command(&argv(&["node", "other.js"])));
+        assert!(policy.allows_command(&argv(&["cargo", "test"])));
+        assert!(policy.allows_command(&argv(&["cargo", "test", "-p", "x"])));
+        assert!(!policy.allows_command(&argv(&["cargo", "build"])));
+    }
+
+    #[test]
+    fn changed_lines_counts_both_sides_of_the_changed_middle() {
+        assert_eq!(changed_lines("a\nb\nc\n", "a\nb\nc\n"), 0);
+        assert_eq!(changed_lines("a\nb\nc\n", "a\nx\nc\n"), 2);
+        assert_eq!(changed_lines("", "a\nb\n"), 2);
+        assert_eq!(changed_lines("a\nb\n", "a\nb\nc\nd\n"), 2);
+    }
+
+    #[test]
+    fn a_missing_policy_is_the_default_and_a_malformed_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            ProjectPolicy::load(dir.path()).unwrap(),
+            ProjectPolicy::default()
+        );
+        std::fs::create_dir_all(dir.path().join(".voff")).unwrap();
+        std::fs::write(dir.path().join(PROJECT_POLICY_PATH), "{\"unknown\": 1}").unwrap();
+        assert!(matches!(
+            ProjectPolicy::load(dir.path()),
+            Err(EngineError::InvalidProjectPolicy(_))
+        ));
+        std::fs::write(
+            dir.path().join(PROJECT_POLICY_PATH),
+            r#"{"checks":[{"extensions":["js"],"program":"sh","args":["-c","true"]}]}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(ProjectPolicy::load(dir.path()), Err(EngineError::InvalidProjectPolicy(message)) if message.contains("sh")),
+            "a shell is never a project check"
+        );
+    }
+}

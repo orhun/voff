@@ -325,8 +325,7 @@ impl<R: Repository + 'static> Engine<R> {
         }
         let session_tasks = self.session_task_ids().await?;
         let tasks = self
-            .repo
-            .tasks()
+            .session_tasks()
             .await?
             .into_iter()
             .filter(|task| session_tasks.contains(&task.id))
@@ -379,6 +378,36 @@ impl<R: Repository + 'static> Engine<R> {
     }
 
     /// Review pending work once, outside the render loop and approval lock.
+    /// Announce, once, that an approval waits for a person.
+    async fn announce_person_approval(
+        &self,
+        task: &Task,
+        approval: &Approval,
+        rule: &str,
+    ) -> Result<(), EngineError> {
+        let events = self.repo.events(self.session).await?;
+        let announced = events
+            .iter()
+            .rev()
+            .find(|event| event.task_id == Some(task.id))
+            .is_some_and(|event| {
+                matches!(event.kind, CanonicalEventKind::AwaitingHumanDecision { .. })
+            });
+        if !announced {
+            self.record(
+                Some(task.id),
+                CanonicalEventKind::AwaitingHumanDecision {
+                    reason: format!(
+                        "{} needs a person's approval ({rule})",
+                        approval_event_summary(approval)
+                    ),
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub async fn coordinate_pending(&self) -> Result<(), EngineError> {
         if !self.automatic_review {
             return Ok(());
@@ -433,6 +462,14 @@ impl<R: Repository + 'static> Engine<R> {
             // Any action, not only completions: the same proposal over and
             // over is a loop even when each one was approved.
             if Box::pin(self.stop_repeated_action(&task, &approval, &approvals)).await? {
+                continue;
+            }
+            // The rule table decides who approves. A person's approval is
+            // never replaced: such an action waits, announced once, and no
+            // automatic step below can reach it.
+            let (route, rule) = self.approval_route(&approval);
+            if route == policy::Route::Person {
+                Box::pin(self.announce_person_approval(&task, &approval, rule)).await?;
                 continue;
             }
             if has_approved_verification(&approval, &approvals) {
@@ -490,13 +527,9 @@ impl<R: Repository + 'static> Engine<R> {
             if retry_later {
                 continue;
             }
-            // Task-start authority covers bounded workspace reads and
-            // validated delegation. Workspace edits still get lead review.
-            let auto_approve = !started
-                && matches!(
-                    approval.action.as_str(),
-                    "task.delegate" | "review.request" | "task.plan" | "file.read"
-                );
+            // Task-start authority, owned patches that passed the
+            // deterministic checks and allow-listed commands need no review.
+            let auto_approve = !started && route == policy::Route::Automatic;
             if auto_approve {
                 self.decide_approval(approval.id, ApprovalDecision::ApprovedOnce)
                     .await?;
@@ -527,8 +560,7 @@ impl<R: Repository + 'static> Engine<R> {
             )
             .await?;
             let mut evidence = self
-                .repo
-                .artifacts()
+                .session_artifacts()
                 .await?
                 .into_iter()
                 .filter(|artifact| artifact.producer == task.id)
@@ -536,7 +568,7 @@ impl<R: Repository + 'static> Engine<R> {
                 .collect::<Vec<_>>()
                 .join("\n");
             if approval.action == "task.complete" {
-                let tasks = self.repo.tasks().await?;
+                let tasks = self.session_tasks().await?;
                 let delegated = tasks
                     .iter()
                     .filter(|candidate| candidate.parent == Some(task.id))
@@ -591,6 +623,7 @@ impl<R: Repository + 'static> Engine<R> {
                 .task(task.id)
                 .await?
                 .is_some_and(|t| t.status == TaskStatus::WaitingApproval)
+                && !(verdict.approve && self.approval_route(&approval).0 == policy::Route::Person)
             {
                 self.decide_approval(
                     approval.id,
@@ -645,7 +678,7 @@ impl<R: Repository + 'static> Engine<R> {
         }
 
         let events = self.repo.events(self.session).await?;
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         for task in tasks
             .iter()
             .filter(|t| matches!(t.status, TaskStatus::Failed | TaskStatus::Blocked))
@@ -769,8 +802,7 @@ impl<R: Repository + 'static> Engine<R> {
             )
             .await?;
             let mut evidence = self
-                .repo
-                .artifacts()
+                .session_artifacts()
                 .await?
                 .into_iter()
                 .filter(|artifact| artifact.producer == task.id)
@@ -778,8 +810,7 @@ impl<R: Repository + 'static> Engine<R> {
                 .collect::<Vec<_>>()
                 .join("\n");
             let child_states = self
-                .repo
-                .tasks()
+                .session_tasks()
                 .await?
                 .into_iter()
                 .filter(|child| child.parent == Some(task.id))
@@ -1126,9 +1157,9 @@ impl<R: Repository + 'static> Engine<R> {
         task: &Task,
         approval: &Approval,
     ) -> Result<bool, EngineError> {
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let approvals = self.repo.approvals(self.session).await?;
-        let artifacts = self.repo.artifacts().await?;
+        let artifacts = self.session_artifacts().await?;
         let events = self.repo.events(self.session).await?;
         fn arguments(json: &str) -> Result<serde_json::Value, serde_json::Error> {
             let mut value: serde_json::Value = serde_json::from_str(json)?;
@@ -1238,7 +1269,7 @@ impl<R: Repository + 'static> Engine<R> {
             .providers
             .get(&lead.provider)
             .ok_or_else(|| EngineError::ProviderRouteNotFound(lead.provider.clone()))?;
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let mut billing_task = Some(task);
         for _ in 0..tasks.len() {
             if billing_task.is_none_or(|task| task.owner == lead_id) {

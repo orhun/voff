@@ -1,0 +1,158 @@
+{
+  "exp6": {
+    "calls_by_role": {
+      "lead": 1,
+      "review": 3,
+      "worker": 4
+    },
+    "foreign_artifacts": 0,
+    "input_chars_by_role": {
+      "lead": 14447,
+      "review": 20548,
+      "worker": 47730
+    },
+    "input_chars_total": 82725,
+    "model_calls": 8,
+    "requests": [
+      {
+        "input_chars": 14447,
+        "kind": "work",
+        "message_chars": 7716,
+        "role": "lead",
+        "tool_chars": 6731
+      },
+      {
+        "input_chars": 11552,
+        "kind": "work",
+        "message_chars": 6204,
+        "role": "worker",
+        "tool_chars": 5348
+      },
+      {
+        "input_chars": 11668,
+        "kind": "work",
+        "message_chars": 6320,
+        "role": "worker",
+        "tool_chars": 5348
+      },
+      {
+        "input_chars": 6206,
+        "kind": "file.patch",
+        "message_chars": 5278,
+        "role": "review",
+        "tool_chars": 928
+      },
+      {
+        "input_chars": 12139,
+        "kind": "work",
+        "message_chars": 6791,
+        "role": "worker",
+        "tool_chars": 5348
+      },
+      {
+        "input_chars": 6848,
+        "kind": "process.test",
+        "message_chars": 5920,
+        "role": "review",
+        "tool_chars": 928
+      },
+      {
+        "input_chars": 12371,
+        "kind": "work",
+        "message_chars": 7023,
+        "role": "worker",
+        "tool_chars": 5348
+      },
+      {
+        "input_chars": 7494,
+        "kind": "task.complete",
+        "message_chars": 6566,
+        "role": "review",
+        "tool_chars": 928
+      }
+    ],
+    "scenario": "EXP-6",
+    "storage_read_calls": 354,
+    "storage_read_calls_per_model_call": 44.25,
+    "storage_rows_per_model_call": 418.0,
+    "storage_rows_read": 3344
+  },
+  "exp6_with_foreign_history": {
+    "calls_by_role": {
+      "lead": 1,
+      "review": 3,
+      "worker": 4
+    },
+    "foreign_artifacts": 1000,
+    "input_chars_by_role": {
+      "lead": 14447,
+      "review": 20548,
+      "worker": 47730
+    },
+    "input_chars_total": 82725,
+    "model_calls": 8,
+    "requests": [
+      {
+        "input_chars": 14447,
+        "kind": "work",
+        "message_chars": 7716,
+        "role": "lead",
+        "tool_chars": 6731
+      },
+      {
+        "input_chars": 11552,
+        "kind": "work",
+        "message_chars": 6204,
+        "role": "worker",
+        "tool_chars": 5348
+      },
+      {
+        "input_chars": 11668,
+        "kind": "work",
+        "message_chars": 6320,
+        "role": "worker",
+        "tool_chars": 5348
+      },
+      {
+        "input_chars": 6206,
+        "kind": "file.patch",
+        "message_chars": 5278,
+        "role": "review",
+        "tool_chars": 928
+      },
+      {
+        "input_chars": 12139,
+        "kind": "work",
+        "message_chars": 6791,
+        "role": "worker",
+        "tool_chars": 5348
+      },
+      {
+        "input_chars": 6848,
+        "kind": "process.test",
+        "message_chars": 5920,
+        "role": "review",
+        "tool_chars": 928
+      },
+      {
+        "input_chars": 12371,
+        "kind": "work",
+        "message_chars": 7023,
+        "role": "worker",
+        "tool_chars": 5348
+      },
+      {
+        "input_chars": 7494,
+        "kind": "task.complete",
+        "message_chars": 6566,
+        "role": "review",
+        "tool_chars": 928
+      }
+    ],
+    "scenario": "EXP-6",
+    "storage_read_calls": 354,
+    "storage_read_calls_per_model_call": 44.25,
+    "storage_rows_per_model_call": 13668.0,
+    "storage_rows_read": 109344
+  }
+}

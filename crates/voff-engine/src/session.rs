@@ -1,0 +1,309 @@
+//! Multi-turn worker sessions.
+//!
+//! Each work task keeps one persistent transcript. The first turn stores the
+//! system and user messages; every later turn sends the same transcript,
+//! extended with what happened since the model last spoke: inspection
+//! results, approval decisions and their outcomes, reviewer feedback and
+//! repair guidance, each as a tool result. Nothing is rebuilt from scratch,
+//! and a restart resumes from the stored transcript. When the transcript
+//! outgrows ~60% of the context window, older tool results are condensed in
+//! place, never deleted.
+use super::*;
+
+/// Default context window, in characters (about 100k tokens).
+pub const DEFAULT_CONTEXT_WINDOW_CHARS: usize = 400_000;
+/// Share of the context window a transcript may fill before it is condensed.
+const CONDENSE_AT_PERCENT: usize = 60;
+/// The most recent entries are never condensed.
+const KEEP_RECENT_ENTRIES: usize = 6;
+/// Longest single tool result kept verbatim in the transcript.
+const MAX_TOOL_RESULT_CHARS: usize = 16_000;
+/// Marker of a condensed entry.
+pub const CONDENSED_MARKER: &str = "[condensed:";
+
+/// Whether this turn runs in a persistent session.
+pub(super) fn uses_session(task: &Task, mode: RunMode) -> bool {
+    mode == RunMode::Work && task.work.is_some()
+}
+
+fn message(role: TranscriptRole, content: &str) -> CanonicalMessage {
+    CanonicalMessage {
+        id: MessageId::new(),
+        role: match role {
+            TranscriptRole::System => MessageRole::System,
+            TranscriptRole::User => MessageRole::User,
+            TranscriptRole::Assistant => MessageRole::Assistant,
+            TranscriptRole::Tool => MessageRole::Tool,
+        },
+        content: content.to_owned(),
+    }
+}
+
+fn bounded(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut kept = text.chars().take(limit).collect::<String>();
+    kept.push_str("\n[truncated]");
+    kept
+}
+
+/// Shorten old tool results until the transcript fits its budget. Entries
+/// stay in place, so the conversation keeps its shape and every artifact id.
+pub(super) fn condense(entries: &mut [TranscriptEntry], window_chars: usize) -> bool {
+    let budget = window_chars.saturating_mul(CONDENSE_AT_PERCENT) / 100;
+    let total = |entries: &[TranscriptEntry]| {
+        entries
+            .iter()
+            .map(|entry| entry.content.chars().count())
+            .sum::<usize>()
+    };
+    if total(entries) <= budget {
+        return false;
+    }
+    let keep_from = entries.len().saturating_sub(KEEP_RECENT_ENTRIES);
+    let mut changed = false;
+    for index in 0..keep_from {
+        if total(entries) <= budget {
+            break;
+        }
+        let entry = &mut entries[index];
+        if entry.condensed
+            || !matches!(entry.role, TranscriptRole::Tool | TranscriptRole::Assistant)
+        {
+            continue;
+        }
+        let length = entry.content.chars().count();
+        let head = entry
+            .content
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(240)
+            .collect::<String>();
+        entry.content = format!(
+            "{head}\n{CONDENSED_MARKER} {length} characters shortened to fit the context window; the artifact named above keeps the full record]"
+        );
+        entry.condensed = true;
+        changed = true;
+    }
+    changed
+}
+
+impl<R: Repository + 'static> Engine<R> {
+    /// Size of the model's context window, in characters; a transcript is
+    /// condensed once it fills ~60% of it.
+    #[must_use]
+    pub fn with_context_window_chars(mut self, chars: usize) -> Self {
+        self.context_window_chars = chars.max(1);
+        self
+    }
+
+    /// The transcript of a session that already started, extended with what
+    /// happened since its last entry; None on a task's first turn.
+    pub(super) async fn continue_session(
+        &self,
+        task: &Task,
+    ) -> Result<Option<Vec<CanonicalMessage>>, EngineError> {
+        let mut entries = self.repo.transcript(task.id).await?;
+        let Some(last) = entries.last() else {
+            return Ok(None);
+        };
+        let events = self.repo.events(self.session).await?;
+        let cursor = usize::try_from(last.cursor)
+            .unwrap_or(usize::MAX)
+            .min(events.len());
+        let mut updates = self.session_updates(task.id, &events, cursor).await?;
+        if updates.is_empty() && last.role == TranscriptRole::Assistant {
+            updates.push((
+                TranscriptRole::User,
+                "Your previous response was not followed by any recorded result (for example because Voff restarted). Continue from the transcript; propose any action that has no result again.".into(),
+            ));
+        }
+        let now = events.len() as u64;
+        for (role, content) in updates {
+            let entry = TranscriptEntry {
+                task_id: task.id,
+                seq: u32::try_from(entries.len()).unwrap_or(u32::MAX),
+                role,
+                content,
+                cursor: now,
+                condensed: false,
+            };
+            self.repo.append_transcript(entry.clone()).await?;
+            entries.push(entry);
+        }
+        if condense(&mut entries, self.context_window_chars) {
+            self.repo
+                .replace_transcript(task.id, entries.clone())
+                .await?;
+        }
+        Ok(Some(
+            entries
+                .iter()
+                .map(|entry| message(entry.role, &entry.content))
+                .collect(),
+        ))
+    }
+
+    /// Store the first turn's messages as the start of the session.
+    pub(super) async fn start_session(
+        &self,
+        task: &Task,
+        messages: &[CanonicalMessage],
+    ) -> Result<(), EngineError> {
+        let cursor = self.repo.events(self.session).await?.len() as u64;
+        for (seq, message) in messages.iter().enumerate() {
+            self.repo
+                .append_transcript(TranscriptEntry {
+                    task_id: task.id,
+                    seq: u32::try_from(seq).unwrap_or(u32::MAX),
+                    role: match message.role {
+                        MessageRole::System => TranscriptRole::System,
+                        MessageRole::User => TranscriptRole::User,
+                        MessageRole::Assistant => TranscriptRole::Assistant,
+                        MessageRole::Tool => TranscriptRole::Tool,
+                    },
+                    content: message.content.clone(),
+                    cursor,
+                    condensed: false,
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Record the model's response (text and tool calls) before Voff acts on
+    /// it, so the outcomes of those calls follow it as tool results.
+    pub(super) async fn record_session_turn(
+        &self,
+        task: TaskId,
+        response: &[ProviderEvent],
+    ) -> Result<(), EngineError> {
+        let text = response
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::TextDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        let calls = response
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::ToolRequest(call) => Some(format!(
+                    "{} {}",
+                    call.name,
+                    bounded(&call.arguments_json, MAX_TOOL_RESULT_CHARS)
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut content = text.trim().to_owned();
+        if !calls.is_empty() {
+            if !content.is_empty() {
+                content.push('\n');
+            }
+            content.push_str("Tool calls:\n");
+            content.push_str(&calls.join("\n"));
+        }
+        if content.is_empty() {
+            content = "(no output)".into();
+        }
+        let seq = self.repo.transcript(task).await?.len();
+        let cursor = self.repo.events(self.session).await?.len() as u64;
+        self.repo
+            .append_transcript(TranscriptEntry {
+                task_id: task,
+                seq: u32::try_from(seq).unwrap_or(u32::MAX),
+                role: TranscriptRole::Assistant,
+                content,
+                cursor,
+                condensed: false,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// What happened to this task after `cursor`, as tool results.
+    async fn session_updates(
+        &self,
+        task: TaskId,
+        events: &[CanonicalEvent],
+        cursor: usize,
+    ) -> Result<Vec<(TranscriptRole, String)>, EngineError> {
+        let mut updates = Vec::new();
+        let mut artifacts: Option<HashMap<ArtifactId, Artifact>> = None;
+        for event in events[cursor..]
+            .iter()
+            .filter(|event| event.task_id == Some(task))
+        {
+            match &event.kind {
+                CanonicalEventKind::ArtifactPublished { artifact_id, kind } if kind != "patch" => {
+                    if artifacts.is_none() {
+                        artifacts = Some(
+                            self.session_artifacts().await?
+                                .into_iter()
+                                .filter(|artifact| artifact.producer == task)
+                                .map(|artifact| (artifact.id, artifact))
+                                .collect(),
+                        );
+                    }
+                    if let Some(artifact) = artifacts
+                        .as_ref()
+                        .and_then(|artifacts| artifacts.get(artifact_id))
+                    {
+                        updates.push((
+                            TranscriptRole::Tool,
+                            format!(
+                                "Artifact {} · {} · {}\n{}",
+                                artifact.id,
+                                artifact.kind,
+                                artifact.location,
+                                bounded(&artifact.preview, MAX_TOOL_RESULT_CHARS)
+                            ),
+                        ));
+                    }
+                }
+                CanonicalEventKind::ApprovalDecided {
+                    approval_id,
+                    decision,
+                } => {
+                    let action = self
+                        .repo
+                        .approval(*approval_id)
+                        .await?
+                        .map_or_else(|| "action".to_owned(), |approval| approval.action);
+                    let review = events.iter().rev().find_map(|event| match &event.kind {
+                        CanonicalEventKind::LeadReviewFinished {
+                            approval_id: Some(id),
+                            reason,
+                            ..
+                        } if id == approval_id => Some(reason.as_str()),
+                        _ => None,
+                    });
+                    let verdict = match decision {
+                        ApprovalDecision::Denied => "denied",
+                        ApprovalDecision::Pending => continue,
+                        _ => "approved",
+                    };
+                    updates.push((
+                        TranscriptRole::Tool,
+                        match review {
+                            Some(reason) => format!("{action} {verdict}. Review: {reason}"),
+                            None => format!("{action} {verdict}."),
+                        },
+                    ));
+                }
+                CanonicalEventKind::PatchConflict { path, .. } => updates.push((
+                    TranscriptRole::Tool,
+                    format!(
+                        "file.patch to {path} was not applied: the file changed since it was read. Read it again before patching."
+                    ),
+                )),
+                _ => {}
+            }
+        }
+        Ok(updates)
+    }
+}
