@@ -1205,3 +1205,127 @@ async fn startup_recovery_leaves_waiting_parents_and_settled_tasks_alone() {
             .is_empty()
     );
 }
+
+fn human_waits(events: &[CanonicalEvent], task: TaskId) -> Vec<String> {
+    events
+        .iter()
+        .filter(|event| event.task_id == Some(task))
+        .filter_map(|event| match &event.kind {
+            CanonicalEventKind::AwaitingHumanDecision { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A child whose recovery was rejected used to leave the whole plan waiting
+/// in silence: the child Blocked, its dependent Queued and the parent Blocked,
+/// with nothing in the session saying that a person had to act. Each of them
+/// now records one AwaitingHumanDecision with its reason, and once the user
+/// retries the child the plan finishes without new announcements.
+#[tokio::test]
+async fn a_stop_that_needs_a_person_is_announced_once() {
+    let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") if !latest_children(c).is_empty() => {
+            Some(match own_artifacts(c, "test_report").last() {
+                None => test_call(c),
+                Some(report) => complete(c, &[report.id]),
+            })
+        }
+        (Kind::Work, "Api") if c.task.retry_of.is_none() => {
+            Some(blocked("The api directory layout is unclear."))
+        }
+        (Kind::RecoveryReview, _) if c.task.parent.is_some() => {
+            Some(deny("No safe recovery is available right now."))
+        }
+        _ => None,
+    })
+    .await;
+    let root = f.start("Build the app").await;
+    f.drive(root.id).await;
+    f.settle().await;
+    // Extra passes must not repeat an announcement.
+    for _ in 0..3 {
+        f.engine.heartbeat_tick(3).await.unwrap();
+        f.engine.run_until_idle_bounded(3).await.unwrap();
+    }
+    let api = f.child(root.id, "api").await;
+    let integration = f.child(root.id, "integrate").await;
+    let events = f.events().await;
+    let api_waits = human_waits(&events, api.id);
+    assert_eq!(api_waits.len(), 1, "{}", f.dump().await);
+    assert!(
+        api_waits[0].starts_with("recovery was rejected: No safe recovery"),
+        "{api_waits:?}"
+    );
+    let integration_waits = human_waits(&events, integration.id);
+    assert_eq!(integration_waits.len(), 1, "{}", f.dump().await);
+    assert!(
+        integration_waits[0].contains("prerequisite \"api\""),
+        "{integration_waits:?}"
+    );
+    assert_eq!(human_waits(&events, root.id).len(), 1, "{}", f.dump().await);
+    assert!(!f.engine.has_background_work().await.unwrap());
+
+    let retry = f.engine.retry_task(api.id).await.unwrap();
+    for _ in 0..20 {
+        f.engine.heartbeat_tick(3).await.unwrap();
+        if f.status(root.id).await == TaskStatus::Completed {
+            break;
+        }
+    }
+    assert_eq!(
+        f.status(root.id).await,
+        TaskStatus::Completed,
+        "{}",
+        f.dump().await
+    );
+    let events = f.events().await;
+    assert!(human_waits(&events, retry.id).is_empty());
+    assert_eq!(human_waits(&events, integration.id).len(), 1);
+    assert_eq!(human_waits(&events, root.id).len(), 1);
+}
+
+/// An escalated task is handed to a person, and says so once.
+#[tokio::test]
+async fn an_escalated_task_awaits_a_human_decision() {
+    let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") if c.nth % 2 == 0 => {
+            Some(patch("api/value.txt", &format!("value={}", c.nth)))
+        }
+        (Kind::Work, "Lead") => Some(blocked("The api schema is still unclear.")),
+        _ => None,
+    })
+    .await;
+    let api = f.start("api").await;
+    f.drive(api.id).await;
+    f.settle().await;
+    f.engine.run_until_idle_bounded(3).await.unwrap();
+    let waits = human_waits(&f.events().await, api.id);
+    assert_eq!(waits.len(), 1, "{}", f.dump().await);
+    assert!(
+        waits[0].starts_with(&format!(
+            "automatic work stopped: {}",
+            voff_engine::REPAIR_BUDGET_PREFIX
+        )),
+        "{waits:?}"
+    );
+}
+
+/// Work that keeps moving, including through a transient review failure,
+/// never claims to wait for a person.
+#[tokio::test]
+async fn moving_work_never_awaits_a_human_decision() {
+    let f = fixture(Options::default(), |_| None).await;
+    let root = f.start("Build the app").await;
+    f.drive(root.id).await;
+    f.settle().await;
+    assert_eq!(f.status(root.id).await, TaskStatus::Completed);
+    assert!(
+        !f.events()
+            .await
+            .iter()
+            .any(|e| matches!(e.kind, CanonicalEventKind::AwaitingHumanDecision { .. })),
+        "{}",
+        f.dump().await
+    );
+}
