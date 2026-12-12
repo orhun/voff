@@ -820,16 +820,14 @@ impl<R: Repository + 'static> Engine<R> {
             .unwrap_or_default();
         if task.work.as_ref().is_some_and(|work| work.integration) {
             let dependency_ids = self
-                .repo
-                .dependencies()
+                .session_dependencies()
                 .await?
                 .into_iter()
                 .filter(|dependency| dependency.task_id == task.id)
                 .map(|dependency| dependency.depends_on)
                 .collect::<HashSet<_>>();
             scopes.extend(
-                self.repo
-                    .artifacts()
+                self.session_artifacts()
                     .await?
                     .into_iter()
                     .filter(|artifact| {
@@ -845,8 +843,7 @@ impl<R: Repository + 'static> Engine<R> {
         let mut context =
             workspace.context_bundle_for_paths(&scopes, include_overview, 40, 16 * 1024)?;
         let feedback = self
-            .repo
-            .artifacts()
+            .session_artifacts()
             .await?
             .into_iter()
             .filter(|artifact| artifact.producer == task.id && artifact.kind == "workflow_feedback")
@@ -874,8 +871,7 @@ impl<R: Repository + 'static> Engine<R> {
         let plan = match delegation {
             WorkDelegation::Verification(assignment) => {
                 if self
-                    .repo
-                    .tasks()
+                    .session_tasks()
                     .await?
                     .iter()
                     .any(|child| child.parent == Some(task.id))
@@ -905,8 +901,7 @@ impl<R: Repository + 'static> Engine<R> {
             }
             WorkDelegation::Single(proposal) => {
                 if self
-                    .repo
-                    .tasks()
+                    .session_tasks()
                     .await?
                     .iter()
                     .any(|child| child.parent == Some(task.id))
@@ -951,8 +946,7 @@ impl<R: Repository + 'static> Engine<R> {
         }
         validate_plan_ownership(&plan.proposals)?;
         if self
-            .repo
-            .tasks()
+            .session_tasks()
             .await?
             .iter()
             .any(|child| child.parent == Some(task.id))
@@ -1147,7 +1141,7 @@ impl<R: Repository + 'static> Engine<R> {
         let Some(work) = &task.work else {
             return Ok(String::new());
         };
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let retry_lineage = retry_lineage_ids(task, &tasks);
         let mut context_task_ids = retry_lineage.clone();
         let mut parent = task.parent;
@@ -1169,8 +1163,7 @@ impl<R: Repository + 'static> Engine<R> {
             })
             .collect::<HashMap<_, _>>();
         let mut artifact_records = self
-            .repo
-            .artifacts()
+            .session_artifacts()
             .await?
             .into_iter()
             .filter(|artifact| context_task_ids.contains(&artifact.producer))
@@ -1399,7 +1392,7 @@ impl<R: Repository + 'static> Engine<R> {
         if completion.summary.trim().is_empty() {
             return Err(invalid("completion summary cannot be empty"));
         }
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let mut requested_superseded = HashSet::new();
         for child in &completion.superseded_children {
             let id = child
@@ -1456,7 +1449,7 @@ impl<R: Repository + 'static> Engine<R> {
         }
         let retry_lineage = retry_lineage_ids(task, &tasks);
         let evidence_scope = completion_context_task_ids(task, &tasks);
-        let artifacts = self.repo.artifacts().await?;
+        let artifacts = self.session_artifacts().await?;
         let available_artifacts = artifacts
             .iter()
             .filter(|artifact| evidence_scope.contains(&artifact.producer))

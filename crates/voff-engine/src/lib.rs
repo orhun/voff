@@ -716,8 +716,7 @@ impl<R: Repository + 'static> Engine<R> {
             || self.cancellations.lock().await.contains_key(&id)
             || (self.automatic_review
                 && self
-                    .repo
-                    .tasks()
+                    .session_tasks()
                     .await?
                     .iter()
                     .any(|task| task.retry_of == Some(id)))
@@ -753,8 +752,7 @@ impl<R: Repository + 'static> Engine<R> {
         // Copy dependency guards before the retry becomes schedulable through
         // its session event. An interrupted preparation cannot run unguarded.
         for dependency in self
-            .repo
-            .dependencies()
+            .session_dependencies()
             .await?
             .into_iter()
             .filter(|dependency| dependency.task_id == id)
@@ -834,8 +832,7 @@ impl<R: Repository + 'static> Engine<R> {
     }
     pub async fn ready_tasks(&self) -> Result<Vec<Task>, EngineError> {
         Ok(self
-            .repo
-            .tasks()
+            .session_tasks()
             .await?
             .into_iter()
             .filter(|t| t.status == TaskStatus::Ready)
@@ -848,12 +845,12 @@ impl<R: Repository + 'static> Engine<R> {
         objective: String,
         criteria: Vec<String>,
     ) -> Result<Task, EngineError> {
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let mut graph = TaskGraph::default();
         for task in tasks {
             graph.add_root(task);
         }
-        for dependency in self.repo.dependencies().await? {
+        for dependency in self.session_dependencies().await? {
             graph
                 .add_dependency(dependency.task_id, dependency.depends_on)
                 .map_err(|e| RepositoryError::Invariant(e.to_string()))?;
@@ -884,10 +881,10 @@ impl<R: Repository + 'static> Engine<R> {
         depends_on: TaskId,
     ) -> Result<(), EngineError> {
         let mut graph = TaskGraph::default();
-        for value in self.repo.tasks().await? {
+        for value in self.session_tasks().await? {
             graph.add_root(value);
         }
-        for dependency in self.repo.dependencies().await? {
+        for dependency in self.session_dependencies().await? {
             graph
                 .add_dependency(dependency.task_id, dependency.depends_on)
                 .map_err(|e| RepositoryError::Invariant(e.to_string()))?;
@@ -909,7 +906,7 @@ impl<R: Repository + 'static> Engine<R> {
     }
     pub async fn refresh_ready(&self, max_ready: usize) -> Result<Vec<Task>, EngineError> {
         let session_tasks = self.session_task_ids().await?;
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let mut graph = TaskGraph::default();
         for mut value in tasks
             .iter()
@@ -921,8 +918,7 @@ impl<R: Repository + 'static> Engine<R> {
             graph.add_root(value);
         }
         for dependency in self
-            .repo
-            .dependencies()
+            .session_dependencies()
             .await?
             .into_iter()
             .filter(|dependency| {
@@ -1281,7 +1277,7 @@ impl<R: Repository + 'static> Engine<R> {
                 user_content
             };
             let user_content = if task.retry_of.is_none() {
-                let artifacts = self.repo.artifacts().await?;
+                let artifacts = self.session_artifacts().await?;
                 let events = self.repo.events(self.session).await?;
                 let feedback_times = events
                     .iter()
@@ -1513,7 +1509,7 @@ impl<R: Repository + 'static> Engine<R> {
         });
         let inspection_evidence = if has_inspections {
             Some((
-                self.repo.artifacts().await?,
+                self.session_artifacts().await?,
                 self.repo.approvals(self.session).await?,
                 self.repo.events(self.session).await?,
             ))
@@ -2269,10 +2265,10 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(reusable_verification_report(
             task,
             request,
-            &self.repo.tasks().await?,
+            &self.session_tasks().await?,
             &self.repo.approvals(self.session).await?,
             &self.repo.events(self.session).await?,
-            &self.repo.artifacts().await?,
+            &self.session_artifacts().await?,
         ))
     }
 
@@ -2487,8 +2483,7 @@ impl<R: Repository + 'static> Engine<R> {
                             }
                         } else {
                             let evidence = self
-                                .repo
-                                .artifacts()
+                                .session_artifacts()
                                 .await?
                                 .into_iter()
                                 .filter(|artifact| artifact.producer == approval.task_id)
@@ -2505,8 +2500,7 @@ impl<R: Repository + 'static> Engine<R> {
                 }
                 Err(EngineError::Tool(ToolError::PatchConflict)) => {
                     if let Some(artifact) = self
-                        .repo
-                        .artifacts()
+                        .session_artifacts()
                         .await?
                         .into_iter()
                         .find(|a| a.producer == approval.task_id)
@@ -2585,7 +2579,7 @@ impl<R: Repository + 'static> Engine<R> {
                     .task(approval.task_id)
                     .await?
                     .ok_or(EngineError::TaskNotFound)?;
-                let artifacts = self.repo.artifacts().await?;
+                let artifacts = self.session_artifacts().await?;
                 let mut proposals = Vec::new();
                 for args in args.into_patches() {
                     if !integrated::task_owns_path(&task, &args.path) {
@@ -2757,8 +2751,7 @@ impl<R: Repository + 'static> Engine<R> {
                     .await?;
                 if approval.action == "review.request" {
                     let prerequisites = self
-                        .repo
-                        .tasks()
+                        .session_tasks()
                         .await?
                         .into_iter()
                         .filter(|task| task.parent == Some(approval.task_id) && task.id != child.id)
@@ -2798,7 +2791,7 @@ impl<R: Repository + 'static> Engine<R> {
                     self.cancel_superseded_children(id, &superseded).await?;
                 }
             }
-            let tasks = self.repo.tasks().await?;
+            let tasks = self.session_tasks().await?;
             let children = tasks
                 .iter()
                 .filter(|task| task.parent == Some(id))
@@ -2827,7 +2820,7 @@ impl<R: Repository + 'static> Engine<R> {
                     ));
                 }
             } else {
-                let answer_artifact = self.repo.artifacts().await?.into_iter().any(|artifact| {
+                let answer_artifact = self.session_artifacts().await?.into_iter().any(|artifact| {
                     artifact.producer == id
                         && artifact.kind == "team_lead_answer"
                         && evidence.contains(&artifact.id)
@@ -2875,7 +2868,7 @@ impl<R: Repository + 'static> Engine<R> {
         selected: &[TaskId],
     ) -> Result<(), EngineError> {
         let _start_guard = self.task_start_lock.lock().await;
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let roots = selected.iter().copied().collect::<HashSet<_>>();
         for root in &roots {
             if !tasks
@@ -2929,8 +2922,7 @@ impl<R: Repository + 'static> Engine<R> {
     }
     pub async fn child_results(&self, parent: TaskId) -> Result<Vec<TaskResult>, EngineError> {
         Ok(self
-            .repo
-            .tasks()
+            .session_tasks()
             .await?
             .into_iter()
             .filter(|t| t.parent == Some(parent))
@@ -2938,15 +2930,14 @@ impl<R: Repository + 'static> Engine<R> {
             .collect())
     }
     async fn dependency_context(&self, task: TaskId) -> Result<Option<String>, EngineError> {
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let current = tasks
             .iter()
             .find(|candidate| candidate.id == task)
             .ok_or(EngineError::TaskNotFound)?;
         let retry_lineage = integrated::retry_lineage_ids(current, &tasks);
         let mut dependency_ids = self
-            .repo
-            .dependencies()
+            .session_dependencies()
             .await?
             .into_iter()
             .filter(|dependency| dependency.task_id == task)
@@ -2995,15 +2986,13 @@ impl<R: Repository + 'static> Engine<R> {
     async fn reconcile_dependency_failures(&self) -> Result<(), EngineError> {
         let session_tasks = self.session_task_ids().await?;
         let tasks = self
-            .repo
-            .tasks()
+            .session_tasks()
             .await?
             .into_iter()
             .filter(|task| session_tasks.contains(&task.id))
             .collect::<Vec<_>>();
         let dependencies = self
-            .repo
-            .dependencies()
+            .session_dependencies()
             .await?
             .into_iter()
             .filter(|dependency| {
@@ -3053,8 +3042,7 @@ impl<R: Repository + 'static> Engine<R> {
         let _guard = self.reconciliation_lock.lock().await;
         let session_tasks = self.session_task_ids().await?;
         let tasks = self
-            .repo
-            .tasks()
+            .session_tasks()
             .await?
             .into_iter()
             .filter(|task| session_tasks.contains(&task.id))
@@ -3065,7 +3053,7 @@ impl<R: Repository + 'static> Engine<R> {
             .filter(|parent| tasks.iter().any(|task| task.parent == Some(parent.id)))
             .cloned()
             .collect::<Vec<_>>();
-        let dependencies = self.repo.dependencies().await?;
+        let dependencies = self.session_dependencies().await?;
         let events = self.repo.events(self.session).await?;
         // A child under automatic recovery is still active. A queued child
         // whose prerequisite can no longer complete keeps waiting, but its
@@ -3130,6 +3118,37 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(())
     }
 
+    /// This session's tasks, read by ID: other sessions' tasks are never
+    /// loaded.
+    pub(crate) async fn session_tasks(&self) -> Result<Vec<Task>, EngineError> {
+        let ids = self
+            .session_task_ids()
+            .await?
+            .into_iter()
+            .collect::<Vec<_>>();
+        Ok(self.repo.tasks_by_ids(&ids).await?)
+    }
+
+    /// The artifacts of this session's tasks.
+    pub(crate) async fn session_artifacts(&self) -> Result<Vec<Artifact>, EngineError> {
+        let ids = self
+            .session_task_ids()
+            .await?
+            .into_iter()
+            .collect::<Vec<_>>();
+        Ok(self.repo.artifacts_for_tasks(&ids).await?)
+    }
+
+    /// The dependencies of this session's tasks.
+    pub(crate) async fn session_dependencies(&self) -> Result<Vec<TaskDependency>, EngineError> {
+        let ids = self
+            .session_task_ids()
+            .await?
+            .into_iter()
+            .collect::<Vec<_>>();
+        Ok(self.repo.dependencies_for_tasks(&ids).await?)
+    }
+
     async fn session_task_ids(&self) -> Result<HashSet<TaskId>, EngineError> {
         Ok(self
             .repo
@@ -3186,8 +3205,7 @@ impl<R: Repository + 'static> Engine<R> {
             ));
         }
         let existing_children = self
-            .repo
-            .tasks()
+            .session_tasks()
             .await?
             .into_iter()
             .filter(|candidate| candidate.parent == Some(task.id))
@@ -3279,7 +3297,7 @@ impl<R: Repository + 'static> Engine<R> {
         if max_parallel == 0 {
             return Ok(vec![]);
         }
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let verified = tasks
             .iter()
             .any(|task| task.work.is_some() && !task.status.is_terminal());

@@ -113,6 +113,18 @@ impl<R: Repository> Repository for Counting<R> {
     async fn dependencies(&self) -> Result<Vec<TaskDependency>, RepositoryError> {
         read_many!(self, self.inner.dependencies().await)
     }
+    async fn tasks_by_ids(&self, ids: &[TaskId]) -> Result<Vec<Task>, RepositoryError> {
+        read_many!(self, self.inner.tasks_by_ids(ids).await)
+    }
+    async fn artifacts_for_tasks(&self, ids: &[TaskId]) -> Result<Vec<Artifact>, RepositoryError> {
+        read_many!(self, self.inner.artifacts_for_tasks(ids).await)
+    }
+    async fn dependencies_for_tasks(
+        &self,
+        ids: &[TaskId],
+    ) -> Result<Vec<TaskDependency>, RepositoryError> {
+        read_many!(self, self.inner.dependencies_for_tasks(ids).await)
+    }
     async fn update_task_status(
         &self,
         id: TaskId,

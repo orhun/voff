@@ -325,8 +325,7 @@ impl<R: Repository + 'static> Engine<R> {
         }
         let session_tasks = self.session_task_ids().await?;
         let tasks = self
-            .repo
-            .tasks()
+            .session_tasks()
             .await?
             .into_iter()
             .filter(|task| session_tasks.contains(&task.id))
@@ -561,8 +560,7 @@ impl<R: Repository + 'static> Engine<R> {
             )
             .await?;
             let mut evidence = self
-                .repo
-                .artifacts()
+                .session_artifacts()
                 .await?
                 .into_iter()
                 .filter(|artifact| artifact.producer == task.id)
@@ -570,7 +568,7 @@ impl<R: Repository + 'static> Engine<R> {
                 .collect::<Vec<_>>()
                 .join("\n");
             if approval.action == "task.complete" {
-                let tasks = self.repo.tasks().await?;
+                let tasks = self.session_tasks().await?;
                 let delegated = tasks
                     .iter()
                     .filter(|candidate| candidate.parent == Some(task.id))
@@ -680,7 +678,7 @@ impl<R: Repository + 'static> Engine<R> {
         }
 
         let events = self.repo.events(self.session).await?;
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         for task in tasks
             .iter()
             .filter(|t| matches!(t.status, TaskStatus::Failed | TaskStatus::Blocked))
@@ -804,8 +802,7 @@ impl<R: Repository + 'static> Engine<R> {
             )
             .await?;
             let mut evidence = self
-                .repo
-                .artifacts()
+                .session_artifacts()
                 .await?
                 .into_iter()
                 .filter(|artifact| artifact.producer == task.id)
@@ -813,8 +810,7 @@ impl<R: Repository + 'static> Engine<R> {
                 .collect::<Vec<_>>()
                 .join("\n");
             let child_states = self
-                .repo
-                .tasks()
+                .session_tasks()
                 .await?
                 .into_iter()
                 .filter(|child| child.parent == Some(task.id))
@@ -1161,9 +1157,9 @@ impl<R: Repository + 'static> Engine<R> {
         task: &Task,
         approval: &Approval,
     ) -> Result<bool, EngineError> {
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let approvals = self.repo.approvals(self.session).await?;
-        let artifacts = self.repo.artifacts().await?;
+        let artifacts = self.session_artifacts().await?;
         let events = self.repo.events(self.session).await?;
         fn arguments(json: &str) -> Result<serde_json::Value, serde_json::Error> {
             let mut value: serde_json::Value = serde_json::from_str(json)?;
@@ -1273,7 +1269,7 @@ impl<R: Repository + 'static> Engine<R> {
             .providers
             .get(&lead.provider)
             .ok_or_else(|| EngineError::ProviderRouteNotFound(lead.provider.clone()))?;
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let mut billing_task = Some(task);
         for _ in 0..tasks.len() {
             if billing_task.is_none_or(|task| task.owner == lead_id) {
