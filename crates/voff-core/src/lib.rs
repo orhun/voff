@@ -397,6 +397,19 @@ pub enum CanonicalEventKind {
     AwaitingHumanDecision {
         reason: String,
     },
+    /// Tool calls of one response that wait behind a pending approval; they
+    /// run in order once it is decided, without another model call. An
+    /// empty list clears the queue.
+    ActionsQueued {
+        actions: Vec<QueuedAction>,
+    },
+}
+/// One tool call kept for later in its response's order.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QueuedAction {
+    pub id: ToolCallId,
+    pub name: String,
+    pub arguments_json: String,
 }
 /// Who wrote one entry of a task's model session transcript.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
