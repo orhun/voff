@@ -1492,6 +1492,9 @@ impl<R: Repository + 'static> Engine<R> {
         let mut waiting_approval = false;
         let mut inspected_workspace = false;
         let mut response_text = String::new();
+        // Slow project checks run before the approval lock, so other tasks'
+        // approvals are not held up while they run.
+        let early_checks = Box::pin(self.early_prechecks(id, task, &response)).await;
         // Publish only after the complete provider response has succeeded.
         let _approval_guard = self.approval_lock.lock().await;
         let current = self.repo.task(id).await?.ok_or(EngineError::TaskNotFound)?;
@@ -2007,53 +2010,17 @@ impl<R: Repository + 'static> Engine<R> {
                                 waiting_approval = true;
                                 continue;
                             }
-                            let workspace = self
-                                .workspace
-                                .as_ref()
-                                .ok_or(EngineError::WorkflowNotConfigured)?;
-                            let mut proposals = Vec::new();
-                            let mut problem = None;
-                            for patch in args.into_patches() {
-                                if !integrated::task_owns_path(task, &patch.path) {
-                                    return Err(ToolError::OutsideWorkspace.into());
-                                }
-                                let path = patch.path.display().to_string();
-                                let proposal = match (patch.replacement, patch.edits) {
-                                    (Some(replacement), _) => {
-                                        if workspace
-                                            .existing_len(&patch.path)?
-                                            .is_some_and(|len| len > FULL_REPLACEMENT_MAX_BYTES)
-                                        {
-                                            problem = Some(format!(
-                                                "{path} is larger than {FULL_REPLACEMENT_MAX_BYTES} bytes; change it with edits (old_text → new_text) instead of a full replacement"
-                                            ));
-                                            break;
-                                        }
-                                        workspace.propose_replacement(
-                                            id,
-                                            &patch.path,
-                                            replacement,
-                                        )?
-                                    }
-                                    (None, edits) => match workspace.propose_edits(
-                                        id,
-                                        &patch.path,
-                                        &edits.unwrap_or_default(),
-                                    ) {
-                                        Ok(proposal) => proposal,
-                                        Err(ToolError::Edit(error)) => {
-                                            problem = Some(format!("{path}: {error}"));
-                                            break;
-                                        }
-                                        Err(error) => return Err(error.into()),
-                                    },
-                                };
-                                proposals.push(proposal);
-                            }
+                            let (proposals, mut problem) = self.patch_proposals(id, task, args)?;
                             // Deterministic checks run before any review: a
-                            // failing patch never reaches a reviewer.
+                            // failing patch never reaches a reviewer. They
+                            // ran before the approval lock was taken; here
+                            // only the files they judged are compared. A
+                            // file changed since then is checked again.
                             if problem.is_none() {
-                                problem = Box::pin(self.precheck_patch(&proposals)).await?;
+                                problem = match early_checks.verdict_for(&proposals) {
+                                    Some(verdict) => verdict,
+                                    None => Box::pin(self.precheck_patch(&proposals)).await?,
+                                };
                             }
                             if let Some(problem) = problem {
                                 self.protocol_feedback(

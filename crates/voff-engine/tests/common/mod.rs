@@ -44,6 +44,8 @@ pub struct Team {
     pub script: Box<Script>,
     pub log: Mutex<Vec<(TaskId, String, Kind)>>,
     counts: Mutex<HashMap<(TaskId, Kind), usize>>,
+    /// A pause before an agent's work responses, to order concurrent turns.
+    delays: std::sync::Mutex<HashMap<String, Duration>>,
 }
 
 impl Team {
@@ -56,7 +58,13 @@ impl Team {
             script: Box::new(script),
             log: Mutex::new(vec![]),
             counts: Mutex::new(HashMap::new()),
+            delays: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Pause before each work response of `agent`.
+    pub fn delay(&self, agent: &str, pause: Duration) {
+        self.delays.lock().unwrap().insert(agent.to_owned(), pause);
     }
 
     pub async fn calls(&self, agent: &str, kind: &Kind) -> usize {
@@ -137,6 +145,12 @@ impl ModelProvider for Team {
             nth,
             agent: &agent,
         };
+        let pause = (call.kind == Kind::Work)
+            .then(|| self.delays.lock().unwrap().get(&agent).copied())
+            .flatten();
+        if let Some(pause) = pause {
+            tokio::time::sleep(pause).await;
+        }
         let response = (self.script)(&call).unwrap_or_else(|| default_response(&call));
         for event in response? {
             sink.send(event).await.unwrap();
