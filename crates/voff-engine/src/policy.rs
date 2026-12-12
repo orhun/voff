@@ -254,6 +254,43 @@ fn write_project_policy_if_absent(
     Ok(Some(path))
 }
 
+/// Verdicts of project checks run before the approval lock, by the exact
+/// files they judged.
+#[derive(Default)]
+pub(super) struct EarlyChecks {
+    verdicts: Vec<(CheckedFiles, Option<String>)>,
+}
+
+impl EarlyChecks {
+    /// The early verdict for these proposals, if they are the ones it
+    /// judged: same paths, same proposed content, and the workspace files
+    /// still have the digests they had then. `None` means check again.
+    pub(super) fn verdict_for(&self, proposals: &[PatchProposal]) -> Option<Option<String>> {
+        let key = checked_key(proposals);
+        self.verdicts
+            .iter()
+            .find(|(judged, _)| *judged == key)
+            .map(|(_, verdict)| verdict.clone())
+    }
+}
+
+/// Each judged file: its path, the digest of its workspace content and
+/// the proposed content.
+type CheckedFiles = Vec<(PathBuf, String, String)>;
+
+fn checked_key(proposals: &[PatchProposal]) -> CheckedFiles {
+    proposals
+        .iter()
+        .map(|proposal| {
+            (
+                proposal.path.clone(),
+                proposal.base_digest.clone(),
+                proposal.replacement.clone(),
+            )
+        })
+        .collect()
+}
+
 /// Who approves a proposed action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Route {
@@ -515,6 +552,89 @@ fn bounded(text: &str) -> String {
 impl<R: Repository + 'static> Engine<R> {
     /// Run the deterministic checks on a proposed patch set. Returns why it
     /// fails, if it does; a failing patch never reaches a reviewer.
+    /// Build the proposals of one `file.patch` call against the current
+    /// workspace. A path the task does not own is an error; a mistake the
+    /// worker can fix is returned as the problem, with the proposals built
+    /// before it.
+    pub(super) fn patch_proposals(
+        &self,
+        id: TaskId,
+        task: &Task,
+        args: PatchArguments,
+    ) -> Result<(Vec<PatchProposal>, Option<String>), EngineError> {
+        let workspace = self
+            .workspace
+            .as_ref()
+            .ok_or(EngineError::WorkflowNotConfigured)?;
+        let mut proposals = Vec::new();
+        for patch in args.into_patches() {
+            if !integrated::task_owns_path(task, &patch.path) {
+                return Err(ToolError::OutsideWorkspace.into());
+            }
+            let path = patch.path.display().to_string();
+            let proposal = match (patch.replacement, patch.edits) {
+                (Some(replacement), _) => {
+                    if workspace
+                        .existing_len(&patch.path)?
+                        .is_some_and(|len| len > FULL_REPLACEMENT_MAX_BYTES)
+                    {
+                        return Ok((
+                            proposals,
+                            Some(format!(
+                                "{path} is larger than {FULL_REPLACEMENT_MAX_BYTES} bytes; change it with edits (old_text → new_text) instead of a full replacement"
+                            )),
+                        ));
+                    }
+                    workspace.propose_replacement(id, &patch.path, replacement)?
+                }
+                (None, edits) => {
+                    match workspace.propose_edits(id, &patch.path, &edits.unwrap_or_default()) {
+                        Ok(proposal) => proposal,
+                        Err(ToolError::Edit(error)) => {
+                            return Ok((proposals, Some(format!("{path}: {error}"))));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            };
+            proposals.push(proposal);
+        }
+        Ok((proposals, None))
+    }
+
+    /// Run the project checks of every patch in a response before the
+    /// approval lock is taken. Anything unusual is left to the locked pass,
+    /// which validates and reports it as before.
+    pub(super) async fn early_prechecks(
+        &self,
+        id: TaskId,
+        task: &Task,
+        response: &[ProviderEvent],
+    ) -> EarlyChecks {
+        let mut checks = EarlyChecks::default();
+        for event in response {
+            let ProviderEvent::ToolRequest(call) = event else {
+                continue;
+            };
+            if call.name != "file.patch" {
+                continue;
+            }
+            let Ok(args) = serde_json::from_str::<PatchArguments>(&call.arguments_json) else {
+                continue;
+            };
+            if validate_patch_batch(&args).is_err() || args.has_placeholder() {
+                continue;
+            }
+            let Ok((proposals, None)) = self.patch_proposals(id, task, args) else {
+                continue;
+            };
+            if let Ok(verdict) = Box::pin(self.precheck_patch(&proposals)).await {
+                checks.verdicts.push((checked_key(&proposals), verdict));
+            }
+        }
+        checks
+    }
+
     pub(super) async fn precheck_patch(
         &self,
         proposals: &[PatchProposal],
@@ -661,6 +781,38 @@ impl<R: Repository + 'static> Engine<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn proposal(path: &str, base_digest: &str, replacement: &str) -> PatchProposal {
+        PatchProposal {
+            artifact_id: ArtifactId::new(),
+            task_id: TaskId::new(),
+            path: path.into(),
+            base_digest: base_digest.into(),
+            replacement: replacement.into(),
+            preview: String::new(),
+        }
+    }
+
+    #[test]
+    fn an_early_verdict_is_reused_only_for_unchanged_files() {
+        let judged = vec![proposal("app.js", "d1", "new"), proposal("b.js", "d2", "b")];
+        let checks = EarlyChecks {
+            verdicts: vec![(checked_key(&judged), Some("failed".into()))],
+        };
+        // Built again under the lock: new artifact IDs, same files.
+        let again = vec![proposal("app.js", "d1", "new"), proposal("b.js", "d2", "b")];
+        assert_eq!(checks.verdict_for(&again), Some(Some("failed".into())));
+        // A workspace file changed since the early check: check again.
+        let changed = vec![proposal("app.js", "d9", "new"), proposal("b.js", "d2", "b")];
+        assert_eq!(checks.verdict_for(&changed), None);
+        // Different proposed content, or a different set of files.
+        let other = vec![
+            proposal("app.js", "d1", "newer"),
+            proposal("b.js", "d2", "b"),
+        ];
+        assert_eq!(checks.verdict_for(&other), None);
+        assert_eq!(checks.verdict_for(&judged[..1]), None);
+    }
 
     fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();

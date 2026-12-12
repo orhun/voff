@@ -26,6 +26,11 @@ neither read nor change it, and nothing in it comes from a model.
 - **`max_patch_lines`**: The most changed lines one patch set may contain.
   The default is 400.
 
+Checks run before the approval lock is taken, so a slow check does
+not hold up other agents' approvals. Under the lock Voff only compares
+the checked files with the workspace; if one changed meanwhile, the
+check runs again.
+
 No entry may be a shell. A malformed file stops Voff from starting, so
 it never runs without the checks you wrote.
 
