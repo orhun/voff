@@ -1032,7 +1032,9 @@ async fn run_session(
         id
     };
     agent_profiles.sort_by_key(|agent| agent.id != owner);
-    recover_interrupted(repo.as_ref(), session.id).await?;
+    // Turns cut off by the previous process run again from the start; this
+    // runs before the startup scan task below is created Running.
+    voff_engine::recover_interrupted_turns(repo.as_ref(), session.id).await?;
     let startup_task_id = if startup.scan_pending {
         let prompt = if startup.goal.is_some() {
             &startup.setup_prompts.build_from_description
@@ -1160,125 +1162,6 @@ async fn run_session(
     Ok(edited.map(|outcome| (outcome, session.id)))
 }
 
-async fn recover_interrupted<R: Repository>(repo: &R, session: SessionId) -> Result<()> {
-    let task_ids = session_task_ids(repo, session).await?;
-    let tasks = repo.tasks().await?;
-    // A coordinator waiting on a durable approval decision is not an
-    // interrupted provider request. Preserve that delegation chain on reopen.
-    let mut waiting_ancestors = HashSet::new();
-    let events = repo.events(session).await?;
-    // A persisted revision is queued work, not an interrupted parent request.
-    for task in tasks.iter().filter(|task| task_ids.contains(&task.id)) {
-        let last_retry = events
-            .iter()
-            .filter(|event| {
-                event.task_id == Some(task.id)
-                    && matches!(event.kind, CanonicalEventKind::WorkRetrying { .. })
-            })
-            .max_by_key(|event| event.created_at)
-            .map(|event| event.created_at);
-        let revision_waiting = task.status == TaskStatus::Blocked
-            && events.iter().any(|event| {
-                event.task_id == Some(task.id)
-                    && last_retry.is_none_or(|retry| event.created_at > retry)
-                    && matches!(event.kind, CanonicalEventKind::RevisionRequested { .. })
-            })
-            && !events.iter().any(|event| {
-                event.task_id == Some(task.id)
-                    && matches!(
-                        event.kind,
-                        CanonicalEventKind::TaskCancelled | CanonicalEventKind::RevisionStopped(_)
-                    )
-            });
-        // A blocked child with a recovery request may be waiting for the lead's
-        // review, or an approved in-place recovery may still need scheduling.
-        // Keep its running ancestors alive across restart in either case.
-        let recovery_waiting = task.status == TaskStatus::Blocked
-            && events.iter().any(|request| {
-                request.task_id == Some(task.id)
-                    && last_retry.is_none_or(|retry| request.created_at > retry)
-                    && matches!(
-                        request.kind,
-                        CanonicalEventKind::WorkRecoveryRequested { .. }
-                    )
-                    && events
-                        .iter()
-                        .filter(|event| {
-                            event.task_id == Some(task.id)
-                                && event.created_at > request.created_at
-                                && matches!(
-                                    event.kind,
-                                    CanonicalEventKind::LeadReviewFinished {
-                                        approval_id: None,
-                                        ..
-                                    }
-                                )
-                        })
-                        .max_by_key(|event| event.created_at)
-                        .is_none_or(|event| match &event.kind {
-                            CanonicalEventKind::LeadReviewFinished {
-                                approved, reason, ..
-                            } => {
-                                *approved
-                                    || reason.starts_with(
-                                        "Reporting-agent review temporarily unavailable",
-                                    )
-                            }
-                            _ => false,
-                        })
-            });
-        let recovery_scheduled = events.iter().any(|event| {
-            event.task_id == Some(task.id)
-                && matches!(event.kind, CanonicalEventKind::WorkRetrying { .. })
-        });
-        let retry_queued = (task.retry_of.is_some() || task.work.is_some() || recovery_scheduled)
-            && matches!(task.status, TaskStatus::Queued | TaskStatus::Ready);
-        if revision_waiting || recovery_waiting || retry_queued {
-            let mut current = Some(task);
-            while let Some(parent) = current.and_then(|task| task.parent) {
-                if !task_ids.contains(&parent) || !waiting_ancestors.insert(parent) {
-                    break;
-                }
-                current = tasks.iter().find(|task| task.id == parent);
-            }
-        }
-    }
-    for approval in repo
-        .approvals(session)
-        .await?
-        .into_iter()
-        .filter(|a| a.decision == voff_core::ApprovalDecision::Pending)
-    {
-        let mut current = tasks.iter().find(|task| task.id == approval.task_id);
-        if !current.is_some_and(|task| task.status == TaskStatus::WaitingApproval) {
-            continue;
-        }
-        while let Some(parent) = current.and_then(|task| task.parent) {
-            if !task_ids.contains(&parent) || !waiting_ancestors.insert(parent) {
-                break;
-            }
-            current = tasks.iter().find(|task| task.id == parent);
-        }
-    }
-    for task in tasks.into_iter().filter(|task| {
-        task_ids.contains(&task.id)
-            && task.status == TaskStatus::Running
-            && !waiting_ancestors.contains(&task.id)
-    }) {
-        let event = CanonicalEvent {
-            id: EventId::new(),
-            session_id: session,
-            task_id: Some(task.id),
-            created_at: chrono::Utc::now(),
-            kind: CanonicalEventKind::ProviderFailed(
-                "interrupted by previous process termination; retry or cancel explicitly".into(),
-            ),
-        };
-        repo.transition_task_with_event(task.id, TaskStatus::Failed, event)
-            .await?;
-    }
-    Ok(())
-}
 async fn session_task_ids<R: Repository>(
     repo: &R,
     session: SessionId,

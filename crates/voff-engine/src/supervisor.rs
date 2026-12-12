@@ -8,6 +8,67 @@
 use super::*;
 use std::time::Duration;
 
+/// Prefix of the warning recorded when a model turn interrupted by a
+/// restart is run again.
+pub const INTERRUPTED_TURN_PREFIX: &str = "interrupted turn";
+
+/// Return model turns left Running by a previous process to Ready, so they
+/// run again from the beginning. Call it when a session is opened, before
+/// any engine drives it.
+///
+/// A turn's side effects only happen through approved actions, each of
+/// which first leaves the task WaitingApproval, so an interrupted turn has
+/// applied nothing of its own and is safe to redo; anything it proposes again
+/// is reviewed again. A Running task with delegated children is a parent
+/// waiting for them, not a turn in flight, and is left to the scheduler.
+pub async fn recover_interrupted_turns<R: Repository + ?Sized>(
+    repo: &R,
+    session: SessionId,
+) -> Result<Vec<TaskId>, EngineError> {
+    let session_tasks = repo
+        .events(session)
+        .await?
+        .into_iter()
+        .filter_map(|event| event.task_id)
+        .collect::<HashSet<_>>();
+    let tasks = repo
+        .tasks()
+        .await?
+        .into_iter()
+        .filter(|task| session_tasks.contains(&task.id))
+        .collect::<Vec<_>>();
+    let mut recovered = Vec::new();
+    for task in tasks.iter().filter(|task| {
+        task.status == TaskStatus::Running
+            && !tasks.iter().any(|child| child.parent == Some(task.id))
+    }) {
+        repo.append_event(CanonicalEvent {
+            id: EventId::new(),
+            session_id: session,
+            task_id: Some(task.id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::ProviderWarning(format!(
+                "{INTERRUPTED_TURN_PREFIX}: Voff stopped during this task's model turn. The turn runs again from the beginning; nothing it proposed ran without approval."
+            )),
+        })
+        .await?;
+        let transition = CanonicalEvent {
+            id: EventId::new(),
+            session_id: session,
+            task_id: Some(task.id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::TaskTransition {
+                from: TaskStatus::Running,
+                to: TaskStatus::Ready,
+            },
+        };
+        repo.transition_task_with_event(task.id, TaskStatus::Ready, transition)
+            .await?;
+        recovered.push(task.id);
+    }
+    Ok(recovered)
+}
+
 /// Longest pause between two supervisor passes when nothing happens.
 pub const DEFAULT_HEARTBEAT_PERIOD: Duration = Duration::from_secs(3);
 /// Shortest pause, so a misconfigured period cannot spin.
@@ -131,6 +192,7 @@ impl<R: Repository + 'static> Engine<R> {
             coordination::recovery_pending(task, &tasks, &events)
                 || coordination::resumable_dependency_failure(task, &tasks, &dependencies, &events)
                 || coordination::child_completed_since_decision(task, &tasks, &events).is_some()
+                || waiting::unannounced_human_wait(task, &tasks, &dependencies, &events).is_some()
         }))
     }
 }
