@@ -133,7 +133,11 @@ pub struct Engine<R: Repository> {
     max_turns: u32,
     /// Consecutive attempts without new evidence before a task escalates.
     max_stalled_attempts: u32,
-    context_window_chars: usize,
+    /// A fixed context window, in characters, instead of the model's own.
+    context_window_override: Option<usize>,
+    /// Context windows, in characters, learned from each provider's model
+    /// list, by provider route and model.
+    context_windows: std::sync::Mutex<HashMap<(String, String), usize>>,
     /// The session's task IDs and the event cursor they were read up to.
     /// Events are append-only, so each pass reads only newer events.
     session_task_ids: std::sync::Mutex<(u64, HashSet<TaskId>)>,
@@ -507,7 +511,8 @@ impl<R: Repository + 'static> Engine<R> {
             max_repairs: budget::DEFAULT_MAX_REPAIRS,
             max_turns: budget::DEFAULT_MAX_TURNS,
             max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
-            context_window_chars: session::DEFAULT_CONTEXT_WINDOW_CHARS,
+            context_window_override: None,
+            context_windows: std::sync::Mutex::new(HashMap::new()),
             session_task_ids: std::sync::Mutex::new((0, HashSet::new())),
         }
     }
@@ -1235,7 +1240,14 @@ impl<R: Repository + 'static> Engine<R> {
         // A session that already started resends its transcript; only a
         // first turn builds the system and user messages.
         let continuing = if session::uses_session(&task, mode) {
-            Box::pin(self.continue_session(&task)).await?
+            let model = if agent.model.trim().is_empty() {
+                &self.default_model
+            } else {
+                &agent.model
+            };
+            let window =
+                Box::pin(self.context_window_chars(&provider, provider_route, model)).await;
+            Box::pin(self.continue_session(&task, window)).await?
         } else {
             None
         };
