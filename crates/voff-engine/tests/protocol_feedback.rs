@@ -493,3 +493,131 @@ async fn a_patch_escaping_the_workspace_is_still_rejected() {
             .any(|a| a.reason.contains("escape.js"))
     );
 }
+
+fn edit_app(old_text: &str, new_text: &str) -> (&'static str, serde_json::Value) {
+    (
+        "file.patch",
+        serde_json::json!({"path": "app.js", "edits": [{"old_text": old_text, "new_text": new_text}]}),
+    )
+}
+
+/// A search/replace edit changes only the quoted text; the patch then goes
+/// through the same proposal, approval and digest check as a replacement.
+#[tokio::test]
+async fn a_search_replace_edit_changes_the_quoted_text() {
+    let run = start(|c| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") => Some(delegate()),
+        (Kind::Work, "Api") if !patched(c) => {
+            Some(calls(&[edit_app("\"hello\"", "\"hi\""), node_test()]))
+        }
+        (Kind::Work, "Api") => Some(worker_after_read(c, false)),
+        _ => None,
+    })
+    .await;
+    let errors = run.drive().await;
+    assert!(errors.is_empty(), "{errors:?}");
+    run.assert_completed().await;
+    assert_eq!(
+        std::fs::read_to_string(run.dir.path().join("app.js")).unwrap(),
+        CHANGED
+    );
+    // The approval reviewed the full result, as for a replacement.
+    let approval = run
+        .repo
+        .approvals(run.session)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.action == "file.patch")
+        .unwrap();
+    assert!(
+        approval.reason.contains("replacement"),
+        "{}",
+        approval.reason
+    );
+    assert!(approval.reason.contains("artifact_id"));
+}
+
+/// An edit that matches nothing is not applied and asks for no approval;
+/// the worker is told why, and the test queued behind it never runs.
+#[tokio::test]
+async fn an_edit_that_matches_nothing_is_explained_and_its_queue_dropped() {
+    let run = start(|c| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") => Some(delegate()),
+        (Kind::Work, "Api") if !patched(c) && c.nth == 0 => {
+            Some(calls(&[edit_app("\"howdy\"", "\"hi\""), node_test()]))
+        }
+        (Kind::Work, "Api") if !patched(c) => Some(calls(&[edit_app("\"hello\"", "\"hi\"")])),
+        (Kind::Work, "Api") => Some(worker_after_read(c, false)),
+        _ => None,
+    })
+    .await;
+    let errors = run.drive().await;
+    assert!(errors.is_empty(), "{errors:?}");
+    run.assert_completed().await;
+    let notes = run
+        .feedback()
+        .await
+        .into_iter()
+        .map(|a| a.preview)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(notes.contains("file.patch was not applied"), "{notes}");
+    assert!(notes.contains("not found"), "{notes}");
+    assert!(notes.contains("process.test not run"), "{notes}");
+    let second = text(&run.worker_requests().await[1]);
+    assert!(second.contains("not found"), "{second}");
+    let patches = run
+        .repo
+        .approvals(run.session)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.action == "file.patch")
+        .count();
+    assert_eq!(patches, 1, "only the matching edit asked for approval");
+    let events = run.events().await;
+    let tests = events
+        .iter()
+        .filter(|e| matches!(e.kind, CanonicalEventKind::ProcessFinished { .. }))
+        .count();
+    assert_eq!(
+        tests, 1,
+        "the queued test was dropped; only the later one ran"
+    );
+}
+
+/// A large existing file is changed with edits, not rewritten whole.
+#[tokio::test]
+async fn a_full_replacement_of_a_large_file_asks_for_edits() {
+    let large = format!(
+        "{}const greeting = \"hello\";\n",
+        "// filler line\n".repeat(700)
+    );
+    let changed = large.replace("\"hello\"", "\"hi\"");
+    let run = start(move |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") => Some(delegate()),
+        (Kind::Work, "Api") if !patched(c) && c.nth == 0 => Some(calls(&[(
+            "file.patch",
+            serde_json::json!({"path": "app.js", "replacement": changed}),
+        )])),
+        (Kind::Work, "Api") if !patched(c) => Some(calls(&[edit_app("\"hello\"", "\"hi\"")])),
+        (Kind::Work, "Api") => Some(worker_after_read(c, false)),
+        _ => None,
+    })
+    .await;
+    std::fs::write(run.dir.path().join("app.js"), &large).unwrap();
+    let _ = run.drive().await;
+    let notes = run
+        .feedback()
+        .await
+        .into_iter()
+        .map(|a| a.preview)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(notes.contains("change it with edits"), "{notes}");
+    assert_eq!(
+        std::fs::read_to_string(run.dir.path().join("app.js")).unwrap(),
+        large.replace("\"hello\"", "\"hi\"")
+    );
+}
