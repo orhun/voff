@@ -8,7 +8,9 @@
 //!
 //! The rule table below decides who approves each proposed action:
 //! automatic approval, the Team Lead's review, or a person. A person's
-//! approval is never replaced by anything automatic.
+//! approval is never replaced by anything automatic. A patch is approved
+//! automatically only when a project check covers every file it writes;
+//! any other patch goes to the Team Lead (docs/project-policy.md).
 use super::*;
 
 /// Where the project policy lives, relative to the workspace root.
@@ -321,6 +323,13 @@ pub const RULES: &[Rule] = &[
         },
         Route::Automatic,
     ),
+    // Deliberately narrow: a patch is automatic only when a project check
+    // covers every one of its files, so it passed a check of its own.
+    // Ownership and the size limit say where a change goes and how big it
+    // is, not whether it is valid, so a patch with an unchecked file goes
+    // to the Team Lead (the next patch rule). Without a policy file there
+    // are no checks, and every patch is reviewed. See
+    // docs/project-policy.md.
     (
         "automatic: owned patch that passed the project's checks",
         |facts| facts.action == "file.patch" && facts.checked,
