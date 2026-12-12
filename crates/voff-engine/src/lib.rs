@@ -4,6 +4,7 @@ mod coordination;
 mod integrated;
 mod loops;
 mod supervisor;
+mod waiting;
 pub use budget::{
     DEFAULT_MAX_REPAIRS, DEFAULT_MAX_TURNS, REPAIR_BUDGET_PREFIX, TURN_BUDGET_PREFIX,
 };
@@ -3187,6 +3188,7 @@ impl<R: Repository + 'static> Engine<R> {
             }
             all.extend(wave);
         }
+        Box::pin(self.announce_human_waits()).await?;
         Ok(all)
     }
     /// Start explicit work, then drain ready work and coordinator decisions.
@@ -3336,6 +3338,7 @@ impl<R: Repository + 'static> Engine<R> {
             CanonicalEventKind::TaskDelegated { .. } => "task_delegated",
             CanonicalEventKind::ProviderStarted => "provider_started",
             CanonicalEventKind::Escalated { .. } => "escalated",
+            CanonicalEventKind::AwaitingHumanDecision { .. } => "awaiting_human_decision",
             CanonicalEventKind::ProviderCompleted => "provider_completed",
             CanonicalEventKind::ProviderFailed(_) => "request_or_task_failed",
             CanonicalEventKind::ProviderWarning(_) => "provider_warning",

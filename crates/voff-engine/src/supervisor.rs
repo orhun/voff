@@ -192,6 +192,7 @@ impl<R: Repository + 'static> Engine<R> {
             coordination::recovery_pending(task, &tasks, &events)
                 || coordination::resumable_dependency_failure(task, &tasks, &dependencies, &events)
                 || coordination::child_completed_since_decision(task, &tasks, &events).is_some()
+                || waiting::unannounced_human_wait(task, &tasks, &dependencies, &events).is_some()
         }))
     }
 }

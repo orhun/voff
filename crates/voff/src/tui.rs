@@ -148,6 +148,9 @@ pub struct AppModel {
     transient_notification_ids: VecDeque<u64>,
     automatic_review: bool,
     lead_reviews: HashMap<voff_core::TaskId, String>,
+    /// Tasks that wait for a person, with the engine's reason. Cleared when
+    /// the task moves, is retried or is cancelled.
+    human_waits: HashMap<voff_core::TaskId, String>,
     application_notice: Option<String>,
     pub session: SessionId,
     pub tasks: Vec<Task>,
@@ -259,6 +262,7 @@ impl AppModel {
             approvals: vec![],
             automatic_review: false,
             lead_reviews: HashMap::new(),
+            human_waits: HashMap::new(),
             application_notice: None,
             artifacts: vec![],
             model_catalog: ModelCatalog::default(),
@@ -1451,6 +1455,19 @@ impl AppModel {
                         CanonicalEventKind::RevisionStopped(reason) => {
                             self.warn(&format!("Revision stopped: {}", sanitize(reason)));
                         }
+                        CanonicalEventKind::AwaitingHumanDecision { reason } => {
+                            let _ = self.notify(
+                                "Awaiting human decision",
+                                &format!(
+                                    "{} · {} · retry, re-plan or cancel in Tasks",
+                                    short_task_id(task_id),
+                                    sanitize(reason)
+                                ),
+                                Level::Warn,
+                                theme::YELLOW,
+                                true,
+                            );
+                        }
                         CanonicalEventKind::ApplicationIssue(message) => {
                             self.application_notice = Some(sanitize(message));
                         }
@@ -1680,6 +1697,36 @@ impl AppModel {
         self.on_events_changed();
     }
 
+    /// Keep [`AppModel::human_waits`] in step with the task's events.
+    fn track_human_wait(&mut self, task_id: voff_core::TaskId, kind: &CanonicalEventKind) {
+        match kind {
+            CanonicalEventKind::AwaitingHumanDecision { reason } => {
+                self.human_waits.insert(task_id, sanitize(reason));
+            }
+            CanonicalEventKind::TaskRetried { previous, .. } => {
+                self.human_waits.remove(previous);
+            }
+            CanonicalEventKind::TaskTransition { .. }
+            | CanonicalEventKind::TaskCancelled
+            | CanonicalEventKind::WorkRetrying { .. }
+            | CanonicalEventKind::WorkRecoveryRequested { .. } => {
+                self.human_waits.remove(&task_id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Status icon, label and color for a task row, marking a task that
+    /// waits for a person with its own icon and words, not only a color.
+    fn task_visual(&self, task: &Task) -> (&'static str, &'static str, Color) {
+        if self.human_waits.contains_key(&task.id)
+            && !matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled)
+        {
+            return ("?", "awaiting decision", theme::YELLOW);
+        }
+        task_status_visual(task.status)
+    }
+
     fn push_scoped_event(&mut self, task_id: Option<voff_core::TaskId>, kind: &CanonicalEventKind) {
         self.push_scoped_event_at(task_id, kind, chrono::Utc::now());
     }
@@ -1696,6 +1743,9 @@ impl AppModel {
             .and_then(|parent| self.tasks.iter().find(|task| task.id == parent))
             .and_then(|parent| self.agents.iter().find(|agent| agent.id == parent.owner))
             .map(|agent| agent.name.clone());
+        if let Some(task_id) = task_id {
+            self.track_human_wait(task_id, kind);
+        }
         let description = format_event(kind);
         let description = reviewer.as_deref().map_or_else(
             || description.clone(),
@@ -2182,6 +2232,7 @@ fn activity_headline(kind: &CanonicalEventKind) -> Option<&'static str> {
             ..
         } => Some("! Stopped"),
         CanonicalEventKind::TaskCancelled => Some("× Cancelled"),
+        CanonicalEventKind::AwaitingHumanDecision { .. } => Some("? Awaiting decision"),
         _ => None,
     }
 }
@@ -2225,6 +2276,10 @@ fn format_event(kind: &CanonicalEventKind) -> String {
         CanonicalEventKind::Escalated { reason } => {
             format!("escalated · automatic work stopped: {}", sanitize(reason))
         }
+        CanonicalEventKind::AwaitingHumanDecision { reason } => format!(
+            "awaiting human decision · retry, re-plan or cancel: {}",
+            sanitize(reason)
+        ),
         CanonicalEventKind::RevisionRequested { feedback, .. } => format!(
             "Team Lead → developer: revise and resubmit · {}",
             sanitize(feedback)
@@ -3677,7 +3732,7 @@ fn render_task_sidebar(frame: &mut ratatui::Frame<'_>, app: &mut AppModel, area:
         .skip(start)
         .take(visible)
         .map(|(index, task)| {
-            let (icon, _, color) = task_status_visual(task.status);
+            let (icon, _, color) = app.task_visual(task);
             let max_visible_depth = usize::from(area.width.saturating_sub(10) / 2);
             let indent = "  ".repeat(usize::from(task.depth).min(max_visible_depth));
             let (owner, owner_color) = app.agent_for_owner(task.owner).map_or_else(
@@ -3815,7 +3870,7 @@ fn render_tasks_workspace(frame: &mut ratatui::Frame<'_>, app: &mut AppModel, ar
             .take(visible)
             .map(|(index, task)| {
                 let selected = index == app.selected;
-                let (icon, status, color) = task_status_visual(task.status);
+                let (icon, status, color) = app.task_visual(task);
                 let (owner, owner_icon, owner_color) = app.agent_for_owner(task.owner).map_or_else(
                     || (short_agent_id(task.owner), "●", theme::AQUA),
                     |agent| {
@@ -4037,7 +4092,7 @@ fn task_retry_root(task: &Task, tasks: &[Task]) -> voff_core::TaskId {
 
 fn task_detail_lines(app: &AppModel, task: &Task) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let (icon, status, color) = task_status_visual(task.status);
+    let (icon, status, color) = app.task_visual(task);
     let agent = app.agent_for_owner(task.owner);
     let owner = agent.map_or_else(|| short_agent_id(task.owner), |agent| sanitize(&agent.name));
     let owner_color = agent.map_or(theme::AQUA, |agent| app.agent_color(agent));
@@ -4053,6 +4108,18 @@ fn task_detail_lines(app: &AppModel, task: &Task) -> Vec<Line<'static>> {
                 .add_modifier(Modifier::BOLD),
         ),
     ]));
+    if let Some(reason) = app
+        .human_waits
+        .get(&task.id)
+        .filter(|_| !matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled))
+    {
+        lines.push(Line::from(Span::styled(
+            format!("  ? Awaiting human decision: {reason} · retry, re-plan or cancel"),
+            Style::default()
+                .fg(theme::YELLOW)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
     if let Some(timing) = task_timing_label(task) {
         lines.push(Line::from(Span::styled(
             format!(
@@ -4096,7 +4163,7 @@ fn task_detail_lines(app: &AppModel, task: &Task) -> Vec<Line<'static>> {
             lines.push(Line::from(""));
             push_section(&mut lines, "DELEGATION", theme::AQUA);
             for child in children {
-                let (icon, status, color) = task_status_visual(child.status);
+                let (icon, status, color) = app.task_visual(child);
                 let name = app.agent_for_owner(child.owner).map_or_else(
                     || short_agent_id(child.owner),
                     |agent| sanitize(&agent.name),
@@ -7730,6 +7797,95 @@ mod tests {
             .collect::<String>();
         assert!(rendered.contains("Describe a task first."), "{rendered}");
         assert!(!rendered.contains("Action unavailable"), "{rendered}");
+    }
+
+    #[test]
+    fn a_task_awaiting_a_human_decision_says_so_until_it_moves() {
+        let mut app = AppModel::new(SessionId::new());
+        let mut task = Task::root(AgentId::new(), "api", vec![], Default::default());
+        task.transition(TaskStatus::Ready).unwrap();
+        task.transition(TaskStatus::Running).unwrap();
+        task.transition(TaskStatus::Blocked).unwrap();
+        app.apply_event(EngineEvent::TaskUpdated(task.clone()));
+        let session = app.session;
+        let event = |kind| {
+            EngineEvent::Canonical(CanonicalEvent {
+                id: voff_core::EventId::new(),
+                session_id: session,
+                task_id: Some(task.id),
+                created_at: chrono::Utc::now(),
+                kind,
+            })
+        };
+        let plain = |lines: Vec<Line<'static>>| {
+            lines
+                .iter()
+                .flat_map(|line| line.spans.iter().map(|span| span.content.to_string()))
+                .collect::<String>()
+        };
+        // Blocked alone is not a claim that a person must act.
+        assert_eq!(app.task_visual(&task).1, "blocked");
+
+        let wait = event(CanonicalEventKind::AwaitingHumanDecision {
+            reason: "recovery was rejected: No safe recovery".into(),
+        });
+        app.apply_event(wait);
+        // Icon and words, not only a color.
+        assert_eq!(app.task_visual(&task).0, "?");
+        assert_eq!(app.task_visual(&task).1, "awaiting decision");
+        let detail = plain(task_detail_lines(&app, &task));
+        assert!(
+            detail.contains("Awaiting human decision: recovery was rejected: No safe recovery"),
+            "{detail}"
+        );
+        assert!(app.notifications.has_notification());
+        assert!(app.scoped_events.iter().any(|event| {
+            event.headline == Some("? Awaiting decision")
+                && event.text.contains("awaiting human decision")
+        }));
+
+        // The user retries it: the old attempt no longer waits.
+        let retry = voff_core::TaskId::new();
+        app.apply_event(event(CanonicalEventKind::TaskRetried {
+            previous: task.id,
+            retry,
+            attempt: 2,
+        }));
+        assert_eq!(app.task_visual(&task).1, "blocked");
+        assert!(!plain(task_detail_lines(&app, &task)).contains("Awaiting human decision"));
+
+        // Reopening the session restores the mark from history, quietly.
+        let mut reopened = AppModel::new(app.session);
+        restore_initial_history(
+            &mut reopened,
+            vec![task.clone()],
+            vec![CanonicalEvent {
+                id: voff_core::EventId::new(),
+                session_id: app.session,
+                task_id: Some(task.id),
+                created_at: chrono::Utc::now(),
+                kind: CanonicalEventKind::AwaitingHumanDecision {
+                    reason: "automatic work stopped".into(),
+                },
+            }],
+            vec![],
+            vec![],
+        );
+        assert_eq!(reopened.task_visual(&task).1, "awaiting decision");
+        assert!(!reopened.notifications.has_notification());
+
+        // Any move of the task clears it.
+        reopened.apply_event(EngineEvent::Canonical(CanonicalEvent {
+            id: voff_core::EventId::new(),
+            session_id: app.session,
+            task_id: Some(task.id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::TaskTransition {
+                from: TaskStatus::Blocked,
+                to: TaskStatus::Ready,
+            },
+        }));
+        assert_ne!(reopened.task_visual(&task).1, "awaiting decision");
     }
 
     #[test]

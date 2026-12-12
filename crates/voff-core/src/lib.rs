@@ -391,6 +391,12 @@ pub enum CanonicalEventKind {
     Escalated {
         reason: String,
     },
+    /// Nothing automatic can move the task any further: it waits for a
+    /// person to retry, re-plan or cancel it (or a prerequisite or child it
+    /// depends on). Recorded once each time a task comes to such a stop.
+    AwaitingHumanDecision {
+        reason: String,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CanonicalEvent {
