@@ -47,6 +47,10 @@ typed_id!(ToolCallId, "tool");
 typed_id!(ApprovalId, "apr");
 typed_id!(ArtifactId, "art");
 typed_id!(EventId, "evt");
+typed_id!(MilestoneId, "mil");
+
+mod work;
+pub use work::{CheckCommand, Milestone, MilestoneStatus, WorkBudget};
 
 /// Default per-response generation limit for agent profiles.
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 16_384;
@@ -164,8 +168,19 @@ pub struct WorkProgress {
     pub turns: u16,
 }
 
+/// Earlier name of [`WorkItem`]; every task is a work item.
+pub type Task = WorkItem;
+
+/// A unit of planned work: its goal (`objective`), the capabilities and
+/// paths it needs (`capabilities`, `work.owned_paths`), the contracts it
+/// builds against (`work.contract`, `contract_refs`), the checks that show
+/// it is done, its milestone and budget, and its status. Its `depends_on`
+/// edges (to items of the same milestone) are stored as task dependencies.
+///
+/// Fields added with milestones default when absent, so work items saved
+/// before them still load: they belong to no milestone.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Task {
+pub struct WorkItem {
     pub id: TaskId,
     /// One-based execution attempt number.
     pub attempt: u16,
@@ -186,8 +201,37 @@ pub struct Task {
     pub result: Option<TaskResult>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The milestone this item belongs to; None for work planned before
+    /// milestones and for root tasks.
+    #[serde(default)]
+    pub milestone: Option<MilestoneId>,
+    /// Tools the owner must have to do this item.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Published contracts (artifacts) this item builds against.
+    #[serde(default)]
+    pub contract_refs: Vec<ArtifactId>,
+    /// Runnable checks that show this item is done.
+    #[serde(default)]
+    pub checks: Vec<CheckCommand>,
+    #[serde(default)]
+    pub budget: WorkBudget,
 }
-impl Task {
+impl WorkItem {
+    /// The item's goal.
+    #[must_use]
+    pub fn goal(&self) -> &str {
+        &self.objective
+    }
+
+    /// Workspace paths this item may change; empty for unscoped work.
+    #[must_use]
+    pub fn owned_paths(&self) -> &[std::path::PathBuf] {
+        self.work
+            .as_ref()
+            .map_or(&[][..], |work| work.owned_paths.as_slice())
+    }
+
     #[must_use]
     pub fn root(
         owner: AgentId,
@@ -212,6 +256,11 @@ impl Task {
             result: None,
             created_at: now,
             updated_at: now,
+            milestone: None,
+            capabilities: Vec::new(),
+            contract_refs: Vec::new(),
+            checks: Vec::new(),
+            budget: WorkBudget::default(),
         }
     }
     pub fn transition(&mut self, to: TaskStatus) -> Result<(), DomainError> {
@@ -371,6 +420,17 @@ pub enum CanonicalEventKind {
         task: TaskId,
         depends_on: TaskId,
     },
+    /// A milestone was added to a root task's plan.
+    MilestonePlanned {
+        milestone: MilestoneId,
+        order: u16,
+        title: String,
+    },
+    MilestoneTransition {
+        milestone: MilestoneId,
+        from: MilestoneStatus,
+        to: MilestoneStatus,
+    },
     TaskResultPublished {
         summary: String,
         evidence: Vec<ArtifactId>,
@@ -450,6 +510,11 @@ pub struct CanonicalEvent {
 pub enum DomainError {
     #[error("invalid task transition from {from:?} to {to:?}")]
     InvalidTransition { from: TaskStatus, to: TaskStatus },
+    #[error("invalid milestone transition from {from:?} to {to:?}")]
+    InvalidMilestoneTransition {
+        from: MilestoneStatus,
+        to: MilestoneStatus,
+    },
     #[error("task cannot depend on itself")]
     SelfDependency,
     #[error("dependency would create a cycle")]
@@ -515,6 +580,11 @@ impl TaskGraph {
             result: None,
             created_at: now,
             updated_at: now,
+            milestone: p.milestone,
+            capabilities: Vec::new(),
+            contract_refs: Vec::new(),
+            checks: Vec::new(),
+            budget: WorkBudget::default(),
         };
         let id = task.id;
         self.tasks.insert(id, task);

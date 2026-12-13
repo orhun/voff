@@ -90,10 +90,14 @@ pub enum EngineError {
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
     Canonical(CanonicalEvent),
-    TaskUpdated(Task),
+    /// Boxed: a work item is far larger than the other variants.
+    TaskUpdated(Box<Task>),
     ApprovalUpdated(Approval),
     ArtifactUpdated(Artifact),
-    ProcessOutput { task_id: TaskId, text: String },
+    ProcessOutput {
+        task_id: TaskId,
+        text: String,
+    },
     ProviderHealth(ProviderHealth),
 }
 pub struct Engine<R: Repository> {
@@ -761,6 +765,12 @@ impl<R: Repository + 'static> Engine<R> {
             result: None,
             created_at: now,
             updated_at: now,
+            // A retry is the same work item again.
+            milestone: previous.milestone,
+            capabilities: previous.capabilities,
+            contract_refs: previous.contract_refs,
+            checks: previous.checks,
+            budget: previous.budget,
         };
         self.repo.save_task(retry.clone()).await?;
         // Copy dependency guards before the retry becomes schedulable through
@@ -2840,7 +2850,7 @@ impl<R: Repository + 'static> Engine<R> {
         )
         .await?;
         self.events
-            .send(EngineEvent::TaskUpdated(task.clone()))
+            .send(EngineEvent::TaskUpdated(Box::new(task.clone())))
             .await
             .map_err(|_| EngineError::ChannelClosed)?;
         Ok(task)
@@ -3553,7 +3563,7 @@ impl<R: Repository + 'static> Engine<R> {
             .await
             .map_err(|_| EngineError::ChannelClosed)?;
         self.events
-            .send(EngineEvent::TaskUpdated(t.clone()))
+            .send(EngineEvent::TaskUpdated(Box::new(t.clone())))
             .await
             .map_err(|_| EngineError::ChannelClosed)?;
         Ok(t)
@@ -4889,6 +4899,45 @@ mod tests {
             repo.task(retry.id).await.unwrap().unwrap().status,
             TaskStatus::Completed
         );
+    }
+
+    /// A retry is the same work item again: its milestone, capabilities,
+    /// contracts, checks and budget carry over.
+    #[tokio::test]
+    async fn a_retry_keeps_the_work_item_fields() {
+        let repo = Arc::new(InMemoryRepository::default());
+        let (tx, _rx) = mpsc::channel(64);
+        let engine = Engine::new(
+            repo.clone(),
+            Arc::new(MockProvider::success("done")),
+            SessionId::new(),
+            tx,
+        );
+        let mut original = engine
+            .create_task(AgentId::new(), "schema", vec!["done".into()])
+            .await
+            .unwrap();
+        original.milestone = Some(MilestoneId::new());
+        original.capabilities = vec!["file.patch".into()];
+        original.contract_refs = vec![ArtifactId::new()];
+        original.checks = vec![CheckCommand {
+            program: "cargo".into(),
+            args: vec!["check".into()],
+        }];
+        original.budget = WorkBudget {
+            max_repairs: Some(1),
+            max_turns: Some(9),
+        };
+        repo.save_task(original.clone()).await.unwrap();
+        engine.mark_ready(original.id).await.unwrap();
+        engine.run_task(original.id).await.unwrap();
+
+        let retry = engine.retry_task(original.id).await.unwrap();
+        assert_eq!(retry.milestone, original.milestone);
+        assert_eq!(retry.capabilities, original.capabilities);
+        assert_eq!(retry.contract_refs, original.contract_refs);
+        assert_eq!(retry.checks, original.checks);
+        assert_eq!(retry.budget, original.budget);
     }
 
     #[tokio::test]

@@ -154,6 +154,25 @@ impl<R: Repository> Repository for Counting<R> {
     ) -> Result<Vec<TaskDependency>, RepositoryError> {
         read_many!(self, self.inner.dependencies_for_tasks(ids).await)
     }
+    async fn save_milestone(&self, v: Milestone) -> Result<(), RepositoryError> {
+        self.inner.save_milestone(v).await
+    }
+    async fn milestone(&self, id: MilestoneId) -> Result<Option<Milestone>, RepositoryError> {
+        read_one!(self, self.inner.milestone(id).await)
+    }
+    async fn milestones(&self, root: TaskId) -> Result<Vec<Milestone>, RepositoryError> {
+        read_many!(self, self.inner.milestones(root).await)
+    }
+    async fn transition_milestone_with_event(
+        &self,
+        id: MilestoneId,
+        to: MilestoneStatus,
+        event: CanonicalEvent,
+    ) -> Result<Milestone, RepositoryError> {
+        self.inner
+            .transition_milestone_with_event(id, to, event)
+            .await
+    }
     async fn update_task_status(
         &self,
         id: TaskId,

@@ -98,6 +98,17 @@ pub trait Repository: Send + Sync {
         to: TaskStatus,
         event: CanonicalEvent,
     ) -> Result<Task, RepositoryError>;
+    async fn save_milestone(&self, v: Milestone) -> Result<(), RepositoryError>;
+    async fn milestone(&self, id: MilestoneId) -> Result<Option<Milestone>, RepositoryError>;
+    /// A root task's milestones, by `order`.
+    async fn milestones(&self, root: TaskId) -> Result<Vec<Milestone>, RepositoryError>;
+    /// Move a milestone to `to` and append `event`, atomically.
+    async fn transition_milestone_with_event(
+        &self,
+        id: MilestoneId,
+        to: MilestoneStatus,
+        event: CanonicalEvent,
+    ) -> Result<Milestone, RepositoryError>;
     /// Append one entry to a task's model session transcript.
     async fn append_transcript(&self, entry: TranscriptEntry) -> Result<(), RepositoryError>;
     /// A task's transcript, in order.
@@ -120,6 +131,7 @@ struct State {
     artifacts: HashMap<ArtifactId, Artifact>,
     dependencies: Vec<TaskDependency>,
     transcripts: HashMap<TaskId, Vec<TranscriptEntry>>,
+    milestones: HashMap<MilestoneId, Milestone>,
 }
 impl State {
     /// Append at the end of the event's session log.
@@ -268,6 +280,42 @@ impl Repository for InMemoryRepository {
         let task = state.tasks.get_mut(&id).ok_or(RepositoryError::NotFound)?;
         task.transition(to).map_err(invariant)?;
         let result = task.clone();
+        state.append(event);
+        Ok(result)
+    }
+    async fn save_milestone(&self, v: Milestone) -> Result<(), RepositoryError> {
+        self.state.write().await.milestones.insert(v.id, v);
+        Ok(())
+    }
+    async fn milestone(&self, id: MilestoneId) -> Result<Option<Milestone>, RepositoryError> {
+        Ok(self.state.read().await.milestones.get(&id).cloned())
+    }
+    async fn milestones(&self, root: TaskId) -> Result<Vec<Milestone>, RepositoryError> {
+        let mut milestones = self
+            .state
+            .read()
+            .await
+            .milestones
+            .values()
+            .filter(|m| m.root == root)
+            .cloned()
+            .collect::<Vec<_>>();
+        milestones.sort_by_key(|m| m.order);
+        Ok(milestones)
+    }
+    async fn transition_milestone_with_event(
+        &self,
+        id: MilestoneId,
+        to: MilestoneStatus,
+        event: CanonicalEvent,
+    ) -> Result<Milestone, RepositoryError> {
+        let mut state = self.state.write().await;
+        let milestone = state
+            .milestones
+            .get_mut(&id)
+            .ok_or(RepositoryError::NotFound)?;
+        milestone.transition(to).map_err(invariant)?;
+        let result = milestone.clone();
         state.append(event);
         Ok(result)
     }
@@ -529,6 +577,8 @@ fn db(error: rusqlite::Error) -> RepositoryError {
 /// Artifacts of a set of tasks, through the task index.
 const EVENTS_AFTER: &str =
     "SELECT seq, data FROM events WHERE session_id=?1 AND seq>?2 ORDER BY seq";
+/// A root task's milestones, through the root index.
+const MILESTONES_OF_ROOT: &str = "SELECT data FROM milestones WHERE root_task=?1";
 /// A session's whole log, in `seq` order.
 const SESSION_EVENTS: &str = "SELECT data FROM events WHERE session_id=?1 ORDER BY seq";
 const ARTIFACTS_FOR_TASKS: &str =
@@ -962,6 +1012,85 @@ impl Repository for SqliteRepository {
         .await
     }
 
+    async fn save_milestone(&self, value: Milestone) -> Result<(), RepositoryError> {
+        let id = value.id.to_string();
+        let root = value.root.to_string();
+        let data = Self::encode(&value)?;
+        self.call(move |connection| {
+            connection
+                .execute(
+                    "INSERT OR REPLACE INTO milestones(id,root_task,data) VALUES(?1,?2,?3)",
+                    rusqlite::params![id, root, data],
+                )
+                .map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn milestone(&self, id: MilestoneId) -> Result<Option<Milestone>, RepositoryError> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT data FROM milestones WHERE id=?1",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db)?
+                .map(Self::decode)
+                .transpose()
+        })
+        .await
+    }
+
+    async fn milestones(&self, root: TaskId) -> Result<Vec<Milestone>, RepositoryError> {
+        let mut milestones: Vec<Milestone> = self
+            .call(move |connection| {
+                let mut query = connection.prepare(MILESTONES_OF_ROOT).map_err(db)?;
+                query
+                    .query_map([root.to_string()], |row| row.get::<_, String>(0))
+                    .map_err(db)?
+                    .map(|value| Self::decode(value.map_err(db)?))
+                    .collect()
+            })
+            .await?;
+        milestones.sort_by_key(|m| m.order);
+        Ok(milestones)
+    }
+
+    async fn transition_milestone_with_event(
+        &self,
+        id: MilestoneId,
+        to: MilestoneStatus,
+        event: CanonicalEvent,
+    ) -> Result<Milestone, RepositoryError> {
+        self.call(move |connection| {
+            let transaction = connection.transaction().map_err(db)?;
+            let data: String = transaction
+                .query_row(
+                    "SELECT data FROM milestones WHERE id=?1",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db)?
+                .ok_or(RepositoryError::NotFound)?;
+            let mut milestone: Milestone = Self::decode(data)?;
+            milestone.transition(to).map_err(invariant)?;
+            transaction
+                .execute(
+                    "UPDATE milestones SET data=?2 WHERE id=?1",
+                    rusqlite::params![id.to_string(), Self::encode(&milestone)?],
+                )
+                .map_err(db)?;
+            insert_event(&transaction, &event)?;
+            transaction.commit().map_err(db)?;
+            Ok(milestone)
+        })
+        .await
+    }
+
     async fn append_transcript(&self, entry: TranscriptEntry) -> Result<(), RepositoryError> {
         let task_id = entry.task_id.to_string();
         let seq = entry.seq;
@@ -1226,6 +1355,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn milestones_are_kept_per_root_in_order() {
+        milestone_contract(&InMemoryRepository::default()).await;
+        milestone_contract(&SqliteRepository::open_in_memory().await.unwrap()).await;
+    }
+    async fn milestone_contract<R: Repository>(r: &R) {
+        let (root, other) = (TaskId::new(), TaskId::new());
+        let session = SessionId::new();
+        let gate = vec![CheckCommand {
+            program: "cargo".into(),
+            args: vec!["test".into()],
+        }];
+        for (root, order) in [(root, 2), (other, 1), (root, 1)] {
+            r.save_milestone(Milestone::new(
+                root,
+                order,
+                format!("m{order}"),
+                gate.clone(),
+            ))
+            .await
+            .unwrap();
+        }
+        let milestones = r.milestones(root).await.unwrap();
+        assert_eq!(
+            milestones.iter().map(|m| m.order).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(milestones[0].gate_checks, gate);
+        let first = milestones[0].id;
+        let event = |to| CanonicalEvent {
+            id: EventId::new(),
+            session_id: session,
+            task_id: Some(root),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::MilestoneTransition {
+                milestone: first,
+                from: MilestoneStatus::Planned,
+                to,
+            },
+        };
+        let active = r
+            .transition_milestone_with_event(
+                first,
+                MilestoneStatus::Active,
+                event(MilestoneStatus::Active),
+            )
+            .await
+            .unwrap();
+        assert_eq!(active.status, MilestoneStatus::Active);
+        assert_eq!(
+            r.milestone(first).await.unwrap().unwrap().status,
+            MilestoneStatus::Active
+        );
+        // An invalid transition changes nothing and records nothing.
+        assert!(
+            r.transition_milestone_with_event(
+                first,
+                MilestoneStatus::Passed,
+                event(MilestoneStatus::Passed)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            r.milestone(first).await.unwrap().unwrap().status,
+            MilestoneStatus::Active
+        );
+        assert_eq!(r.events(session).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn approvals_for_tasks_returns_only_those_tasks() {
         approvals_for_tasks_contract(&InMemoryRepository::default()).await;
         approvals_for_tasks_contract(&SqliteRepository::open_in_memory().await.unwrap()).await;
@@ -1337,6 +1536,7 @@ mod tests {
             "SELECT data FROM tasks WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY rowid".to_owned(),
             "SELECT data FROM task_dependencies WHERE task_id IN (SELECT value FROM json_each(?1)) ORDER BY rowid".to_owned(),
             SESSION_EVENTS.to_owned(),
+            MILESTONES_OF_ROOT.to_owned(),
             EVENTS_AFTER.replace("?2", "0"),
         ] {
             let plan = r
@@ -1351,7 +1551,14 @@ mod tests {
                 .await
                 .unwrap();
             let plan = plan.join(" | ");
-            let table = ["artifacts", "approvals", "tasks", "task_dependencies", "events"]
+            let table = [
+                "artifacts",
+                "approvals",
+                "tasks",
+                "task_dependencies",
+                "events",
+                "milestones",
+            ]
                 .into_iter()
                 .find(|table| plan.contains(&format!("SEARCH {table} ")))
                 .unwrap_or_else(|| panic!("no indexed search: {plan}"));
@@ -1503,6 +1710,7 @@ mod tests {
                 "composer_history",
                 "credentials",
                 "events",
+                "milestones",
                 "sessions",
                 "task_dependencies",
                 "tasks",

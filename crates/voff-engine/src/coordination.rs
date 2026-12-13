@@ -1038,12 +1038,12 @@ impl<R: Repository + 'static> Engine<R> {
         .await?;
         self.transition(task.id, TaskStatus::Ready).await?;
         self.events
-            .send(EngineEvent::TaskUpdated(
+            .send(EngineEvent::TaskUpdated(Box::new(
                 self.repo
                     .task(task.id)
                     .await?
                     .ok_or(EngineError::TaskNotFound)?,
-            ))
+            )))
             .await
             .map_err(|_| EngineError::ChannelClosed)?;
         Ok(())
