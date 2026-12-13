@@ -305,6 +305,9 @@ pub struct DeveloperDraft {
     pub api_token: String,
     /// Existing credential lookup to retain when no replacement is entered.
     pub credential_reference: Option<String>,
+    /// The model's context limit in tokens, from the configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u64>,
 }
 
 pub(crate) fn default_llama_base_url() -> String {
@@ -348,6 +351,7 @@ impl DeveloperDraft {
             reasoning_effort: None,
             api_token: String::new(),
             credential_reference: None,
+            context_limit: None,
         }
     }
 
@@ -371,6 +375,7 @@ impl DeveloperDraft {
             reasoning_effort: None,
             api_token: String::new(),
             credential_reference: None,
+            context_limit: None,
         }
     }
 }

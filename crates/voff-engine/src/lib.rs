@@ -148,6 +148,8 @@ pub struct Engine<R: Repository> {
     /// Context windows, in characters, learned from each provider's model
     /// list, by provider route and model.
     context_windows: std::sync::Mutex<HashMap<(String, String), usize>>,
+    /// Context limits in tokens set by the configuration, by model.
+    configured_context_limits: HashMap<String, u64>,
     /// The session's task IDs and the event cursor they were read up to.
     /// Events are append-only, so each pass reads only newer events.
     /// State derived from the session's event log; see `projection`.
@@ -525,6 +527,7 @@ impl<R: Repository + 'static> Engine<R> {
             max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
             context_window_override: None,
             context_windows: std::sync::Mutex::new(HashMap::new()),
+            configured_context_limits: HashMap::new(),
             projection: std::sync::Mutex::new(projection::SessionProjection::default()),
         }
     }

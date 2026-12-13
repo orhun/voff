@@ -43,6 +43,32 @@ pub struct ProviderDescriptor {
     pub display_name: String,
     pub capabilities: ProviderCapabilities,
 }
+/// Input context limits, in tokens, of models whose providers do not
+/// report one (OpenAI's API and the Codex CLI), by model-name prefix. The
+/// longest matching prefix wins. Values are the documented input limits,
+/// rounded down where a model's input and output share the window.
+const KNOWN_CONTEXT_LIMITS: &[(&str, u64)] = &[
+    ("gpt-4o", 128_000),
+    ("gpt-4.1", 1_000_000),
+    ("gpt-5", 272_000),
+    ("o1", 200_000),
+    ("o3", 200_000),
+    ("o4-mini", 200_000),
+    ("codex-mini", 200_000),
+    ("claude-", 200_000),
+];
+
+/// The known input context limit of `model`, in tokens, if it is in the
+/// table.
+#[must_use]
+pub fn known_context_limit(model: &str) -> Option<u64> {
+    let model = model.rsplit('/').next().unwrap_or(model);
+    KNOWN_CONTEXT_LIMITS
+        .iter()
+        .filter(|(prefix, _)| model.starts_with(prefix))
+        .max_by_key(|(prefix, _)| prefix.len())
+        .map(|(_, tokens)| *tokens)
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelDescriptor {
     pub id: String,
@@ -533,6 +559,16 @@ pub mod contract {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_context_limits_match_the_longest_prefix() {
+        assert_eq!(known_context_limit("gpt-5-codex"), Some(272_000));
+        assert_eq!(known_context_limit("gpt-4.1-mini"), Some(1_000_000));
+        assert_eq!(known_context_limit("gpt-4o-mini"), Some(128_000));
+        assert_eq!(known_context_limit("openai/gpt-4o"), Some(128_000));
+        assert_eq!(known_context_limit("claude-sonnet-4"), Some(200_000));
+        assert_eq!(known_context_limit("mock-v1"), None);
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Flaky {
         calls: AtomicUsize,

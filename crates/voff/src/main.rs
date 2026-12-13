@@ -89,6 +89,10 @@ struct FileAgent {
     reports_to: Option<String>,
     #[serde(default = "default_output_tokens")]
     max_output_tokens: u64,
+    /// The model's context limit in tokens, for providers that do not
+    /// report one; it comes before anything a provider reports.
+    #[serde(default)]
+    context_limit: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -111,6 +115,8 @@ struct GeneratedFileAgent {
     system_prompt: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     reports_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_limit: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -427,6 +433,7 @@ fn setup_from_file(config: FileConfig) -> Result<Option<SetupDraft>> {
                 max_output_tokens: agent.max_output_tokens,
                 api_token: String::new(),
                 credential_reference: None,
+                context_limit: agent.context_limit,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -524,6 +531,7 @@ fn save_workspace_team_config(
                 reports_to: developer
                     .reports_to
                     .map(|parent| draft.developers[parent].name.clone()),
+                context_limit: developer.context_limit,
             })
             .collect(),
     };
@@ -611,6 +619,15 @@ fn config_from_setup(setup: &SetupDraft) -> Result<RuntimeTeam> {
             tools: first_tools,
             max_output_tokens: first.max_output_tokens,
         },
+        context_limits: setup
+            .developers
+            .iter()
+            .filter_map(|developer| {
+                developer
+                    .context_limit
+                    .map(|tokens| (developer.model.clone(), tokens))
+            })
+            .collect(),
         ..RuntimeTeam::default()
     };
     if setup.developers.len() == 1 {
@@ -788,6 +805,7 @@ fn setup_draft_for_team(config: &RuntimeTeam, agents: &[AgentProfile]) -> Option
                 max_output_tokens: agent.max_output_tokens,
                 api_token: String::new(),
                 credential_reference: provider_api_key_env(configured).map(str::to_owned),
+                context_limit: config.context_limits.get(&agent.model).copied(),
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -1143,6 +1161,7 @@ async fn run_session(
         session: session.id,
         owner,
         model_name: owner_model,
+        context_limits: config.context_limits.clone(),
         system_prompt: config.agent.system_prompt,
         agent_profiles,
         known_agents,
@@ -1393,6 +1412,22 @@ mod tests {
                 "missing {required}"
             );
         }
+    }
+
+    #[test]
+    fn a_configured_context_limit_reaches_the_runtime_team() {
+        let file: FileConfig = toml::from_str(
+            "[[agent]]\nname = 'Lead'\nprovider = 'openai'\nmodel = 'gpt-5'\ncontext_limit = 128000\n",
+        )
+        .unwrap();
+        let setup = setup_from_file(file).unwrap().unwrap();
+        assert_eq!(setup.developers[0].context_limit, Some(128_000));
+        let config = config_from_setup(&setup).unwrap();
+        assert_eq!(config.context_limits.get("gpt-5"), Some(&128_000));
+        // It survives the saved team draft.
+        let reopened: SetupDraft =
+            serde_json::from_str(&serde_json::to_string(&setup).unwrap()).unwrap();
+        assert_eq!(reopened.developers[0].context_limit, Some(128_000));
     }
 
     #[test]

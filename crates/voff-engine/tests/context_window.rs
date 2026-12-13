@@ -100,9 +100,21 @@ impl ModelProvider for Reporting {
 /// Run the work with no fixed window; returns whether the worker's
 /// session was condensed and how often the model list was read.
 async fn condensed_with(tokens: Option<u64>) -> (bool, usize) {
+    condensed_configured(tokens, None).await
+}
+
+/// As `condensed_with`, with a context limit for `mock-v1` set in the
+/// configuration.
+async fn condensed_configured(tokens: Option<u64>, configured: Option<u64>) -> (bool, usize) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("app.js"), ORIGINAL).unwrap();
-    let options = Options::default();
+    let options = Options {
+        context_limits: configured
+            .map(|tokens| ("mock-v1".to_owned(), tokens))
+            .into_iter()
+            .collect(),
+        ..Options::default()
+    };
     let agents = agents(&options);
     let repo = Arc::new(InMemoryRepository::default());
     for agent in &agents {
@@ -180,4 +192,15 @@ async fn an_unavailable_model_list_falls_back_to_the_default_window() {
     let (condensed, lists) = condensed_with(None).await;
     assert!(!condensed);
     assert!(lists >= 1);
+}
+
+/// Phase 2 B6: a provider that reports no limit (OpenAI, Codex) gets the
+/// configured one; it also comes before a limit the provider reports.
+#[tokio::test]
+async fn a_configured_context_limit_comes_first() {
+    let (condensed, _) = condensed_configured(None, Some(1_700)).await;
+    assert!(condensed, "the configured 1,700-token limit was not used");
+    let (condensed, lists) = condensed_configured(Some(1_000_000), Some(1_700)).await;
+    assert!(condensed, "the reported limit beat the configured one");
+    assert_eq!(lists, 0, "a configured limit needs no model list");
 }
