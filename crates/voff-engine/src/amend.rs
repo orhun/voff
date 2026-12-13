@@ -134,6 +134,7 @@ impl<R: Repository + 'static> Engine<R> {
                     objective: item.objective.clone(),
                     owned_paths: item.owned_paths.clone(),
                     acceptance_criteria: item.acceptance_criteria.clone(),
+                    checks: Vec::new(),
                 };
                 self.validate_proposals(task, agent, std::slice::from_ref(&proposal), true)
                     .await?;

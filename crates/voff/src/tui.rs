@@ -2364,6 +2364,16 @@ fn format_event(kind: &CanonicalEventKind) -> String {
         CanonicalEventKind::WorktreeRemoved { branch } => {
             format!("worktree removed: {}", sanitize(branch))
         }
+        CanonicalEventKind::GateFinished {
+            passed, command, ..
+        } => format!(
+            "gate {}: {}",
+            if *passed { "passed" } else { "FAILED" },
+            sanitize(command)
+        ),
+        CanonicalEventKind::PlannerTurnRequested { .. } => {
+            "every milestone passed; the Planner decides what comes next".into()
+        }
         CanonicalEventKind::PlanAmended { summary, .. } => {
             format!("plan amended: {}", sanitize(summary))
         }
@@ -9706,12 +9716,14 @@ mod tests {
                 objective: "Create calculator API".into(),
                 owned_paths: vec!["backend".into()],
                 acceptance_criteria: vec!["API responds".into()],
+                checks: Vec::new(),
             },
             DelegationProposal {
                 target_agent: frontend_agent.name.clone(),
                 objective: "Create calculator interface".into(),
                 owned_paths: vec!["frontend".into()],
                 acceptance_criteria: vec!["UI calls API".into()],
+                checks: Vec::new(),
             },
         ];
         app.approvals = proposals
@@ -9782,12 +9794,14 @@ mod tests {
                 objective: "Create calculator API".into(),
                 owned_paths: vec!["backend".into()],
                 acceptance_criteria: vec!["API responds".into()],
+                checks: Vec::new(),
             },
             DelegationProposal {
                 target_agent: "Frontend".into(),
                 objective: "Create calculator interface".into(),
                 owned_paths: vec!["frontend".into()],
                 acceptance_criteria: vec!["UI calls API".into()],
+                checks: Vec::new(),
             },
         ];
         app.approvals = proposals
