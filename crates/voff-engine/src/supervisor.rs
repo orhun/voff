@@ -148,19 +148,13 @@ impl<R: Repository + 'static> Engine<R> {
             .into_iter()
             .filter(|task| session_tasks.contains(&task.id))
             .collect::<Vec<_>>();
-        if self
-            .repo
-            .approvals(self.session)
-            .await?
-            .iter()
-            .any(|approval| {
-                approval.decision == ApprovalDecision::Pending
-                    && approval.action != "provider.continue"
-                    && tasks.iter().any(|task| {
-                        task.id == approval.task_id && task.status == TaskStatus::WaitingApproval
-                    })
-            })
-        {
+        if self.session_approvals().await?.iter().any(|approval| {
+            approval.decision == ApprovalDecision::Pending
+                && approval.action != "provider.continue"
+                && tasks.iter().any(|task| {
+                    task.id == approval.task_id && task.status == TaskStatus::WaitingApproval
+                })
+        }) {
             return Ok(true);
         }
         let dependencies = self.session_dependencies().await?;
@@ -183,7 +177,7 @@ impl<R: Repository + 'static> Engine<R> {
         if tasks.iter().any(startable) {
             return Ok(true);
         }
-        let events = self.repo.events(self.session).await?;
+        let events = self.session_log().await?;
         Ok(tasks.iter().any(|task| {
             coordination::recovery_pending(task, &tasks, &events)
                 || coordination::resumable_dependency_failure(task, &tasks, &dependencies, &events)

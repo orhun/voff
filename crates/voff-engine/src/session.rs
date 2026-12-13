@@ -156,7 +156,7 @@ impl<R: Repository + 'static> Engine<R> {
         let Some(last) = entries.last() else {
             return Ok(None);
         };
-        let events = self.repo.events(self.session).await?;
+        let events = self.session_log().await?;
         let cursor = usize::try_from(last.cursor)
             .unwrap_or(usize::MAX)
             .min(events.len());
@@ -199,7 +199,7 @@ impl<R: Repository + 'static> Engine<R> {
         task: &Task,
         messages: &[CanonicalMessage],
     ) -> Result<(), EngineError> {
-        let cursor = self.repo.events(self.session).await?.len() as u64;
+        let cursor = self.session_log().await?.len() as u64;
         for (seq, message) in messages.iter().enumerate() {
             self.repo
                 .append_transcript(TranscriptEntry {
@@ -257,7 +257,7 @@ impl<R: Repository + 'static> Engine<R> {
             content = "(no output)".into();
         }
         let seq = self.repo.transcript(task).await?.len();
-        let cursor = self.repo.events(self.session).await?.len() as u64;
+        let cursor = self.session_log().await?.len() as u64;
         self.repo
             .append_transcript(TranscriptEntry {
                 task_id: task,

@@ -1152,7 +1152,7 @@ impl<R: Repository + 'static> Engine<R> {
                 .find(|candidate| candidate.id == parent_id)
                 .and_then(|candidate| candidate.parent);
         }
-        let events = self.repo.events(self.session).await?;
+        let events = self.session_log().await?;
         let artifact_times = events
             .iter()
             .filter_map(|event| match event.kind {
@@ -1234,7 +1234,7 @@ impl<R: Repository + 'static> Engine<R> {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let all_approvals = self.repo.approvals(self.session).await?;
+        let all_approvals = self.session_approvals().await?;
         let mut approval_counts = HashMap::new();
         for approval in all_approvals
             .iter()
@@ -1540,7 +1540,7 @@ impl<R: Repository + 'static> Engine<R> {
         }
         // A later patch anywhere in this shared session invalidates earlier
         // verification. Failed and incomplete checks still fail closed.
-        let approvals = self.repo.approvals(self.session).await?;
+        let approvals = self.session_approvals().await?;
         let delegated_verification = has_integration_sibling(task, &tasks);
         let owner_can_verify = self.repo.agent(task.owner).await?.is_some_and(|owner| {
             owner.enabled && owner.tools.iter().any(|tool| tool == "process.test")
@@ -1548,14 +1548,14 @@ impl<R: Repository + 'static> Engine<R> {
         let mut verification = false;
         let mut required_verification =
             (!delegated_verification && owner_can_verify).then_some(VerificationKind::Tests);
-        for event in self.repo.events(self.session).await? {
-            match event.kind {
+        for event in self.session_log().await?.iter() {
+            match &event.kind {
                 CanonicalEventKind::ApprovalDecided {
                     approval_id,
                     decision: ApprovalDecision::ApprovedOnce,
                 } if approvals
                     .iter()
-                    .any(|a| a.id == approval_id && a.action == "file.patch") =>
+                    .any(|a| a.id == *approval_id && a.action == "file.patch") =>
                 {
                     if !delegated_verification {
                         if required_verification.is_none() {
@@ -1571,7 +1571,7 @@ impl<R: Repository + 'static> Engine<R> {
                 } if event.task_id.is_some_and(|id| retry_lineage.contains(&id))
                     && required_verification.is_some() =>
                 {
-                    verification = exit_code == Some(0);
+                    verification = *exit_code == Some(0);
                 }
                 _ => {}
             }
