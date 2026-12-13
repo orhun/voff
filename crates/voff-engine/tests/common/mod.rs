@@ -349,6 +349,8 @@ pub struct Options {
     pub max_children: Option<u16>,
     /// Run every delegated item in its own git worktree.
     pub worktrees: bool,
+    /// Context limits in tokens from the configuration, by model.
+    pub context_limits: HashMap<String, u64>,
 }
 
 impl Default for Options {
@@ -361,6 +363,7 @@ impl Default for Options {
             max_turns: None,
             max_children: None,
             worktrees: false,
+            context_limits: HashMap::new(),
         }
     }
 }
@@ -391,7 +394,10 @@ pub fn engine<R: Repository + 'static>(
     if let Some(turns) = options.max_turns {
         engine = engine.with_max_turns(turns);
     }
-    let engine = engine.with_safe_workflow(workspace).unwrap();
+    let engine = engine
+        .with_context_limits(options.context_limits.clone())
+        .with_safe_workflow(workspace)
+        .unwrap();
     Arc::new(if options.worktrees {
         engine.with_worktrees().unwrap()
     } else {

@@ -13,6 +13,8 @@ pub struct RuntimeTeam {
     pub agent: AgentConfig,
     pub formation: Option<FormationConfig>,
     pub agents: Vec<FormationAgentConfig>,
+    /// Context limits in tokens set in the configuration, by model.
+    pub context_limits: std::collections::HashMap<String, u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +129,7 @@ impl Default for RuntimeTeam {
             },
             formation: None,
             agents: Vec::new(),
+            context_limits: std::collections::HashMap::new(),
         }
     }
 }
