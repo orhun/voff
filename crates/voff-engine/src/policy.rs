@@ -477,7 +477,7 @@ pub const RULES: &[Rule] = &[
         |facts| {
             matches!(
                 facts.action.as_str(),
-                "file.read" | "task.delegate" | "task.plan" | "review.request"
+                "file.read" | "task.delegate" | "task.plan" | "plan.amend" | "review.request"
             )
         },
         Route::Automatic,

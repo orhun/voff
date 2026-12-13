@@ -945,19 +945,11 @@ impl<R: Repository + 'static> Engine<R> {
             ));
         }
         validate_plan_ownership(&plan.proposals)?;
-        if self
-            .session_tasks()
-            .await?
-            .iter()
-            .any(|child| child.parent == Some(task.id))
-        {
-            return Err(invalid(
-                "task already dispatched a plan; do not duplicate work",
-            ));
-        }
+        // A plan after a plan is the next milestone: it runs once the
+        // milestones before it pass.
         let mut proposals = plan.proposals;
         proposals.push(plan.integration);
-        self.validate_delegation_proposals(task, agent, &proposals)
+        self.validate_proposals(task, agent, &proposals, true)
             .await?;
         for (index, proposal) in proposals.iter().enumerate() {
             if proposal.acceptance_criteria.is_empty()
@@ -1089,6 +1081,8 @@ impl<R: Repository + 'static> Engine<R> {
             }
             WorkDelegation::Plan(plan) => plan,
         };
+        let milestone =
+            Box::pin(self.plan_milestone(&parent, approval, &plan.shared_contract)).await?;
         let mut implementations = Vec::new();
         let count = plan.proposals.len();
         for (index, proposal) in plan
@@ -1103,8 +1097,9 @@ impl<R: Repository + 'static> Engine<R> {
                 .await?
                 .ok_or(EngineError::TaskNotFound)?;
             let mut child = self
-                .delegate_task(
+                .delegate_task_in(
                     parent.id,
+                    Some(milestone),
                     owner.id,
                     proposal.objective,
                     proposal.acceptance_criteria,

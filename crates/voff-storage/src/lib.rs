@@ -56,6 +56,8 @@ pub trait Repository: Send + Sync {
     async fn artifacts(&self) -> Result<Vec<Artifact>, RepositoryError>;
     async fn save_dependency(&self, v: TaskDependency) -> Result<(), RepositoryError>;
     async fn dependencies(&self) -> Result<Vec<TaskDependency>, RepositoryError>;
+    /// Drop one dependency edge (a plan amendment moved it elsewhere).
+    async fn remove_dependency(&self, v: TaskDependency) -> Result<(), RepositoryError>;
     /// The tasks with these IDs; a scoped, indexed read instead of every
     /// task of every session.
     async fn tasks_by_ids(&self, ids: &[TaskId]) -> Result<Vec<Task>, RepositoryError> {
@@ -259,6 +261,10 @@ impl Repository for InMemoryRepository {
     }
     async fn dependencies(&self) -> Result<Vec<TaskDependency>, RepositoryError> {
         Ok(self.state.read().await.dependencies.clone())
+    }
+    async fn remove_dependency(&self, v: TaskDependency) -> Result<(), RepositoryError> {
+        self.state.write().await.dependencies.retain(|d| *d != v);
+        Ok(())
     }
     async fn update_task_status(
         &self,
@@ -779,6 +785,21 @@ impl Repository for SqliteRepository {
                 .map_err(db)?
                 .map(|value| Self::decode(value.map_err(db)?))
                 .collect()
+        })
+        .await
+    }
+
+    async fn remove_dependency(&self, value: TaskDependency) -> Result<(), RepositoryError> {
+        let task_id = value.task_id.to_string();
+        let depends_on = value.depends_on.to_string();
+        self.call(move |connection| {
+            connection
+                .execute(
+                    "DELETE FROM task_dependencies WHERE task_id=?1 AND depends_on=?2",
+                    rusqlite::params![task_id, depends_on],
+                )
+                .map_err(db)?;
+            Ok(())
         })
         .await
     }
@@ -1352,6 +1373,37 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(log, ["first", "second", "third", "fourth"]);
         assert_eq!(r.events_after(session, 2).await.unwrap().1, 4);
+    }
+
+    #[tokio::test]
+    async fn a_removed_dependency_is_gone() {
+        for r in [
+            Box::new(InMemoryRepository::default()) as Box<dyn Repository>,
+            Box::new(SqliteRepository::open_in_memory().await.unwrap()),
+        ] {
+            let (a, b, c) = (TaskId::new(), TaskId::new(), TaskId::new());
+            for (task_id, depends_on) in [(a, b), (a, c)] {
+                r.save_dependency(TaskDependency {
+                    task_id,
+                    depends_on,
+                })
+                .await
+                .unwrap();
+            }
+            r.remove_dependency(TaskDependency {
+                task_id: a,
+                depends_on: b,
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                r.dependencies_for_tasks(&[a]).await.unwrap(),
+                [TaskDependency {
+                    task_id: a,
+                    depends_on: c
+                }]
+            );
+        }
     }
 
     #[tokio::test]

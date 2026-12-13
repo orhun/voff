@@ -50,7 +50,10 @@ typed_id!(EventId, "evt");
 typed_id!(MilestoneId, "mil");
 
 mod work;
-pub use work::{CheckCommand, Milestone, MilestoneStatus, WorkBudget};
+pub use work::{
+    Amendment, CheckCommand, GraphItem, ItemSpec, ItemState, Milestone, MilestoneStatus, PlanError,
+    PlanRules, WorkBudget, WorkGraph, paths_overlap, safe_path,
+};
 
 /// Default per-response generation limit for agent profiles.
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 16_384;
@@ -420,6 +423,19 @@ pub enum CanonicalEventKind {
         task: TaskId,
         depends_on: TaskId,
     },
+    /// A plan amendment moved a dependency to the items that replaced it.
+    DependencyRemoved {
+        task: TaskId,
+        depends_on: TaskId,
+    },
+    /// A plan amendment removed this item from its milestone: it was
+    /// cancelled or split, and its parent no longer waits for it.
+    ItemWithdrawn,
+    /// A plan amendment changed the current milestone.
+    PlanAmended {
+        milestone: MilestoneId,
+        summary: String,
+    },
     /// A milestone was added to a root task's plan.
     MilestonePlanned {
         milestone: MilestoneId,
@@ -545,6 +561,19 @@ impl TaskGraph {
         objective: impl Into<String>,
         criteria: Vec<String>,
     ) -> Result<TaskId, DomainError> {
+        self.add_child_in(parent, None, owner, objective, criteria)
+    }
+    /// Add a child to `milestone` of the parent's plan. The child limit
+    /// counts the children of that milestone; None is work planned without
+    /// milestones.
+    pub fn add_child_in(
+        &mut self,
+        parent: TaskId,
+        milestone: Option<MilestoneId>,
+        owner: AgentId,
+        objective: impl Into<String>,
+        criteria: Vec<String>,
+    ) -> Result<TaskId, DomainError> {
         let p = self.tasks.get(&parent).ok_or(DomainError::ParentNotFound)?;
         if p.depth >= p.limits.max_delegation_depth {
             return Err(DomainError::DepthLimit);
@@ -552,7 +581,8 @@ impl TaskGraph {
         if self
             .tasks
             .values()
-            .filter(|t| t.parent == Some(parent))
+            .filter(|t| t.parent == Some(parent) && t.milestone == milestone)
+            .filter(|t| milestone.is_none() || t.status != TaskStatus::Cancelled)
             .count()
             >= usize::from(p.limits.max_children)
         {
@@ -580,7 +610,7 @@ impl TaskGraph {
             result: None,
             created_at: now,
             updated_at: now,
-            milestone: p.milestone,
+            milestone,
             capabilities: Vec::new(),
             contract_refs: Vec::new(),
             checks: Vec::new(),

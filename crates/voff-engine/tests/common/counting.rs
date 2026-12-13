@@ -173,6 +173,9 @@ impl<R: Repository> Repository for Counting<R> {
             .transition_milestone_with_event(id, to, event)
             .await
     }
+    async fn remove_dependency(&self, v: TaskDependency) -> Result<(), RepositoryError> {
+        self.inner.remove_dependency(v).await
+    }
     async fn update_task_status(
         &self,
         id: TaskId,

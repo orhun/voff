@@ -2349,6 +2349,13 @@ fn format_event(kind: &CanonicalEventKind) -> String {
         CanonicalEventKind::DependencyAdded { task, depends_on } => {
             format!("dependency: {task} waits for {depends_on}")
         }
+        CanonicalEventKind::DependencyRemoved { task, depends_on } => {
+            format!("dependency removed: {task} no longer waits for {depends_on}")
+        }
+        CanonicalEventKind::ItemWithdrawn => "removed from the plan".into(),
+        CanonicalEventKind::PlanAmended { summary, .. } => {
+            format!("plan amended: {}", sanitize(summary))
+        }
         CanonicalEventKind::MilestonePlanned { order, title, .. } => {
             format!("milestone {order} planned: {}", sanitize(title))
         }
