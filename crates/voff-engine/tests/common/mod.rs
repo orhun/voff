@@ -35,6 +35,8 @@ pub struct Call<'a> {
     pub nth: usize,
     /// Owner name for work; "Lead" for reviews.
     pub agent: &'a str,
+    /// The request's messages, joined: what the model was shown.
+    pub transcript: &'a str,
 }
 
 pub type Script = dyn Fn(&Call<'_>) -> Option<Response> + Send + Sync;
@@ -144,6 +146,7 @@ impl ModelProvider for Team {
             kind,
             nth,
             agent: &agent,
+            transcript: &text,
         };
         let pause = (call.kind == Kind::Work)
             .then(|| self.delays.lock().unwrap().get(&agent).copied())
@@ -272,8 +275,28 @@ pub fn worker(call: &Call<'_>) -> Response {
     match (checkpoints.is_empty(), reports.last()) {
         (true, _) => patch(&format!("{dir}/value-{}.txt", call.task.id), "value=1"),
         (false, None) => test_call(call),
+        // A later patch by another task voided the check (the working
+        // tree is shared unless worktrees are on): check again.
+        (false, Some(_)) if verification_voided(call) => test_call(call),
         (false, Some(report)) => complete(call, &[report.id]),
     }
+}
+
+/// Whether the latest word on this task's verification is that a later
+/// patch voided it.
+pub fn verification_voided(call: &Call<'_>) -> bool {
+    let rejected = call
+        .transcript
+        .rfind("requires successful verification appropriate to the request after the latest workspace patch");
+    let verified = [
+        "Verification succeeded",
+        "This exact verification already passed",
+        "The previously recorded verification is valid",
+    ]
+    .iter()
+    .filter_map(|said| call.transcript.rfind(said))
+    .max();
+    rejected > verified
 }
 
 /// The Lead delegates once; its later turn accepts the root, citing the

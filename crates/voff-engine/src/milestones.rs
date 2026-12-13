@@ -444,11 +444,80 @@ impl<R: Repository + 'static> Engine<R> {
                 lines.push(item_line(item));
             }
         }
+        let tasks = self.session_tasks().await?;
+        let log = self.session_log().await?;
+        for withdrawn in withdrawn_items(root, &tasks, &log) {
+            lines.push(format!(
+                "- withdrawn {}: {} — reason: {}{}",
+                withdrawn.item.id,
+                withdrawn.item.objective.lines().next().unwrap_or_default(),
+                withdrawn.reason,
+                if withdrawn.uncovered.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; its criteria are not met by completed work: {}",
+                        withdrawn.uncovered.join("; ")
+                    )
+                }
+            ));
+        }
         lines.push(
             "Next: task.delegate another milestone, or task.complete citing these test reports per criterion.".into(),
         );
         Ok(lines.join("\n"))
     }
+}
+
+/// An item a plan amendment withdrew from a root's plan, why, and the
+/// criteria of it that no completed item of the root carries. A split's
+/// parts replace it, so a split leaves nothing uncovered.
+pub(super) struct Withdrawn {
+    pub(super) item: Task,
+    pub(super) reason: String,
+    pub(super) uncovered: Vec<String>,
+}
+
+/// The items withdrawn from `root`'s plan.
+pub(super) fn withdrawn_items(
+    root: &Task,
+    tasks: &[Task],
+    events: &[CanonicalEvent],
+) -> Vec<Withdrawn> {
+    let lineage = integrated::retry_lineage_ids(root, tasks);
+    let met = tasks
+        .iter()
+        .filter(|t| t.parent.is_some_and(|parent| lineage.contains(&parent)))
+        .filter(|t| t.status == TaskStatus::Completed)
+        .flat_map(|t| t.acceptance_criteria.iter().map(|c| c.trim().to_owned()))
+        .collect::<HashSet<_>>();
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            CanonicalEventKind::ItemWithdrawn {
+                reason,
+                replacements,
+            } => {
+                let item = tasks.iter().find(|t| Some(t.id) == event.task_id)?;
+                item.parent
+                    .is_some_and(|parent| lineage.contains(&parent))
+                    .then(|| Withdrawn {
+                        item: item.clone(),
+                        reason: reason.clone(),
+                        uncovered: if replacements.is_empty() {
+                            item.acceptance_criteria
+                                .iter()
+                                .filter(|c| !met.contains(c.trim()))
+                                .cloned()
+                                .collect()
+                        } else {
+                            Vec::new()
+                        },
+                    })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// One item for the Planner: its state, objective, result and the

@@ -3202,7 +3202,7 @@ impl<R: Repository + 'static> Engine<R> {
         // Items a plan amendment removed are not waited for.
         let withdrawn = events
             .iter()
-            .filter(|event| matches!(event.kind, CanonicalEventKind::ItemWithdrawn))
+            .filter(|event| matches!(event.kind, CanonicalEventKind::ItemWithdrawn { .. }))
             .filter_map(|event| event.task_id)
             .collect::<HashSet<_>>();
         for parent in parents {
