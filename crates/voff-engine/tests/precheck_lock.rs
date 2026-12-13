@@ -107,3 +107,81 @@ async fn a_slow_check_does_not_hold_up_another_tasks_approval() {
         "Api's check finished before Ui asked at {ui_asked:?}; the test did not overlap them"
     );
 }
+
+/// A check that passes once and changes the project's check configuration
+/// while it runs, as an edit to package.json between the check and the
+/// approval would. Under the new configuration it fails.
+fn configuration_changing_check(root: &std::path::Path, marker: &std::path::Path) {
+    std::fs::create_dir_all(root.join(".voff")).unwrap();
+    std::fs::write(root.join("package.json"), "{}\n").unwrap();
+    let script = format!(
+        "const fs = require('fs'); \
+         if (!fs.existsSync({marker:?})) {{ \
+           fs.writeFileSync({marker:?}, ''); \
+           fs.writeFileSync('package.json', '{{\"type\": \"strict\"}}'); \
+         }} else if (fs.readFileSync('package.json', 'utf8').includes('strict')) {{ \
+           console.error('the strict configuration rejects this file'); \
+           process.exit(1); \
+         }}",
+        marker = marker.display().to_string(),
+    );
+    let policy = serde_json::json!({
+        "checks": [{"extensions": ["js"], "program": "node", "args": ["-e", script, "{file}"]}]
+    });
+    std::fs::write(
+        root.join(voff_engine::PROJECT_POLICY_PATH),
+        policy.to_string(),
+    )
+    .unwrap();
+}
+
+/// Phase 2 B3: the early verdict is reused under the approval lock only
+/// if the check configuration is unchanged. Here it changed while the
+/// check ran, so the check runs again, fails, and the patch is never
+/// applied or reviewed.
+#[tokio::test]
+async fn a_configuration_change_after_the_check_runs_it_again() {
+    let marks = tempfile::tempdir().unwrap();
+    let marker = marks.path().join("checked-once");
+    let run = start_in(
+        |root| configuration_changing_check(root, &marker),
+        |c| match (&c.kind, c.agent) {
+            (Kind::Work, "Lead")
+                if !patched(c) && own_artifacts(c, "workflow_feedback").is_empty() =>
+            {
+                Some(calls(&[patch_app()]))
+            }
+            (Kind::Work, "Lead") => Some(blocked("stopping after the check")),
+            _ => None,
+        },
+    )
+    .await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(30),
+        run.engine.run_task_and_schedule(run.root, 3),
+    )
+    .await;
+    assert!(marker.exists(), "the check never ran");
+    let feedback = run
+        .repo
+        .artifacts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.kind == "workflow_feedback" && a.preview.contains("strict configuration"))
+        .expect("the check was not run again under the new configuration");
+    assert!(feedback.preview.contains("No file was changed"));
+    assert!(
+        run.repo
+            .approvals(run.session)
+            .await
+            .unwrap()
+            .iter()
+            .all(|a| a.action != "file.patch"),
+        "the patch was approved on the old verdict"
+    );
+    assert_eq!(
+        std::fs::read_to_string(run.dir.path().join("app.js")).unwrap(),
+        ORIGINAL
+    );
+}
