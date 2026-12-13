@@ -132,8 +132,32 @@ impl ModelProvider for Team {
                 "workflow.decide",
                 serde_json::json!({"approve":true,"reason":"Reviewed exact action and evidence."}),
             )
-        } else if task.parent.is_none() {
+        } else if task.parent.is_none()
+            && !request
+                .messages
+                .iter()
+                .any(|m| m.content.contains("Every milestone planned so far is done"))
+        {
             ("task.delegate", plan())
+        } else if task.parent.is_none() {
+            // The Planner turn after the milestone: finish from the
+            // integration's recorded test.
+            let artifacts = self.repo.artifacts().await.unwrap();
+            let tasks = self.repo.tasks().await.unwrap();
+            let report = artifacts
+                .iter()
+                .rev()
+                .find(|a| {
+                    a.kind == "test_report"
+                        && tasks.iter().any(|t| {
+                            t.id == a.producer && t.work.as_ref().is_some_and(|w| w.integration)
+                        })
+                })
+                .unwrap();
+            (
+                "task.complete",
+                serde_json::json!({"summary":"Connected application verified", "evidence":(0..task.acceptance_criteria.len()).map(|criterion| serde_json::json!({"criterion":criterion,"artifact_ids":[report.id.to_string()],"explanation":"Integration test passed"})).collect::<Vec<_>>()}),
+            )
         } else {
             assert!(request.messages[0].content.contains("both use port=8000"));
             let objective = task.objective.lines().next().unwrap_or_default();
@@ -336,9 +360,17 @@ async fn related_outputs_are_integrated_and_tested_before_parent_completion() {
                 ))
     );
     let requests = provider.requests.lock().await;
+    // The plan, the Planner turn after the milestone (the root no longer
+    // finishes from its children's summaries), and the review of the
+    // root's completion. The plan itself is never reviewed by its author.
+    let root_requests = requests
+        .iter()
+        .filter(|r| r.task_id == root.id)
+        .map(|r| r.tools.iter().any(|tool| tool.name == "workflow.decide"))
+        .collect::<Vec<_>>();
     assert_eq!(
-        requests.iter().filter(|r| r.task_id == root.id).count(),
-        1,
+        root_requests,
+        [false, false, true],
         "Lead does not self-review delegation"
     );
     assert!(

@@ -127,6 +127,8 @@ pub struct Engine<R: Repository> {
     reconciliation_lock: Mutex<()>,
     coordinator_lock: Mutex<()>,
     workflow_lock: Mutex<()>,
+    /// One milestone gate runs at a time.
+    gate_lock: Mutex<()>,
     automatic_review: bool,
     verified_workflow: bool,
     /// Longest pause between two background supervisor passes.
@@ -458,6 +460,9 @@ pub struct DelegationProposal {
     /// Evidence-oriented conditions the child must satisfy.
     #[serde(default)]
     pub acceptance_criteria: Vec<String>,
+    /// Commands (argv) that show the item is done.
+    #[serde(default)]
+    pub checks: Vec<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -516,6 +521,7 @@ impl<R: Repository + 'static> Engine<R> {
             reconciliation_lock: Mutex::new(()),
             coordinator_lock: Mutex::new(()),
             workflow_lock: Mutex::new(()),
+            gate_lock: Mutex::new(()),
             automatic_review: false,
             verified_workflow: false,
             heartbeat_period: DEFAULT_HEARTBEAT_PERIOD,
@@ -3230,6 +3236,12 @@ impl<R: Repository + 'static> Engine<R> {
                 .iter()
                 .all(|child| child.status == TaskStatus::Completed)
             {
+                // A planned root is never completed from its items'
+                // summaries: the Planner decides what comes next.
+                if parent.parent.is_none() && !self.repo.milestones(parent.id).await?.is_empty() {
+                    Box::pin(self.planner_turn(&parent, &children)).await?;
+                    continue;
+                }
                 let results = children
                     .iter()
                     .filter_map(|child| child.result.as_ref())
@@ -4705,6 +4717,7 @@ mod tests {
                     objective: "bounded peer work".into(),
                     owned_paths: Vec::new(),
                     acceptance_criteria: vec!["verified".into()],
+                    checks: Vec::new(),
                 }],
             )
             .await
@@ -6056,12 +6069,14 @@ mod tests {
                 objective: "build API".into(),
                 owned_paths: vec![PathBuf::from("backend")],
                 acceptance_criteria: vec!["API responds".into()],
+                checks: Vec::new(),
             },
             DelegationProposal {
                 target_agent: frontend.name.clone(),
                 objective: "build UI".into(),
                 owned_paths: vec![PathBuf::from("frontend")],
                 acceptance_criteria: vec!["UI calls API".into()],
+                checks: Vec::new(),
             },
         ];
 

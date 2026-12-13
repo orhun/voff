@@ -3,12 +3,27 @@
 //! Each approved task.delegate plan becomes one milestone of the task that
 //! submitted it; a plan after a plan is the next milestone, in the order the
 //! plans were proposed. A milestone's items run only while it is Active,
-//! and it becomes Active once every milestone before it has passed. When
-//! all of its items are done its gate runs (Gating) and it passes.
+//! and it becomes Active once every milestone before it has passed.
+//!
+//! When all of its items are done its gate runs (Gating): each gate check
+//! runs on the integrated work (the run's integration worktree, or the
+//! shared workspace) and is recorded as a test report of the root task. If
+//! every check passes the milestone passes. A failing check becomes a
+//! repair item in the same milestone, which goes back to Active; after the
+//! repair budget (Phase 0's, 3 by default) the milestone fails and the run
+//! is escalated to a person.
+//!
+//! Once every milestone planned so far has passed, the supervisor gives
+//! the root task a Planner turn: the Team Lead sees what each milestone
+//! produced and plans the next one or completes the root.
 use super::*;
 
 /// The prefix of a milestone's title; the rest is its plan's contract.
 const TITLE_LENGTH: usize = 80;
+/// A gate check builds or tests the integrated work.
+const GATE_TIMEOUT_SECONDS: u64 = 600;
+/// Output of a gate check kept in its report and shown to a repair item.
+const GATE_OUTPUT_CHARS: usize = 4_000;
 
 impl<R: Repository + 'static> Engine<R> {
     /// Create the milestone an approved plan dispatches into. Its order is
@@ -19,6 +34,7 @@ impl<R: Repository + 'static> Engine<R> {
         parent: &Task,
         approval: &Approval,
         contract: &str,
+        gate_checks: Vec<CheckCommand>,
     ) -> Result<MilestoneId, EngineError> {
         let mut plans = self
             .session_approvals()
@@ -39,7 +55,7 @@ impl<R: Repository + 'static> Engine<R> {
             .chars()
             .take(TITLE_LENGTH)
             .collect::<String>();
-        let milestone = Milestone::new(parent.id, order, title.clone(), Vec::new());
+        let milestone = Milestone::new(parent.id, order, title.clone(), gate_checks);
         let id = milestone.id;
         self.repo.save_milestone(milestone).await?;
         self.record(
@@ -134,16 +150,309 @@ impl<R: Repository + 'static> Engine<R> {
                             .await?;
                     }
                 }
-                if milestone.status == MilestoneStatus::Gating && milestone.gate_checks.is_empty() {
-                    milestone = self
-                        .transition_milestone(&milestone, MilestoneStatus::Passed)
-                        .await?;
+                if milestone.status == MilestoneStatus::Gating {
+                    milestone = Box::pin(self.run_gate(milestone, tasks)).await?;
                 }
                 earlier_done = earlier_done && milestone.status.is_terminal();
                 statuses.insert(milestone.id, milestone.status);
             }
         }
         Ok(statuses)
+    }
+}
+
+impl<R: Repository + 'static> Engine<R> {
+    /// Run a Gating milestone's checks on the integrated work and settle
+    /// it: Passed, back to Active with a repair item, or Failed once its
+    /// repairs are spent.
+    async fn run_gate(
+        &self,
+        milestone: Milestone,
+        tasks: &[Task],
+    ) -> Result<Milestone, EngineError> {
+        let _gate = self.gate_lock.lock().await;
+        // Another pass may have settled it meanwhile.
+        let Some(milestone) = self
+            .repo
+            .milestones(milestone.root)
+            .await?
+            .into_iter()
+            .find(|current| {
+                current.id == milestone.id && current.status == MilestoneStatus::Gating
+            })
+        else {
+            return Ok(milestone);
+        };
+        let root = self
+            .repo
+            .task(milestone.root)
+            .await?
+            .ok_or(EngineError::TaskNotFound)?;
+        let workspace = self.task_workspace(&root).await?;
+        let executor = ControlledExecutor::new(workspace.root())?;
+        for check in &milestone.gate_checks {
+            let command = integrated::check_line(check);
+            let spec = CommandSpec {
+                program: check.program.clone(),
+                args: check.args.clone(),
+                cwd: workspace.root().to_path_buf(),
+                timeout_seconds: GATE_TIMEOUT_SECONDS,
+                output_limit: 64 * 1024,
+            };
+            let (exit_code, output, truncated) = match executor
+                .execute(&spec, ExecutionGrant::project_check())
+                .await
+            {
+                Ok(result) => (result.exit_code, result.output, result.truncated),
+                Err(error) => (None, format!("could not run: {error}"), false),
+            };
+            let passed = exit_code == Some(0);
+            self.record(
+                Some(root.id),
+                CanonicalEventKind::ProcessFinished {
+                    program: format!("gate of milestone {}: {command}", milestone.order),
+                    verification: true,
+                    exit_code,
+                    truncated,
+                },
+            )
+            .await?;
+            let output = output.chars().take(GATE_OUTPUT_CHARS).collect::<String>();
+            let report = ArtifactId::new();
+            self.publish_artifact(Artifact {
+                id: report,
+                producer: root.id,
+                kind: "test_report".into(),
+                location: format!("gate of milestone {}: {command}", milestone.order),
+                digest: String::new(),
+                preview: format!("exit code {exit_code:?}\n{output}"),
+            })
+            .await?;
+            self.record(
+                Some(root.id),
+                CanonicalEventKind::GateFinished {
+                    milestone: milestone.id,
+                    passed,
+                    command: command.clone(),
+                    report,
+                },
+            )
+            .await?;
+            if !passed {
+                return Box::pin(self.gate_failed(milestone, &root, tasks, &command, &output))
+                    .await;
+            }
+        }
+        self.transition_milestone(&milestone, MilestoneStatus::Passed)
+            .await
+    }
+
+    /// A gate check failed: repair it in the milestone, within the repair
+    /// budget; past it, the milestone fails and a person decides.
+    async fn gate_failed(
+        &self,
+        milestone: Milestone,
+        root: &Task,
+        tasks: &[Task],
+        command: &str,
+        output: &str,
+    ) -> Result<Milestone, EngineError> {
+        let failures = self
+            .session_log()
+            .await?
+            .iter()
+            .filter(|event| {
+                matches!(&event.kind, CanonicalEventKind::GateFinished { milestone: id, passed: false, .. } if *id == milestone.id)
+            })
+            .count();
+        let repairs = u32::try_from(failures.saturating_sub(1)).unwrap_or(u32::MAX);
+        if repairs >= self.max_repairs {
+            let failed = self
+                .transition_milestone(&milestone, MilestoneStatus::Failed)
+                .await?;
+            Box::pin(self.record(
+                Some(root.id),
+                CanonicalEventKind::Escalated {
+                    reason: format!(
+                        "the gate of milestone {} still fails after {repairs} repairs: {command}",
+                        milestone.order
+                    ),
+                },
+            ))
+            .await?;
+            if self
+                .repo
+                .task(root.id)
+                .await?
+                .is_some_and(|task| task.status == TaskStatus::Running)
+            {
+                self.transition(root.id, TaskStatus::Blocked).await?;
+            }
+            return Ok(failed);
+        }
+        let items = milestone_items(tasks, milestone.id);
+        // The item that built most of the milestone repairs it, with every
+        // path the milestone owns: nothing else in it runs now.
+        let template = items
+            .iter()
+            .filter(|item| {
+                item.work
+                    .as_ref()
+                    .is_some_and(|work| !work.owned_paths.is_empty())
+            })
+            .min_by_key(|item| item.created_at)
+            .or_else(|| items.first())
+            .copied()
+            .ok_or(EngineError::TaskNotFound)?;
+        let mut owned_paths = items
+            .iter()
+            .filter_map(|item| item.work.as_ref())
+            .flat_map(|work| work.owned_paths.iter().cloned())
+            .collect::<Vec<_>>();
+        owned_paths.sort();
+        owned_paths.dedup();
+        let now = chrono::Utc::now();
+        let mut repair = template.clone();
+        repair.id = TaskId::new();
+        repair.attempt = 1;
+        repair.retry_of = None;
+        repair.status = TaskStatus::Queued;
+        repair.result = None;
+        repair.created_at = now;
+        repair.updated_at = now;
+        repair.objective = format!(
+            "Repair the gate of milestone {}: `{command}` fails on the integrated work.\n{output}",
+            milestone.order
+        );
+        repair.acceptance_criteria = vec![format!("`{command}` passes on the integrated work")];
+        repair.checks = milestone
+            .gate_checks
+            .iter()
+            .filter(|check| integrated::check_line(check) == command)
+            .cloned()
+            .collect();
+        if let Some(work) = &mut repair.work {
+            work.owned_paths = owned_paths;
+            work.turns = 0;
+            work.integration = false;
+        }
+        self.repo.save_task(repair.clone()).await?;
+        self.record(
+            Some(repair.id),
+            CanonicalEventKind::TaskDelegated {
+                parent: root.id,
+                child: repair.id,
+                owner: repair.owner,
+            },
+        )
+        .await?;
+        self.transition_milestone(&milestone, MilestoneStatus::Active)
+            .await
+    }
+
+    /// Give a root task its Planner turn once every milestone planned so
+    /// far has passed and its items are done, once per round of work.
+    /// Returns whether it did.
+    pub(super) async fn planner_turn(
+        &self,
+        root: &Task,
+        children: &[&Task],
+    ) -> Result<bool, EngineError> {
+        let milestones = self.repo.milestones(root.id).await?;
+        if milestones.is_empty()
+            || !milestones.iter().all(|m| {
+                matches!(
+                    m.status,
+                    MilestoneStatus::Passed | MilestoneStatus::Cancelled
+                )
+            })
+        {
+            return Ok(false);
+        }
+        let events = self.session_log().await?;
+        // One turn per round: after it, only new delegated work (a new
+        // milestone, a repair, an integration item) earns another.
+        let last_turn = events.iter().rposition(|event| {
+            event.task_id == Some(root.id)
+                && matches!(event.kind, CanonicalEventKind::PlannerTurnRequested { .. })
+        });
+        let last_delegation = events.iter().rposition(|event| {
+            matches!(event.kind, CanonicalEventKind::TaskDelegated { parent, .. } if parent == root.id)
+        });
+        if last_turn.is_some_and(|turn| last_delegation.is_none_or(|delegated| delegated < turn)) {
+            return Ok(false);
+        }
+        let summary = self.milestone_summary(root, &milestones, children).await?;
+        self.publish_artifact(Artifact {
+            id: ArtifactId::new(),
+            producer: root.id,
+            kind: "workflow_feedback".into(),
+            location: "planner turn".into(),
+            digest: String::new(),
+            preview: summary.clone(),
+        })
+        .await?;
+        self.record(
+            Some(root.id),
+            CanonicalEventKind::PlannerTurnRequested { summary },
+        )
+        .await?;
+        self.transition(root.id, TaskStatus::Ready).await?;
+        Ok(true)
+    }
+
+    /// What the Planner is told: each milestone's gate results and items.
+    async fn milestone_summary(
+        &self,
+        root: &Task,
+        milestones: &[Milestone],
+        children: &[&Task],
+    ) -> Result<String, EngineError> {
+        let events = self.task_events(root.id).await?;
+        let mut lines = vec!["Every milestone planned so far is done.".to_owned()];
+        for milestone in milestones {
+            lines.push(format!(
+                "Milestone {} \"{}\": {:?}.",
+                milestone.order, milestone.title, milestone.status
+            ));
+            for event in &events {
+                if let CanonicalEventKind::GateFinished {
+                    milestone: id,
+                    passed,
+                    command,
+                    report,
+                } = &event.kind
+                    && *id == milestone.id
+                {
+                    lines.push(format!(
+                        "- gate `{command}` {} (test_report {report})",
+                        if *passed { "passed" } else { "failed" }
+                    ));
+                }
+            }
+            for item in children
+                .iter()
+                .filter(|item| item.milestone == Some(milestone.id))
+            {
+                lines.push(format!(
+                    "- item {} {:?}: {}{}",
+                    item.id,
+                    item.status,
+                    item.objective.lines().next().unwrap_or_default(),
+                    item.result
+                        .as_ref()
+                        .map(|result| format!(
+                            " — {}",
+                            result.summary.lines().next().unwrap_or_default()
+                        ))
+                        .unwrap_or_default()
+                ));
+            }
+        }
+        lines.push(
+            "Plan the next milestone with task.delegate, or complete this task with task.complete, citing evidence for each acceptance criterion.".into(),
+        );
+        Ok(lines.join("\n"))
     }
 }
 

@@ -449,6 +449,19 @@ pub enum CanonicalEventKind {
     WorktreeRemoved {
         branch: String,
     },
+    /// One gate check of a milestone ran on the integrated work. `report`
+    /// is its test_report artifact.
+    GateFinished {
+        milestone: MilestoneId,
+        passed: bool,
+        command: String,
+        report: ArtifactId,
+    },
+    /// The root task gets a Planner turn: every milestone planned so far
+    /// passed. `summary` is what the Planner is told.
+    PlannerTurnRequested {
+        summary: String,
+    },
     /// A plan amendment changed the current milestone.
     PlanAmended {
         milestone: MilestoneId,

@@ -14,6 +14,31 @@ struct Plan {
     shared_contract: String,
     proposals: Vec<DelegationProposal>,
     integration: DelegationProposal,
+    /// Commands (argv) that must pass on the integrated work before the
+    /// milestone is done.
+    #[serde(default)]
+    gate_checks: Vec<Vec<String>>,
+}
+
+/// A check given as an argv: the program and its arguments, never a shell.
+pub(super) fn check_command(argv: &[String]) -> Result<CheckCommand, EngineError> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| invalid("a check needs a program"))?;
+    validate_process_argv(program, args)
+        .map_err(|error| invalid(format!("check {program}: {error}")))?;
+    Ok(CheckCommand {
+        program: program.clone(),
+        args: args.to_vec(),
+    })
+}
+
+/// A check as one line, for messages and records.
+pub(super) fn check_line(check: &CheckCommand) -> String {
+    std::iter::once(check.program.as_str())
+        .chain(check.args.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 enum WorkDelegation {
@@ -708,15 +733,18 @@ pub(super) fn configure_tools(tools: &mut Vec<ToolDefinition>, targets: &[String
         tool.name != "review.request" && !(tool.name == "task.delegate" && limit == 0)
     });
     if let Some(tool) = tools.iter_mut().find(|tool| tool.name == "task.delegate") {
+        let argv = serde_json::json!({"type":"array","items":{"type":"array","items":{"type":"string"},"minItems":1}});
         let item = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
             "owned_paths":{"type":"array","items":{"type":"string"},"minItems":1},
-            "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1}
+            "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1},
+            "checks":argv
         },"required":["target_agent","objective","acceptance_criteria"],"additionalProperties":false});
         let plan_item = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
             "owned_paths":{"type":"array","items":{"type":"string"},"minItems":1},
-            "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1}
+            "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1},
+            "checks":argv
         },"required":["target_agent","objective","owned_paths","acceptance_criteria"],"additionalProperties":false});
         let verification = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets}
@@ -726,7 +754,8 @@ pub(super) fn configure_tools(tools: &mut Vec<ToolDefinition>, targets: &[String
             let plan = serde_json::json!({"type":"object","properties":{
                     "shared_contract":{"type":"string"},
                     "proposals":{"type":"array","minItems":1,"maxItems":limit.saturating_sub(1),"items":plan_item},
-                    "integration":item
+                    "integration":item,
+                    "gate_checks":argv
                 },"required":["shared_contract","proposals","integration"],"additionalProperties":false});
             alternatives.insert(0, plan);
         }
@@ -886,6 +915,7 @@ impl<R: Repository + 'static> Engine<R> {
                     objective: task.objective.clone(),
                     owned_paths: Vec::new(),
                     acceptance_criteria: task.acceptance_criteria.clone(),
+                    checks: Vec::new(),
                 };
                 self.validate_delegation_proposals(task, agent, std::slice::from_ref(&proposal))
                     .await?;
@@ -946,6 +976,14 @@ impl<R: Repository + 'static> Engine<R> {
             ));
         }
         validate_plan_ownership(&plan.proposals)?;
+        for argv in plan
+            .gate_checks
+            .iter()
+            .chain(plan.proposals.iter().flat_map(|p| &p.checks))
+            .chain(&plan.integration.checks)
+        {
+            check_command(argv)?;
+        }
         // A plan after a plan is the next milestone: it runs once the
         // milestones before it pass.
         let mut proposals = plan.proposals;
@@ -1082,8 +1120,14 @@ impl<R: Repository + 'static> Engine<R> {
             }
             WorkDelegation::Plan(plan) => plan,
         };
+        let gate_checks = plan
+            .gate_checks
+            .iter()
+            .map(|argv| check_command(argv))
+            .collect::<Result<Vec<_>, _>>()?;
         let milestone =
-            Box::pin(self.plan_milestone(&parent, approval, &plan.shared_contract)).await?;
+            Box::pin(self.plan_milestone(&parent, approval, &plan.shared_contract, gate_checks))
+                .await?;
         let mut implementations = Vec::new();
         let count = plan.proposals.len();
         for (index, proposal) in plan
@@ -1093,6 +1137,11 @@ impl<R: Repository + 'static> Engine<R> {
             .enumerate()
         {
             let owned_paths = proposal.owned_paths.clone();
+            let checks = proposal
+                .checks
+                .iter()
+                .map(|argv| check_command(argv))
+                .collect::<Result<Vec<_>, _>>()?;
             let owner = self
                 .delegation_target(&proposal.target_agent)
                 .await?
@@ -1116,6 +1165,7 @@ impl<R: Repository + 'static> Engine<R> {
                 integration: index == count,
                 turns: 0,
             });
+            child.checks = checks;
             self.repo.save_task(child.clone()).await?;
             if index == count {
                 for implementation in &implementations {
@@ -1444,7 +1494,8 @@ impl<R: Repository + 'static> Engine<R> {
             }
         }
         let retry_lineage = retry_lineage_ids(task, &tasks);
-        let evidence_scope = completion_context_task_ids(task, &tasks);
+        let mut evidence_scope = completion_context_task_ids(task, &tasks);
+        evidence_scope.extend(completed_descendants(&retry_lineage, &tasks));
         let artifacts = self.session_artifacts().await?;
         let available_artifacts = artifacts
             .iter()
@@ -1538,6 +1589,13 @@ impl<R: Repository + 'static> Engine<R> {
         // verification. Failed and incomplete checks still fail closed.
         let approvals = self.session_approvals().await?;
         let delegated_verification = has_integration_sibling(task, &tasks);
+        // A task that delegated its work is verified by what its completed
+        // descendants (and its own gates) ran; a later patch still voids it.
+        let verified_by = retry_lineage
+            .iter()
+            .copied()
+            .chain(completed_descendants(&retry_lineage, &tasks))
+            .collect::<HashSet<_>>();
         let owner_can_verify = self.repo.agent(task.owner).await?.is_some_and(|owner| {
             owner.enabled && owner.tools.iter().any(|tool| tool == "process.test")
         });
@@ -1564,7 +1622,7 @@ impl<R: Repository + 'static> Engine<R> {
                     verification: true,
                     exit_code,
                     ..
-                } if event.task_id.is_some_and(|id| retry_lineage.contains(&id))
+                } if event.task_id.is_some_and(|id| verified_by.contains(&id))
                     && required_verification.is_some() =>
                 {
                     verification = *exit_code == Some(0);
@@ -1589,4 +1647,20 @@ impl<R: Repository + 'static> Engine<R> {
         evidence.dedup();
         Ok((completion.summary, evidence))
     }
+}
+
+/// Completed tasks below any of `roots`, through completed parents only.
+fn completed_descendants(roots: &HashSet<TaskId>, tasks: &[Task]) -> Vec<TaskId> {
+    let mut found = Vec::new();
+    let mut frontier = roots.iter().copied().collect::<Vec<_>>();
+    while let Some(parent) = frontier.pop() {
+        for child in tasks
+            .iter()
+            .filter(|child| child.parent == Some(parent) && child.status == TaskStatus::Completed)
+        {
+            found.push(child.id);
+            frontier.push(child.id);
+        }
+    }
+    found
 }
