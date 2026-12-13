@@ -19,9 +19,21 @@ pub(super) struct AmendArguments {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(super) enum AmendOperation {
     Add(NewItem),
-    Split { item: String, into: Vec<NewItem> },
-    Cancel { item: String },
-    Depend { item: String, on: String },
+    Split {
+        item: String,
+        into: Vec<NewItem>,
+    },
+    Cancel {
+        item: String,
+    },
+    Depend {
+        item: String,
+        on: String,
+    },
+    /// Set the milestone's gate checks (argv each).
+    Gates {
+        checks: Vec<Vec<String>>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -34,6 +46,9 @@ pub(super) struct NewItem {
     /// Items of the same milestone this one waits for.
     #[serde(default)]
     depends_on: Vec<String>,
+    /// Commands (argv) that show the item is done.
+    #[serde(default)]
+    checks: Vec<Vec<String>>,
 }
 
 /// One validated item to create.
@@ -41,12 +56,22 @@ struct Planned {
     spec: ItemSpec,
     objective: String,
     criteria: Vec<String>,
+    checks: Vec<CheckCommand>,
 }
 
 /// A validated amendment, ready to apply.
 pub(super) struct ValidAmendment {
     milestone: Milestone,
     steps: Vec<(Amendment, Vec<Planned>)>,
+    /// New gate checks for the milestone, if the amendment sets them.
+    gates: Option<Vec<CheckCommand>>,
+}
+
+/// Whether `new` gates drop or change any check of a milestone that has
+/// started. Adding checks only makes a gate stricter.
+pub(super) fn weakens_gates(milestone: &Milestone, new: &[CheckCommand]) -> bool {
+    milestone.status != MilestoneStatus::Planned
+        && milestone.gate_checks.iter().any(|old| !new.contains(old))
 }
 
 fn invalid(message: impl Into<String>) -> EngineError {
@@ -134,8 +159,13 @@ impl<R: Repository + 'static> Engine<R> {
                     objective: item.objective.clone(),
                     owned_paths: item.owned_paths.clone(),
                     acceptance_criteria: item.acceptance_criteria.clone(),
-                    checks: Vec::new(),
+                    checks: item.checks.clone(),
                 };
+                let checks = item
+                    .checks
+                    .iter()
+                    .map(|argv| self.allowed_check(argv))
+                    .collect::<Result<Vec<_>, _>>()?;
                 self.validate_proposals(task, agent, std::slice::from_ref(&proposal), true)
                     .await?;
                 let owner = self
@@ -158,6 +188,7 @@ impl<R: Repository + 'static> Engine<R> {
                     },
                     objective: item.objective.clone(),
                     criteria: item.acceptance_criteria.clone(),
+                    checks,
                 });
             }
             resolved.push(planned);
@@ -188,8 +219,21 @@ impl<R: Repository + 'static> Engine<R> {
             }
         }
         let mut steps = Vec::new();
+        let mut gates = None;
         for (operation, planned) in args.operations.iter().zip(resolved) {
             let amendment = match operation {
+                AmendOperation::Gates { checks } => {
+                    if gates.is_some() {
+                        return Err(invalid("set the gate checks once per amendment"));
+                    }
+                    gates = Some(
+                        checks
+                            .iter()
+                            .map(|argv| self.allowed_check(argv))
+                            .collect::<Result<Vec<_>, _>>()?,
+                    );
+                    continue;
+                }
                 AmendOperation::Add(_) => Amendment::Add {
                     milestone: milestone.id,
                     item: planned[0].spec.clone(),
@@ -211,7 +255,35 @@ impl<R: Repository + 'static> Engine<R> {
                 .map_err(|error| invalid(error.to_string()))?;
             steps.push((amendment, planned));
         }
-        Ok(ValidAmendment { milestone, steps })
+        Ok(ValidAmendment {
+            milestone,
+            steps,
+            gates,
+        })
+    }
+
+    /// Whether a proposed plan.amend drops or changes a gate check of the
+    /// milestone it changes once that milestone has started. Such an
+    /// amendment needs a person. `None` when it cannot be read.
+    pub(super) async fn amendment_weakens_gates(&self, approval: &Approval) -> Option<bool> {
+        let args = serde_json::from_str::<AmendArguments>(&approval.reason).ok()?;
+        let Some(new) = args
+            .operations
+            .iter()
+            .find_map(|operation| match operation {
+                AmendOperation::Gates { checks } => Some(checks),
+                _ => None,
+            })
+        else {
+            return Some(false);
+        };
+        let new = new
+            .iter()
+            .map(|argv| integrated::check_command(argv))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let milestone = self.current_milestone(approval.task_id).await.ok()??;
+        Some(weakens_gates(&milestone, &new))
     }
 
     /// Apply an approved plan.amend, checked again against the plan as it
@@ -328,6 +400,22 @@ impl<R: Repository + 'static> Engine<R> {
                 }
             }
         }
+        if let Some(gates) = valid.gates {
+            // Read again: the milestone may have moved since validation.
+            let mut milestone = self
+                .repo
+                .milestone(valid.milestone.id)
+                .await?
+                .ok_or(EngineError::TaskNotFound)?;
+            summary.push(format!(
+                "gate checks {} → {}",
+                gate_lines(&milestone.gate_checks),
+                gate_lines(&gates)
+            ));
+            milestone.gate_checks = gates;
+            milestone.updated_at = chrono::Utc::now();
+            self.repo.save_milestone(milestone).await?;
+        }
         self.record(
             Some(root.id),
             CanonicalEventKind::PlanAmended {
@@ -372,6 +460,7 @@ impl<R: Repository + 'static> Engine<R> {
             integration,
             turns: 0,
         });
+        child.checks = item.checks;
         self.repo.save_task(child.clone()).await?;
         for on in item.spec.depends_on {
             self.add_dependency(child.id, on).await?;
@@ -391,7 +480,8 @@ pub(super) fn amend_tool(targets: &[String]) -> ToolDefinition {
         "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
         "owned_paths":{"type":"array","items":{"type":"string"}},
         "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1},
-        "depends_on":{"type":"array","items":{"type":"string"}}
+        "depends_on":{"type":"array","items":{"type":"string"}},
+        "checks":{"type":"array","items":{"type":"array","items":{"type":"string"},"minItems":1}}
     },"required":["target_agent","objective","acceptance_criteria"],"additionalProperties":false});
     let mut add = item.clone();
     add["properties"]["op"] = serde_json::json!({"const":"add"});
@@ -404,7 +494,10 @@ pub(super) fn amend_tool(targets: &[String]) -> ToolDefinition {
         {"type":"object","properties":{"op":{"const":"cancel"},"item":{"type":"string"}},
          "required":["op","item"],"additionalProperties":false},
         {"type":"object","properties":{"op":{"const":"depend"},"item":{"type":"string"},"on":{"type":"string"}},
-         "required":["op","item","on"],"additionalProperties":false}
+         "required":["op","item","on"],"additionalProperties":false},
+        {"type":"object","properties":{"op":{"const":"gates"},
+            "checks":{"type":"array","items":{"type":"array","items":{"type":"string"},"minItems":1}}},
+         "required":["op","checks"],"additionalProperties":false}
     ]});
     ToolDefinition {
         name: "plan.amend".into(),
@@ -414,4 +507,15 @@ pub(super) fn amend_tool(targets: &[String]) -> ToolDefinition {
         },"required":["operations"],"additionalProperties":false})
         .to_string(),
     }
+}
+
+fn gate_lines(checks: &[CheckCommand]) -> String {
+    if checks.is_empty() {
+        return "none".into();
+    }
+    checks
+        .iter()
+        .map(|check| format!("`{}`", integrated::check_line(check)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }

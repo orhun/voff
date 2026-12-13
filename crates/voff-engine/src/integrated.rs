@@ -33,6 +33,22 @@ pub(super) fn check_command(argv: &[String]) -> Result<CheckCommand, EngineError
     })
 }
 
+impl<R: Repository + 'static> Engine<R> {
+    /// A plan's check: a valid argv the project's allow-list permits. The
+    /// allow-list comes from the project, never from the model, so a plan
+    /// cannot make the engine run a command the project did not allow.
+    pub(super) fn allowed_check(&self, argv: &[String]) -> Result<CheckCommand, EngineError> {
+        let check = check_command(argv)?;
+        if !self.project_policy.allows_command(argv) {
+            return Err(invalid(format!(
+                "check `{}` is not on the project's allow-list ({PROJECT_POLICY_PATH} allowed_commands); use a command the project allows",
+                check_line(&check)
+            )));
+        }
+        Ok(check)
+    }
+}
+
 /// A check as one line, for messages and records.
 pub(super) fn check_line(check: &CheckCommand) -> String {
     std::iter::once(check.program.as_str())
@@ -982,7 +998,7 @@ impl<R: Repository + 'static> Engine<R> {
             .chain(plan.proposals.iter().flat_map(|p| &p.checks))
             .chain(&plan.integration.checks)
         {
-            check_command(argv)?;
+            self.allowed_check(argv)?;
         }
         // A plan after a plan is the next milestone: it runs once the
         // milestones before it pass.
@@ -1123,7 +1139,7 @@ impl<R: Repository + 'static> Engine<R> {
         let gate_checks = plan
             .gate_checks
             .iter()
-            .map(|argv| check_command(argv))
+            .map(|argv| self.allowed_check(argv))
             .collect::<Result<Vec<_>, _>>()?;
         let milestone =
             Box::pin(self.plan_milestone(&parent, approval, &plan.shared_contract, gate_checks))
@@ -1140,7 +1156,7 @@ impl<R: Repository + 'static> Engine<R> {
             let checks = proposal
                 .checks
                 .iter()
-                .map(|argv| check_command(argv))
+                .map(|argv| self.allowed_check(argv))
                 .collect::<Result<Vec<_>, _>>()?;
             let owner = self
                 .delegation_target(&proposal.target_agent)
