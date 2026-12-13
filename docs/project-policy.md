@@ -16,9 +16,14 @@ neither read nor change it, and nothing in it comes from a model.
 }
 ```
 
-- **`checks`**: Parse or lint commands. Each runs on every proposed file
-  with one of its extensions, before anyone reviews the patch. `{file}`
-  is replaced by a private copy of the proposed content. A failing check
+- **`checks`**: Commands that judge a patch before anyone reviews it.
+  Each runs on every patch that changes a file with one of its
+  extensions. A check with `{file}` in its arguments judges one file:
+  `{file}` is replaced by a private copy of the proposed content. A check
+  without `{file}` judges the whole project (`cargo check`,
+  `tsc --noEmit`): it runs at the root of a private copy of the agent's
+  working tree with the whole patch set applied. Build caches (`target`,
+  `node_modules`) are linked into the copy, not copied. A failing check
   stops the patch; its output goes back to the agent.
 - **`allowed_commands`**: Build and test commands that run without a
   review. Each entry is an exact argv; a final `"*"` allows any further
@@ -43,17 +48,16 @@ written.
 
 | Found | Checks | Allowed commands |
 |---|---|---|
-| `Cargo.toml` | none | `cargo check *`, `cargo test *` |
-| `tsconfig.json` | `node --check` on `.js`, `.mjs`, `.cjs` | `npx --no-install tsc --noEmit` |
+| `Cargo.toml` | `cargo check --quiet --all-targets` on `.rs` | `cargo check *`, `cargo test *` |
+| `tsconfig.json` | `npx --no-install tsc --noEmit` on `.ts`, `.tsx`, `.mts`, `.cts`; `node --check` on `.js`, `.mjs`, `.cjs` | `npx --no-install tsc --noEmit` |
 | `package.json` | `node --check` on `.js`, `.mjs`, `.cjs` | `npm test` |
 | `pyproject.toml`, `requirements.txt` or `setup.py` | `ruff check` if ruff is configured, else `python3 -m py_compile`, on `.py` | `python3 -m pytest *` |
 
-A check runs on a private copy of one proposed file, before the patch
-is applied. `cargo check` and `tsc --noEmit` judge the whole project,
-so they cannot see a patch that is not applied yet. They are allowed
-commands instead: an agent runs them after its patch is applied,
-without a review. Rust and TypeScript patches therefore go to the Team
-Lead.
+`cargo check` and `tsc --noEmit` judge the whole project, so they run
+in a private copy of the working tree with the patch applied. A Rust or
+TypeScript patch that passes them is approved without the Team Lead; one
+that does not compile never reaches a reviewer. They stay allowed
+commands too, so an agent can run them after its patch.
 
 A check is added only when its program is installed. A missing program
 would fail every patch it covers.

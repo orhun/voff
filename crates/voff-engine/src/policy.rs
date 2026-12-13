@@ -19,14 +19,28 @@ pub const PROJECT_POLICY_PATH: &str = ".voff/policy.json";
 pub const CHECKED_FILE: &str = "{file}";
 const DEFAULT_MAX_PATCH_LINES: usize = 400;
 const CHECK_TIMEOUT_SECONDS: u64 = 60;
+/// A whole-project check compiles or type-checks the project.
+const PROJECT_CHECK_TIMEOUT_SECONDS: u64 = 600;
+/// Left out of a project check's private copy: version control and Voff's
+/// own state.
+const NOT_COPIED: &[&str] = &[".git", ".voff"];
+/// Build caches a project check reuses from the working tree instead of a
+/// copy: they are large, and `tsc` needs the installed packages.
+const SHARED_CACHES: &[&str] = &["target", "node_modules"];
 const CHECK_OUTPUT_CHARS: usize = 4_000;
 
 fn default_max_patch_lines() -> usize {
     DEFAULT_MAX_PATCH_LINES
 }
 
-/// A parse or lint command run on every patched file with one of its
-/// extensions, before any review.
+/// A command run before any review on every patch that changes a file
+/// with one of its extensions.
+///
+/// With `{file}` in its arguments it judges one file: it runs on a private
+/// copy of each proposed file (`node --check {file}`). Without it, it
+/// judges the whole project: it runs at the root of a private copy of the
+/// task's working tree with the whole patch set applied (`cargo check`,
+/// `tsc --noEmit`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchCheck {
@@ -35,6 +49,50 @@ pub struct PatchCheck {
     pub program: String,
     /// Arguments; `{file}` is replaced by the path of the proposed content.
     pub args: Vec<String>,
+}
+
+impl PatchCheck {
+    /// Whether it judges the whole project rather than one file.
+    #[must_use]
+    pub fn whole_project(&self) -> bool {
+        !self.args.iter().any(|arg| arg.contains(CHECKED_FILE))
+    }
+
+    fn covers(&self, path: &Path) -> bool {
+        let extension = path
+            .extension()
+            .map(|extension| extension.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.extensions.contains(&extension)
+    }
+}
+
+/// Copy a working tree for a project check: everything but version
+/// control and Voff's state, with build caches linked, not copied.
+fn copy_working_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_text = name.to_string_lossy();
+        let source = entry.path();
+        let target = to.join(&name);
+        let kind = entry.file_type()?;
+        if NOT_COPIED.contains(&name_text.as_ref()) || kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            if SHARED_CACHES.contains(&name_text.as_ref()) {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&source, &target)?;
+                continue;
+            }
+            std::fs::create_dir_all(&target)?;
+            copy_working_tree(&source, &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(&source, &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// The project's policy file.
@@ -135,13 +193,13 @@ impl ProjectPolicy {
 /// The default policy for the workspace at `root`, from the languages its
 /// files show, or `None` when no known language is found.
 ///
-/// A check runs on a private copy of one proposed file, so only commands
-/// that judge a single file are checks (`node --check`, `ruff check`,
-/// `python3 -m py_compile`). Commands that judge the whole project
-/// (`cargo check`, `tsc --noEmit`) cannot see a patch before it is applied;
-/// they are allow-listed instead, so a worker can run them without a review
-/// after its patch is applied. A check is added only when its program is
-/// on `PATH`: a missing program would fail every patch it covers.
+/// File checks run on a private copy of one proposed file (`node --check`,
+/// `ruff check`, `python3 -m py_compile`); whole-project checks
+/// (`cargo check`, `tsc --noEmit`) run in a private copy of the task's
+/// working tree with the patch applied, so they see the patch before it
+/// is. They are also allow-listed, so a worker can run them after its
+/// patch. A check is added only when its program is on `PATH`: a missing
+/// program would fail every patch it covers.
 #[must_use]
 pub fn default_project_policy(root: &Path) -> Option<ProjectPolicy> {
     default_project_policy_with(root, &program_on_path)
@@ -158,6 +216,13 @@ fn default_project_policy_with(
     let mut found = false;
     if has("Cargo.toml") {
         found = true;
+        if installed("cargo") {
+            policy.checks.push(PatchCheck {
+                extensions: words(&["rs"]),
+                program: "cargo".into(),
+                args: words(&["check", "--quiet", "--all-targets"]),
+            });
+        }
         policy
             .allowed_commands
             .push(words(&["cargo", "check", "*"]));
@@ -165,6 +230,13 @@ fn default_project_policy_with(
     }
     if has("tsconfig.json") {
         found = true;
+        if installed("npx") {
+            policy.checks.push(PatchCheck {
+                extensions: words(&["ts", "tsx", "mts", "cts"]),
+                program: "npx".into(),
+                args: words(&["--no-install", "tsc", "--noEmit"]),
+            });
+        }
         policy
             .allowed_commands
             .push(words(&["npx", "--no-install", "tsc", "--noEmit"]));
@@ -677,7 +749,7 @@ impl<R: Repository + 'static> Engine<R> {
                 .project_policy
                 .checks
                 .iter()
-                .filter(|check| check.extensions.contains(&extension))
+                .filter(|check| !check.whole_project() && check.extensions.contains(&extension))
             {
                 // The proposed content is checked in a private copy; the
                 // workspace is not touched before an approval.
@@ -723,6 +795,71 @@ impl<R: Repository + 'static> Engine<R> {
                         proposal.path.display()
                     )));
                 }
+            }
+        }
+        Box::pin(self.whole_project_checks(workspace, proposals)).await
+    }
+
+    /// Run the whole-project checks that cover the patch set in a private
+    /// copy of the task's working tree with every proposal applied. The
+    /// working tree itself is not touched before an approval.
+    async fn whole_project_checks(
+        &self,
+        workspace: &ScopedWorkspace,
+        proposals: &[PatchProposal],
+    ) -> Result<Option<String>, EngineError> {
+        let checks = self
+            .project_policy
+            .checks
+            .iter()
+            .filter(|check| check.whole_project())
+            .filter(|check| {
+                proposals
+                    .iter()
+                    .any(|proposal| check.covers(&proposal.path))
+            })
+            .collect::<Vec<_>>();
+        if checks.is_empty() {
+            return Ok(None);
+        }
+        let scratch = tempfile::tempdir().map_err(ToolError::Io)?;
+        let copy = scratch.path().canonicalize().map_err(ToolError::Io)?;
+        copy_working_tree(workspace.root(), &copy).map_err(ToolError::Io)?;
+        for proposal in proposals {
+            let path = copy.join(&proposal.path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(ToolError::Io)?;
+            }
+            std::fs::write(&path, &proposal.replacement).map_err(ToolError::Io)?;
+        }
+        let executor = ControlledExecutor::new(&copy)?;
+        let copy_text = copy.to_string_lossy().into_owned();
+        for check in checks {
+            let spec = CommandSpec {
+                program: check.program.clone(),
+                args: check.args.clone(),
+                cwd: copy.clone(),
+                timeout_seconds: PROJECT_CHECK_TIMEOUT_SECONDS,
+                output_limit: 64 * 1024,
+            };
+            let failure = match executor
+                .execute(&spec, ExecutionGrant::project_check())
+                .await
+            {
+                Ok(result) if result.exit_code == Some(0) => None,
+                Ok(result) => Some(format!(
+                    "exited with {:?}:\n{}",
+                    result.exit_code,
+                    bounded(&result.output.replace(&copy_text, "."))
+                )),
+                Err(error) => Some(format!("could not run: {error}")),
+            };
+            if let Some(failure) = failure {
+                return Ok(Some(format!(
+                    "the project check `{} {}` with this patch applied {failure}",
+                    check.program,
+                    check.args.join(" ")
+                )));
             }
         }
         Ok(None)
@@ -921,6 +1058,54 @@ mod tests {
             write_project_policy_if_absent(root.path(), &policy).unwrap();
             assert_eq!(ProjectPolicy::load(root.path()).unwrap(), policy);
         }
+    }
+
+    #[test]
+    fn rust_and_typescript_get_whole_project_checks() {
+        let installed = &["cargo", "npx", "node"];
+        let rust = defaults(&[("Cargo.toml", "[package]")], installed).unwrap();
+        assert_eq!(
+            summary(&rust).0,
+            ["cargo check --quiet --all-targets".to_owned()]
+        );
+        assert!(rust.checks[0].whole_project());
+        assert_eq!(rust.checks[0].extensions, ["rs"]);
+        let typescript = defaults(&[("tsconfig.json", "{}")], installed).unwrap();
+        assert_eq!(
+            summary(&typescript).0,
+            [
+                "npx --no-install tsc --noEmit".to_owned(),
+                "node --check {file}".to_owned()
+            ]
+        );
+        assert!(typescript.checks[0].whole_project());
+        assert!(!typescript.checks[1].whole_project());
+        // Both stay allow-listed for workers to run after a patch.
+        assert!(rust.allows_command(&["cargo".into(), "check".into()]));
+        assert!(typescript.allows_command(&[
+            "npx".into(),
+            "--no-install".into(),
+            "tsc".into(),
+            "--noEmit".into()
+        ]));
+    }
+
+    #[test]
+    fn a_project_check_copy_leaves_out_git_and_links_caches() {
+        let from = project(&[("Cargo.toml", "[package]")]);
+        std::fs::create_dir_all(from.path().join("src")).unwrap();
+        std::fs::write(from.path().join("src/lib.rs"), "").unwrap();
+        for dir in [".git", ".voff", "target"] {
+            std::fs::create_dir_all(from.path().join(dir)).unwrap();
+            std::fs::write(from.path().join(dir).join("x"), "").unwrap();
+        }
+        let to = tempfile::tempdir().unwrap();
+        copy_working_tree(from.path(), to.path()).unwrap();
+        assert!(to.path().join("src/lib.rs").is_file());
+        assert!(!to.path().join(".git").exists());
+        assert!(!to.path().join(".voff").exists());
+        let target = std::fs::symlink_metadata(to.path().join("target")).unwrap();
+        assert!(target.file_type().is_symlink());
     }
 
     #[test]
