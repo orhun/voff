@@ -339,7 +339,7 @@ async fn an_invalid_amendment_is_rejected_with_its_reason() {
         ),
         (
             Arc::new(
-                |c: &Call<'_>| serde_json::json!({"operations":[{"op":"cancel","item":child_id(c, "api")}]}),
+                |c: &Call<'_>| serde_json::json!({"operations":[{"op":"cancel","item":child_id(c, "api"),"reason":"the ui covers it"}]}),
             ),
             "still has live dependents",
         ),

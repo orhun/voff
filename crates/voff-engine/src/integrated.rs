@@ -1730,7 +1730,34 @@ impl<R: Repository + 'static> Engine<R> {
         );
         evidence.sort_by_key(ToString::to_string);
         evidence.dedup();
-        Ok((completion.summary, evidence))
+        let mut summary = completion.summary;
+        // Withdrawing an item does not meet its criteria: the root is
+        // accepted only once completed work carries them, and the items
+        // withdrawn are listed with their reasons.
+        if task.parent.is_none() {
+            let withdrawn = milestones::withdrawn_items(task, &tasks, &self.session_log().await?);
+            if let Some(open) = withdrawn.iter().find(|w| !w.uncovered.is_empty()) {
+                return Err(invalid(format!(
+                    "item {} \"{}\" was withdrawn ({}), and its criteria are not met by completed work: {}. Withdrawing an item does not meet them; add an item that carries them (plan.amend add) and complete it first",
+                    open.item.id,
+                    open.item.objective.lines().next().unwrap_or_default(),
+                    open.reason,
+                    open.uncovered.join("; ")
+                )));
+            }
+            if !withdrawn.is_empty() {
+                summary.push_str("\n\nWithdrawn from the plan:");
+                for w in &withdrawn {
+                    summary.push_str(&format!(
+                        "\n- {}: {} — {}",
+                        w.item.id,
+                        w.item.objective.lines().next().unwrap_or_default(),
+                        w.reason
+                    ));
+                }
+            }
+        }
+        Ok((summary, evidence))
     }
 }
 

@@ -2352,7 +2352,9 @@ fn format_event(kind: &CanonicalEventKind) -> String {
         CanonicalEventKind::DependencyRemoved { task, depends_on } => {
             format!("dependency removed: {task} no longer waits for {depends_on}")
         }
-        CanonicalEventKind::ItemWithdrawn => "removed from the plan".into(),
+        CanonicalEventKind::ItemWithdrawn { reason, .. } => {
+            format!("removed from the plan: {}", truncate_text(reason, 160))
+        }
         CanonicalEventKind::WorktreeMerged { branch, into } => {
             format!("merged {} into {}", sanitize(branch), sanitize(into))
         }

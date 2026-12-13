@@ -429,8 +429,13 @@ pub enum CanonicalEventKind {
         depends_on: TaskId,
     },
     /// A plan amendment removed this item from its milestone: it was
-    /// cancelled or split, and its parent no longer waits for it.
-    ItemWithdrawn,
+    /// cancelled or split, and its parent no longer waits for it. The
+    /// planner gives the reason; a split names the items that replace it.
+    ItemWithdrawn {
+        reason: String,
+        #[serde(default)]
+        replacements: Vec<TaskId>,
+    },
     /// A verified item's branch was merged into its run's integration
     /// branch.
     WorktreeMerged {

@@ -23,8 +23,11 @@ pub(super) enum AmendOperation {
         item: String,
         into: Vec<NewItem>,
     },
+    /// Withdraw a waiting item; the reason is required and is shown when
+    /// the root is accepted.
     Cancel {
         item: String,
+        reason: String,
     },
     Depend {
         item: String,
@@ -65,6 +68,8 @@ pub(super) struct ValidAmendment {
     steps: Vec<(Amendment, Vec<Planned>)>,
     /// New gate checks for the milestone, if the amendment sets them.
     gates: Option<Vec<CheckCommand>>,
+    /// Why each cancelled item is withdrawn.
+    reasons: HashMap<TaskId, String>,
 }
 
 /// Whether `new` gates drop or change any check of a milestone that has
@@ -220,6 +225,7 @@ impl<R: Repository + 'static> Engine<R> {
         }
         let mut steps = Vec::new();
         let mut gates = None;
+        let mut reasons = HashMap::new();
         for (operation, planned) in args.operations.iter().zip(resolved) {
             let amendment = match operation {
                 AmendOperation::Gates { checks } => {
@@ -242,9 +248,24 @@ impl<R: Repository + 'static> Engine<R> {
                     item: item_id(item)?,
                     into: planned.iter().map(|p| p.spec.clone()).collect(),
                 },
-                AmendOperation::Cancel { item } => Amendment::Cancel {
-                    item: item_id(item)?,
-                },
+                AmendOperation::Cancel { item, reason } => {
+                    if reason.trim().is_empty() {
+                        return Err(invalid(format!(
+                            "cancel of {item} needs a reason: say why the plan no longer needs it"
+                        )));
+                    }
+                    let id = item_id(item)?;
+                    if items
+                        .iter()
+                        .any(|t| t.id == id && t.status == TaskStatus::Completed)
+                    {
+                        return Err(invalid(format!(
+                            "item {item} is completed; a completed item cannot be withdrawn"
+                        )));
+                    }
+                    reasons.insert(id, reason.trim().to_owned());
+                    Amendment::Cancel { item: id }
+                }
                 AmendOperation::Depend { item, on } => Amendment::Depend {
                     item: item_id(item)?,
                     on: item_id(on)?,
@@ -259,6 +280,7 @@ impl<R: Repository + 'static> Engine<R> {
             milestone,
             steps,
             gates,
+            reasons,
         })
     }
 
@@ -347,7 +369,7 @@ impl<R: Repository + 'static> Engine<R> {
                         .filter(|d| d.depends_on == item)
                         .map(|d| d.task_id)
                         .collect::<Vec<_>>();
-                    Box::pin(self.withdraw_item(item)).await?;
+                    Box::pin(self.retire_item(item)).await?;
                     for dependency in dependencies
                         .iter()
                         .filter(|d| d.task_id == item || d.depends_on == item)
@@ -381,18 +403,33 @@ impl<R: Repository + 'static> Engine<R> {
                             self.add_dependency(*dependent, *part).await?;
                         }
                     }
-                    summary.push(format!(
-                        "split {item} into {}",
-                        parts
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
+                    let into = parts
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.record(
+                        Some(item),
+                        CanonicalEventKind::ItemWithdrawn {
+                            reason: format!("split into {into}"),
+                            replacements: parts.clone(),
+                        },
+                    )
+                    .await?;
+                    summary.push(format!("split {item} into {into}"));
                 }
                 Amendment::Cancel { item } => {
-                    Box::pin(self.withdraw_item(item)).await?;
-                    summary.push(format!("cancelled {item}"));
+                    let reason = valid.reasons.get(&item).cloned().unwrap_or_default();
+                    Box::pin(self.retire_item(item)).await?;
+                    self.record(
+                        Some(item),
+                        CanonicalEventKind::ItemWithdrawn {
+                            reason: reason.clone(),
+                            replacements: Vec::new(),
+                        },
+                    )
+                    .await?;
+                    summary.push(format!("cancelled {item}: {reason}"));
                 }
                 Amendment::Depend { item, on } => {
                     self.add_dependency(item, on).await?;
@@ -426,14 +463,13 @@ impl<R: Repository + 'static> Engine<R> {
         .await
     }
 
-    /// Cancel a waiting item and record that the plan no longer needs it.
-    /// It has not started, so no turn or approval of its own is open; this
-    /// runs under the approval lock, which `cancel_task` would take again.
-    async fn withdraw_item(&self, item: TaskId) -> Result<(), EngineError> {
+    /// Cancel a waiting item the plan no longer needs; the caller records
+    /// why (`ItemWithdrawn`). It has not started, so no turn or approval of
+    /// its own is open; this runs under the approval lock, which
+    /// `cancel_task` would take again.
+    async fn retire_item(&self, item: TaskId) -> Result<(), EngineError> {
         self.transition(item, TaskStatus::Cancelled).await?;
         self.record(Some(item), CanonicalEventKind::TaskCancelled)
-            .await?;
-        self.record(Some(item), CanonicalEventKind::ItemWithdrawn)
             .await
     }
 
@@ -491,8 +527,8 @@ pub(super) fn amend_tool(targets: &[String]) -> ToolDefinition {
         {"type":"object","properties":{"op":{"const":"split"},"item":{"type":"string"},
             "into":{"type":"array","minItems":2,"items":item}},
          "required":["op","item","into"],"additionalProperties":false},
-        {"type":"object","properties":{"op":{"const":"cancel"},"item":{"type":"string"}},
-         "required":["op","item"],"additionalProperties":false},
+        {"type":"object","properties":{"op":{"const":"cancel"},"item":{"type":"string"},"reason":{"type":"string","minLength":1}},
+         "required":["op","item","reason"],"additionalProperties":false},
         {"type":"object","properties":{"op":{"const":"depend"},"item":{"type":"string"},"on":{"type":"string"}},
          "required":["op","item","on"],"additionalProperties":false},
         {"type":"object","properties":{"op":{"const":"gates"},
