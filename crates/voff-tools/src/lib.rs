@@ -1,6 +1,7 @@
 //! Workspace-scoped, approval-gated tools.
 mod edit;
 mod executor;
+pub mod git;
 pub use edit::{Edit, EditError, MatchKind, apply_edits};
 
 pub use executor::{

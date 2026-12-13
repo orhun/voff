@@ -36,7 +36,7 @@ fn reviews(log: &[(TaskId, String, Kind)], action: &str) -> usize {
 #[tokio::test]
 async fn checked_patches_and_allow_listed_commands_need_no_review() {
     let run = start_in(project_policy, |c| match (&c.kind, c.agent) {
-        (Kind::Work, "Lead") => Some(delegate()),
+        (Kind::Work, "Lead") => Some(delegate_or_accept(c)),
         (Kind::Work, "Api") => Some(worker_after_read(c, true)),
         _ => None,
     })
@@ -174,7 +174,7 @@ async fn a_person_only_action_is_never_approved_automatically() {
 #[tokio::test]
 async fn an_allow_listed_dependency_install_still_needs_a_person() {
     let run = start_in(project_policy, |c| match (&c.kind, c.agent) {
-        (Kind::Work, "Lead") => Some(delegate()),
+        (Kind::Work, "Lead") => Some(delegate_or_accept(c)),
         (Kind::Work, "Api") => Some(calls(&[(
             "process.test",
             serde_json::json!({"program": "npm", "args": ["install", "left-pad"], "purpose": "Install", "verification": false}),

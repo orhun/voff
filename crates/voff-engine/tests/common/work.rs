@@ -56,6 +56,17 @@ pub fn delegate() -> Response {
     )
 }
 
+/// The Lead's turn: delegate the change, then (in the acceptance turn the
+/// root gets once it is done) accept the root on the worker's test
+/// reports.
+pub fn delegate_or_accept(c: &Call<'_>) -> Response {
+    if latest_children(c).is_empty() {
+        delegate()
+    } else {
+        complete(c, &delegated_reports(c))
+    }
+}
+
 pub fn patched(c: &Call<'_>) -> bool {
     own_artifacts(c, "task_checkpoint")
         .iter()

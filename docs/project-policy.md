@@ -16,9 +16,14 @@ neither read nor change it, and nothing in it comes from a model.
 }
 ```
 
-- **`checks`**: Parse or lint commands. Each runs on every proposed file
-  with one of its extensions, before anyone reviews the patch. `{file}`
-  is replaced by a private copy of the proposed content. A failing check
+- **`checks`**: Commands that judge a patch before anyone reviews it.
+  Each runs on every patch that changes a file with one of its
+  extensions. A check with `{file}` in its arguments judges one file:
+  `{file}` is replaced by a private copy of the proposed content. A check
+  without `{file}` judges the whole project (`cargo check`,
+  `tsc --noEmit`): it runs at the root of a private copy of the agent's
+  working tree with the whole patch set applied. Build caches (`target`,
+  `node_modules`) are linked into the copy, not copied. A failing check
   stops the patch; its output goes back to the agent.
 - **`allowed_commands`**: Build and test commands that run without a
   review. Each entry is an exact argv; a final `"*"` allows any further
@@ -28,8 +33,10 @@ neither read nor change it, and nothing in it comes from a model.
 
 Checks run before the approval lock is taken, so a slow check does
 not hold up other agents' approvals. Under the lock Voff only compares
-the checked files with the workspace; if one changed meanwhile, the
-check runs again.
+the checked files and the project's check configuration (`Cargo.toml`,
+`Cargo.lock`, `package.json`, its lockfiles, `tsconfig.json`,
+`pyproject.toml`, `ruff.toml`, `setup.cfg` and the like) with what the
+check saw; if any of them changed meanwhile, the check runs again.
 
 No entry may be a shell. A malformed file stops Voff from starting, so
 it never runs without the checks you wrote.
@@ -43,17 +50,16 @@ written.
 
 | Found | Checks | Allowed commands |
 |---|---|---|
-| `Cargo.toml` | none | `cargo check *`, `cargo test *` |
-| `tsconfig.json` | `node --check` on `.js`, `.mjs`, `.cjs` | `npx --no-install tsc --noEmit` |
+| `Cargo.toml` | `cargo check --quiet --all-targets` on `.rs` | `cargo check *`, `cargo test *` |
+| `tsconfig.json` | `npx --no-install tsc --noEmit` on `.ts`, `.tsx`, `.mts`, `.cts`; `node --check` on `.js`, `.mjs`, `.cjs` | `npx --no-install tsc --noEmit` |
 | `package.json` | `node --check` on `.js`, `.mjs`, `.cjs` | `npm test` |
 | `pyproject.toml`, `requirements.txt` or `setup.py` | `ruff check` if ruff is configured, else `python3 -m py_compile`, on `.py` | `python3 -m pytest *` |
 
-A check runs on a private copy of one proposed file, before the patch
-is applied. `cargo check` and `tsc --noEmit` judge the whole project,
-so they cannot see a patch that is not applied yet. They are allowed
-commands instead: an agent runs them after its patch is applied,
-without a review. Rust and TypeScript patches therefore go to the Team
-Lead.
+`cargo check` and `tsc --noEmit` judge the whole project, so they run
+in a private copy of the working tree with the patch applied. A Rust or
+TypeScript patch that passes them is approved without the Team Lead; one
+that does not compile never reaches a reviewer. They stay allowed
+commands too, so an agent can run them after its patch.
 
 A check is added only when its program is installed. A missing program
 would fail every patch it covers.
@@ -66,15 +72,37 @@ rule wins.
 | Action | Approved by |
 | --- | --- |
 | Writes outside the workspace, secrets, dependency changes, network access, deletion, unreadable or unknown actions | **A person, always** |
+| Setting up a repository, delivering to your branch | **A person, always** |
+| A plan amendment that removes or changes a gate check of a milestone that has started | **A person, always** |
 | Reads, plans and delegation | Automatic |
 | A patch whose **every** file is covered by a check, which it passed | Automatic |
 | A command on `allowed_commands` | Automatic |
+| A root's acceptance of work it delegated entirely, each part already reviewed, checked by Voff against the root's criteria, its milestone gates and the delegated evidence | Automatic |
 | `task.complete`, reviewed with its full diff and evidence | Team Lead |
 | A patch with any file no check covers | Team Lead |
 | A command not on `allowed_commands` | Team Lead |
 
 Person-only rules come before every automatic rule. Allow-listing a
 command or passing a check never lifts them.
+
+### A root is accepted, not assembled
+
+A root is never completed by joining its items' summaries. When its work
+is done, the Team Lead gets an acceptance turn and completes the root
+against the root's own criteria, citing the delegated work's test
+reports. Voff refuses it while any milestone's gate has not passed, and
+its own messages to the Lead are not evidence. When the root's work was
+all delegated, each part was reviewed on its own, so the acceptance is
+not reviewed again by the Lead that wrote it; if the Lead also changed
+files itself, it is.
+
+### Plan checks come from the allow-list
+
+The checks of a plan's items and the gate checks of its milestones must
+each be on `allowed_commands`; a plan or amendment with any other command
+is rejected, so a plan cannot make Voff run a command the project did
+not allow. Once a milestone has started, an amendment may add gate
+checks on its own, but removing or changing one waits for a person.
 
 ### Patches no check covers go to the Team Lead
 

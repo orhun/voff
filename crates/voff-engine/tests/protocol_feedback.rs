@@ -16,7 +16,7 @@ use voff_storage::Repository;
 #[tokio::test]
 async fn exp2_a_read_and_a_patch_in_one_response_complete_without_engine_error() {
     let run = start(|c| match (&c.kind, c.agent) {
-        (Kind::Work, "Lead") => Some(delegate()),
+        (Kind::Work, "Lead") => Some(delegate_or_accept(c)),
         (Kind::Work, "Api") if own_artifacts(c, "file_read").is_empty() => {
             Some(calls(&[read("app.js"), patch_app()]))
         }
@@ -55,7 +55,7 @@ async fn exp2_a_read_and_a_patch_in_one_response_complete_without_engine_error()
 #[tokio::test]
 async fn a_patch_and_its_test_in_one_response_run_in_order() {
     let run = start(|c| match (&c.kind, c.agent) {
-        (Kind::Work, "Lead") => Some(delegate()),
+        (Kind::Work, "Lead") => Some(delegate_or_accept(c)),
         (Kind::Work, "Api") if own_artifacts(c, "file_read").is_empty() => {
             Some(calls(&[read("app.js")]))
         }
@@ -100,7 +100,7 @@ async fn a_patch_and_its_test_in_one_response_run_in_order() {
 #[tokio::test]
 async fn a_denied_action_drops_the_actions_queued_behind_it() {
     let run = start(|c| match (&c.kind, c.agent) {
-        (Kind::Work, "Lead") => Some(delegate()),
+        (Kind::Work, "Lead") => Some(delegate_or_accept(c)),
         (Kind::Work, "Api") if own_artifacts(c, "file_read").is_empty() => {
             Some(calls(&[read("app.js")]))
         }
@@ -146,7 +146,7 @@ async fn a_denied_action_drops_the_actions_queued_behind_it() {
 #[tokio::test]
 async fn a_repeated_read_in_one_response_runs_once_with_feedback() {
     let run = start(|c| match (&c.kind, c.agent) {
-        (Kind::Work, "Lead") => Some(delegate()),
+        (Kind::Work, "Lead") => Some(delegate_or_accept(c)),
         (Kind::Work, "Api") if own_artifacts(c, "file_read").is_empty() => {
             Some(calls(&[read("app.js"), read("app.js")]))
         }
@@ -175,7 +175,7 @@ async fn a_repeated_read_in_one_response_runs_once_with_feedback() {
 #[tokio::test]
 async fn more_than_eight_reads_run_eight_and_explain_the_rest() {
     let run = start(|c| match (&c.kind, c.agent) {
-        (Kind::Work, "Lead") => Some(delegate()),
+        (Kind::Work, "Lead") => Some(delegate_or_accept(c)),
         (Kind::Work, "Api") if own_artifacts(c, "file_read").is_empty() => {
             let mut list = vec![read("app.js")];
             list.extend((0..9).map(|offset| {
@@ -252,7 +252,7 @@ async fn a_queued_patch_outside_ownership_is_still_rejected() {
 #[tokio::test]
 async fn a_patch_escaping_the_workspace_is_still_rejected() {
     let run = start(|c| match (&c.kind, c.agent) {
-        (Kind::Work, "Lead") => Some(delegate()),
+        (Kind::Work, "Lead") => Some(delegate_or_accept(c)),
         (Kind::Work, "Api") => Some(calls(&[(
             "file.patch",
             serde_json::json!({"path": "../escape.js", "replacement": "x"}),
@@ -281,7 +281,7 @@ async fn a_patch_escaping_the_workspace_is_still_rejected() {
 #[tokio::test]
 async fn a_search_replace_edit_changes_the_quoted_text() {
     let run = start(|c| match (&c.kind, c.agent) {
-        (Kind::Work, "Lead") => Some(delegate()),
+        (Kind::Work, "Lead") => Some(delegate_or_accept(c)),
         (Kind::Work, "Api") if !patched(c) => {
             Some(calls(&[edit_app("\"hello\"", "\"hi\""), node_test()]))
         }
@@ -318,7 +318,7 @@ async fn a_search_replace_edit_changes_the_quoted_text() {
 #[tokio::test]
 async fn an_edit_that_matches_nothing_is_explained_and_its_queue_dropped() {
     let run = start(|c| match (&c.kind, c.agent) {
-        (Kind::Work, "Lead") => Some(delegate()),
+        (Kind::Work, "Lead") => Some(delegate_or_accept(c)),
         (Kind::Work, "Api") if !patched(c) && c.nth == 0 => {
             Some(calls(&[edit_app("\"howdy\"", "\"hi\""), node_test()]))
         }
@@ -371,7 +371,7 @@ async fn a_full_replacement_of_a_large_file_asks_for_edits() {
     );
     let changed = large.replace("\"hello\"", "\"hi\"");
     let run = start(move |c| match (&c.kind, c.agent) {
-        (Kind::Work, "Lead") => Some(delegate()),
+        (Kind::Work, "Lead") => Some(delegate_or_accept(c)),
         (Kind::Work, "Api") if !patched(c) && c.nth == 0 => Some(calls(&[(
             "file.patch",
             serde_json::json!({"path": "app.js", "replacement": changed}),

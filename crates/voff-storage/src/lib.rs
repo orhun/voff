@@ -27,9 +27,13 @@ pub trait Repository: Send + Sync {
     async fn task(&self, id: TaskId) -> Result<Option<Task>, RepositoryError>;
     async fn tasks(&self) -> Result<Vec<Task>, RepositoryError>;
     async fn append_event(&self, v: CanonicalEvent) -> Result<(), RepositoryError>;
+    /// The session's log in `seq` order. Every event appended to a session
+    /// gets the next `seq` (from 1), so this is the order the events were
+    /// appended in, whatever their timestamps. Every repository returns
+    /// this same order.
     async fn events(&self, s: SessionId) -> Result<Vec<CanonicalEvent>, RepositoryError>;
-    /// This session's events recorded after `cursor`, in the order they
-    /// were recorded, and the cursor for the next call. Start from 0.
+    /// This session's events with a `seq` above `cursor`, in `seq` order,
+    /// and the cursor for the next call: the last `seq` read. Start from 0.
     /// Events are never removed, so a caller that keeps what it read sees
     /// every event exactly once and reads only the new ones.
     async fn events_after(
@@ -45,10 +49,15 @@ pub trait Repository: Send + Sync {
     async fn save_approval(&self, v: Approval) -> Result<(), RepositoryError>;
     async fn approval(&self, id: ApprovalId) -> Result<Option<Approval>, RepositoryError>;
     async fn approvals(&self, s: SessionId) -> Result<Vec<Approval>, RepositoryError>;
+    /// The approvals of these tasks, through the task index: unlike
+    /// `approvals`, the session's event log is not read to find its tasks.
+    async fn approvals_for_tasks(&self, ids: &[TaskId]) -> Result<Vec<Approval>, RepositoryError>;
     async fn save_artifact(&self, v: Artifact) -> Result<(), RepositoryError>;
     async fn artifacts(&self) -> Result<Vec<Artifact>, RepositoryError>;
     async fn save_dependency(&self, v: TaskDependency) -> Result<(), RepositoryError>;
     async fn dependencies(&self) -> Result<Vec<TaskDependency>, RepositoryError>;
+    /// Drop one dependency edge (a plan amendment moved it elsewhere).
+    async fn remove_dependency(&self, v: TaskDependency) -> Result<(), RepositoryError>;
     /// The tasks with these IDs; a scoped, indexed read instead of every
     /// task of every session.
     async fn tasks_by_ids(&self, ids: &[TaskId]) -> Result<Vec<Task>, RepositoryError> {
@@ -91,6 +100,17 @@ pub trait Repository: Send + Sync {
         to: TaskStatus,
         event: CanonicalEvent,
     ) -> Result<Task, RepositoryError>;
+    async fn save_milestone(&self, v: Milestone) -> Result<(), RepositoryError>;
+    async fn milestone(&self, id: MilestoneId) -> Result<Option<Milestone>, RepositoryError>;
+    /// A root task's milestones, by `order`.
+    async fn milestones(&self, root: TaskId) -> Result<Vec<Milestone>, RepositoryError>;
+    /// Move a milestone to `to` and append `event`, atomically.
+    async fn transition_milestone_with_event(
+        &self,
+        id: MilestoneId,
+        to: MilestoneStatus,
+        event: CanonicalEvent,
+    ) -> Result<Milestone, RepositoryError>;
     /// Append one entry to a task's model session transcript.
     async fn append_transcript(&self, entry: TranscriptEntry) -> Result<(), RepositoryError>;
     /// A task's transcript, in order.
@@ -107,11 +127,19 @@ struct State {
     sessions: HashMap<SessionId, Session>,
     agents: HashMap<AgentId, AgentProfile>,
     tasks: HashMap<TaskId, Task>,
-    events: Vec<CanonicalEvent>,
+    /// Each session's log; an event's `seq` is its index plus one.
+    events: HashMap<SessionId, Vec<CanonicalEvent>>,
     approvals: HashMap<ApprovalId, Approval>,
     artifacts: HashMap<ArtifactId, Artifact>,
     dependencies: Vec<TaskDependency>,
     transcripts: HashMap<TaskId, Vec<TranscriptEntry>>,
+    milestones: HashMap<MilestoneId, Milestone>,
+}
+impl State {
+    /// Append at the end of the event's session log.
+    fn append(&mut self, event: CanonicalEvent) {
+        self.events.entry(event.session_id).or_default().push(event);
+    }
 }
 #[derive(Clone, Default)]
 pub struct InMemoryRepository {
@@ -150,7 +178,7 @@ impl Repository for InMemoryRepository {
         Ok(self.state.read().await.tasks.values().cloned().collect())
     }
     async fn append_event(&self, v: CanonicalEvent) -> Result<(), RepositoryError> {
-        self.state.write().await.events.push(v);
+        self.state.write().await.append(v);
         Ok(())
     }
     async fn events(&self, s: SessionId) -> Result<Vec<CanonicalEvent>, RepositoryError> {
@@ -159,27 +187,21 @@ impl Repository for InMemoryRepository {
             .read()
             .await
             .events
-            .iter()
-            .filter(|e| e.session_id == s)
+            .get(&s)
             .cloned()
-            .collect())
+            .unwrap_or_default())
     }
     async fn events_after(
         &self,
         s: SessionId,
         cursor: u64,
     ) -> Result<(Vec<CanonicalEvent>, u64), RepositoryError> {
-        // The cursor is a position in the log of every session.
+        // The cursor is the newest `seq` read: the count of events read.
         let state = self.state.read().await;
+        let log = state.events.get(&s).map(Vec::as_slice).unwrap_or_default();
         let skip = usize::try_from(cursor).unwrap_or(usize::MAX);
-        let events = state
-            .events
-            .iter()
-            .skip(skip)
-            .filter(|e| e.session_id == s)
-            .cloned()
-            .collect();
-        Ok((events, (state.events.len() as u64).max(cursor)))
+        let events = log.iter().skip(skip).cloned().collect();
+        Ok((events, (log.len() as u64).max(cursor)))
     }
     async fn save_approval(&self, v: Approval) -> Result<(), RepositoryError> {
         self.state.write().await.approvals.insert(v.id, v);
@@ -192,8 +214,9 @@ impl Repository for InMemoryRepository {
         let state = self.state.read().await;
         let task_ids: std::collections::HashSet<_> = state
             .events
-            .iter()
-            .filter(|e| e.session_id == s)
+            .get(&s)
+            .into_iter()
+            .flatten()
             .filter_map(|e| e.task_id)
             .collect();
         Ok(state
@@ -202,6 +225,18 @@ impl Repository for InMemoryRepository {
             .filter(|a| task_ids.contains(&a.task_id))
             .cloned()
             .collect())
+    }
+    async fn approvals_for_tasks(&self, ids: &[TaskId]) -> Result<Vec<Approval>, RepositoryError> {
+        let wanted = ids.iter().collect::<std::collections::HashSet<_>>();
+        let state = self.state.read().await;
+        let mut approvals = state
+            .approvals
+            .values()
+            .filter(|a| wanted.contains(&a.task_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        approvals.sort_by_key(|a| a.created_at);
+        Ok(approvals)
     }
     async fn save_artifact(&self, v: Artifact) -> Result<(), RepositoryError> {
         self.state.write().await.artifacts.insert(v.id, v);
@@ -227,6 +262,10 @@ impl Repository for InMemoryRepository {
     async fn dependencies(&self) -> Result<Vec<TaskDependency>, RepositoryError> {
         Ok(self.state.read().await.dependencies.clone())
     }
+    async fn remove_dependency(&self, v: TaskDependency) -> Result<(), RepositoryError> {
+        self.state.write().await.dependencies.retain(|d| *d != v);
+        Ok(())
+    }
     async fn update_task_status(
         &self,
         id: TaskId,
@@ -247,7 +286,43 @@ impl Repository for InMemoryRepository {
         let task = state.tasks.get_mut(&id).ok_or(RepositoryError::NotFound)?;
         task.transition(to).map_err(invariant)?;
         let result = task.clone();
-        state.events.push(event);
+        state.append(event);
+        Ok(result)
+    }
+    async fn save_milestone(&self, v: Milestone) -> Result<(), RepositoryError> {
+        self.state.write().await.milestones.insert(v.id, v);
+        Ok(())
+    }
+    async fn milestone(&self, id: MilestoneId) -> Result<Option<Milestone>, RepositoryError> {
+        Ok(self.state.read().await.milestones.get(&id).cloned())
+    }
+    async fn milestones(&self, root: TaskId) -> Result<Vec<Milestone>, RepositoryError> {
+        let mut milestones = self
+            .state
+            .read()
+            .await
+            .milestones
+            .values()
+            .filter(|m| m.root == root)
+            .cloned()
+            .collect::<Vec<_>>();
+        milestones.sort_by_key(|m| m.order);
+        Ok(milestones)
+    }
+    async fn transition_milestone_with_event(
+        &self,
+        id: MilestoneId,
+        to: MilestoneStatus,
+        event: CanonicalEvent,
+    ) -> Result<Milestone, RepositoryError> {
+        let mut state = self.state.write().await;
+        let milestone = state
+            .milestones
+            .get_mut(&id)
+            .ok_or(RepositoryError::NotFound)?;
+        milestone.transition(to).map_err(invariant)?;
+        let result = milestone.clone();
+        state.append(event);
         Ok(result)
     }
     async fn append_transcript(&self, entry: TranscriptEntry) -> Result<(), RepositoryError> {
@@ -474,6 +549,7 @@ impl SqliteRepository {
             connection
                 .execute_batch(include_str!("../schema.sql"))
                 .map_err(db)?;
+            migrate_event_seq(connection)?;
             Ok(())
         })
         .await
@@ -506,7 +582,11 @@ fn db(error: rusqlite::Error) -> RepositoryError {
 
 /// Artifacts of a set of tasks, through the task index.
 const EVENTS_AFTER: &str =
-    "SELECT rowid, data FROM events WHERE session_id=?1 AND rowid>?2 ORDER BY rowid";
+    "SELECT seq, data FROM events WHERE session_id=?1 AND seq>?2 ORDER BY seq";
+/// A root task's milestones, through the root index.
+const MILESTONES_OF_ROOT: &str = "SELECT data FROM milestones WHERE root_task=?1";
+/// A session's whole log, in `seq` order.
+const SESSION_EVENTS: &str = "SELECT data FROM events WHERE session_id=?1 ORDER BY seq";
 const ARTIFACTS_FOR_TASKS: &str =
     "SELECT data FROM artifacts WHERE task_id IN (SELECT value FROM json_each(?1)) ORDER BY rowid";
 /// Approvals of a set of tasks, through the task index.
@@ -608,9 +688,7 @@ impl Repository for SqliteRepository {
     async fn approvals(&self, session: SessionId) -> Result<Vec<Approval>, RepositoryError> {
         self.call(move |connection| {
             let task_ids = {
-                let mut events = connection
-                    .prepare("SELECT data FROM events WHERE session_id=?1")
-                    .map_err(db)?;
+                let mut events = connection.prepare(SESSION_EVENTS).map_err(db)?;
                 events
                     .query_map([session.to_string()], |row| row.get::<_, String>(0))
                     .map_err(db)?
@@ -630,6 +708,19 @@ impl Repository for SqliteRepository {
             .map_err(|error| RepositoryError::Invariant(error.to_string()))?;
             let mut approvals = connection.prepare(APPROVALS_FOR_TASKS).map_err(db)?;
             approvals
+                .query_map([ids], |row| row.get::<_, String>(0))
+                .map_err(db)?
+                .map(|value| Self::decode(value.map_err(db)?))
+                .collect()
+        })
+        .await
+    }
+
+    async fn approvals_for_tasks(&self, ids: &[TaskId]) -> Result<Vec<Approval>, RepositoryError> {
+        let ids = id_list(ids)?;
+        self.call(move |connection| {
+            let mut query = connection.prepare(APPROVALS_FOR_TASKS).map_err(db)?;
+            query
                 .query_map([ids], |row| row.get::<_, String>(0))
                 .map_err(db)?
                 .map(|value| Self::decode(value.map_err(db)?))
@@ -694,6 +785,21 @@ impl Repository for SqliteRepository {
                 .map_err(db)?
                 .map(|value| Self::decode(value.map_err(db)?))
                 .collect()
+        })
+        .await
+    }
+
+    async fn remove_dependency(&self, value: TaskDependency) -> Result<(), RepositoryError> {
+        let task_id = value.task_id.to_string();
+        let depends_on = value.depends_on.to_string();
+        self.call(move |connection| {
+            connection
+                .execute(
+                    "DELETE FROM task_dependencies WHERE task_id=?1 AND depends_on=?2",
+                    rusqlite::params![task_id, depends_on],
+                )
+                .map_err(db)?;
+            Ok(())
         })
         .await
     }
@@ -845,9 +951,7 @@ impl Repository for SqliteRepository {
 
     async fn events(&self, session: SessionId) -> Result<Vec<CanonicalEvent>, RepositoryError> {
         self.call(move |connection| {
-            let mut query = connection
-                .prepare("SELECT data FROM events WHERE session_id=?1 ORDER BY created_at,rowid")
-                .map_err(db)?;
+            let mut query = connection.prepare(SESSION_EVENTS).map_err(db)?;
             query
                 .query_map([session.to_string()], |row| row.get::<_, String>(0))
                 .map_err(db)?
@@ -862,8 +966,8 @@ impl Repository for SqliteRepository {
         session: SessionId,
         cursor: u64,
     ) -> Result<(Vec<CanonicalEvent>, u64), RepositoryError> {
-        // The cursor is the newest rowid read; events are never deleted, so
-        // rowids only grow.
+        // The cursor is the newest `seq` read; events are never deleted, so
+        // a session's `seq` only grows.
         self.call(move |connection| {
             let mut query = connection.prepare(EVENTS_AFTER).map_err(db)?;
             let after = i64::try_from(cursor).unwrap_or(i64::MAX);
@@ -876,8 +980,8 @@ impl Repository for SqliteRepository {
                 .map_err(db)?;
             let mut next = cursor;
             let mut events = Vec::with_capacity(rows.len());
-            for (rowid, data) in rows {
-                next = next.max(u64::try_from(rowid).unwrap_or(0));
+            for (seq, data) in rows {
+                next = next.max(u64::try_from(seq).unwrap_or(0));
                 events.push(Self::decode(data)?);
             }
             Ok((events, next))
@@ -925,6 +1029,85 @@ impl Repository for SqliteRepository {
             insert_event(&transaction, &event)?;
             transaction.commit().map_err(db)?;
             Ok(task)
+        })
+        .await
+    }
+
+    async fn save_milestone(&self, value: Milestone) -> Result<(), RepositoryError> {
+        let id = value.id.to_string();
+        let root = value.root.to_string();
+        let data = Self::encode(&value)?;
+        self.call(move |connection| {
+            connection
+                .execute(
+                    "INSERT OR REPLACE INTO milestones(id,root_task,data) VALUES(?1,?2,?3)",
+                    rusqlite::params![id, root, data],
+                )
+                .map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn milestone(&self, id: MilestoneId) -> Result<Option<Milestone>, RepositoryError> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT data FROM milestones WHERE id=?1",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db)?
+                .map(Self::decode)
+                .transpose()
+        })
+        .await
+    }
+
+    async fn milestones(&self, root: TaskId) -> Result<Vec<Milestone>, RepositoryError> {
+        let mut milestones: Vec<Milestone> = self
+            .call(move |connection| {
+                let mut query = connection.prepare(MILESTONES_OF_ROOT).map_err(db)?;
+                query
+                    .query_map([root.to_string()], |row| row.get::<_, String>(0))
+                    .map_err(db)?
+                    .map(|value| Self::decode(value.map_err(db)?))
+                    .collect()
+            })
+            .await?;
+        milestones.sort_by_key(|m| m.order);
+        Ok(milestones)
+    }
+
+    async fn transition_milestone_with_event(
+        &self,
+        id: MilestoneId,
+        to: MilestoneStatus,
+        event: CanonicalEvent,
+    ) -> Result<Milestone, RepositoryError> {
+        self.call(move |connection| {
+            let transaction = connection.transaction().map_err(db)?;
+            let data: String = transaction
+                .query_row(
+                    "SELECT data FROM milestones WHERE id=?1",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db)?
+                .ok_or(RepositoryError::NotFound)?;
+            let mut milestone: Milestone = Self::decode(data)?;
+            milestone.transition(to).map_err(invariant)?;
+            transaction
+                .execute(
+                    "UPDATE milestones SET data=?2 WHERE id=?1",
+                    rusqlite::params![id.to_string(), Self::encode(&milestone)?],
+                )
+                .map_err(db)?;
+            insert_event(&transaction, &event)?;
+            transaction.commit().map_err(db)?;
+            Ok(milestone)
         })
         .await
     }
@@ -1004,9 +1187,38 @@ fn load_task(transaction: &rusqlite::Transaction<'_>, id: TaskId) -> Result<Task
         .transpose()?
         .ok_or(RepositoryError::NotFound)
 }
+/// Give every event of a database created before `seq` existed its place
+/// in the session log: the order those databases read events in, by time,
+/// then by insertion. Runs once; afterwards `seq` is set on insert.
+fn migrate_event_seq(connection: &rusqlite::Connection) -> Result<(), RepositoryError> {
+    let has_seq = connection
+        .prepare("SELECT 1 FROM pragma_table_info('events') WHERE name='seq'")
+        .map_err(db)?
+        .exists([])
+        .map_err(db)?;
+    if !has_seq {
+        connection
+            .execute_batch("ALTER TABLE events ADD COLUMN seq INTEGER;")
+            .map_err(db)?;
+    }
+    connection
+        .execute_batch(
+            "UPDATE events SET seq = ranked.n FROM (
+                SELECT rowid AS r, ROW_NUMBER() OVER (
+                    PARTITION BY session_id ORDER BY created_at, rowid
+                ) AS n FROM events
+             ) AS ranked WHERE events.rowid = ranked.r AND events.seq IS NULL;
+             DROP INDEX IF EXISTS events_session;
+             CREATE UNIQUE INDEX IF NOT EXISTS events_session_seq ON events(session_id, seq);",
+        )
+        .map_err(db)
+}
+
+/// Append an event at the end of its session's log.
 fn insert_event(tx: &rusqlite::Transaction<'_>, v: &CanonicalEvent) -> Result<(), RepositoryError> {
     tx.execute(
-        "INSERT INTO events(id,session_id,created_at,data) VALUES(?1,?2,?3,?4)",
+        "INSERT INTO events(id,session_id,created_at,data,seq) VALUES(?1,?2,?3,?4,
+            (SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session_id=?2))",
         rusqlite::params![
             v.id.to_string(),
             v.session_id.to_string(),
@@ -1048,6 +1260,249 @@ mod tests {
         scoped_contract(&InMemoryRepository::default()).await;
         scoped_contract(&SqliteRepository::open_in_memory().await.unwrap()).await;
     }
+    #[tokio::test]
+    async fn both_repositories_return_the_log_in_seq_order() {
+        let memory = seq_order_contract(&InMemoryRepository::default()).await;
+        let sqlite = seq_order_contract(&SqliteRepository::open_in_memory().await.unwrap()).await;
+        assert_eq!(memory, sqlite);
+    }
+    /// Events come back in the order they were appended: equal timestamps
+    /// and timestamps that go backwards do not reorder them.
+    async fn seq_order_contract<R: Repository>(r: &R) -> Vec<String> {
+        let session = SessionId::new();
+        let other = SessionId::new();
+        let now = chrono::Utc::now();
+        let earlier = now - chrono::Duration::seconds(60);
+        let appended = [
+            (session, "a", now),
+            (session, "b", now),
+            (other, "x", earlier),
+            (session, "c", earlier),
+            (session, "d", now),
+            (session, "e", now),
+        ];
+        for (session_id, text, created_at) in appended {
+            let event = CanonicalEvent {
+                id: EventId::new(),
+                session_id,
+                task_id: None,
+                created_at,
+                kind: CanonicalEventKind::TextDelta(text.into()),
+            };
+            r.append_event(event).await.unwrap();
+        }
+        let text = |events: Vec<CanonicalEvent>| {
+            events
+                .into_iter()
+                .map(|event| match event.kind {
+                    CanonicalEventKind::TextDelta(text) => text,
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let log = text(r.events(session).await.unwrap());
+        assert_eq!(log, ["a", "b", "c", "d", "e"]);
+        // `seq` counts from 1 within the session: after the third event
+        // come exactly the fourth and fifth.
+        let (tail, cursor) = r.events_after(session, 3).await.unwrap();
+        assert_eq!(text(tail), ["d", "e"]);
+        assert_eq!(cursor, 5);
+        assert_eq!(text(r.events(other).await.unwrap()), ["x"]);
+        log
+    }
+
+    /// A database from before `seq` keeps the order it read events in
+    /// (by time, then insertion), and new events follow the old ones.
+    #[tokio::test]
+    async fn an_old_event_table_gets_seq_in_its_old_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.sqlite");
+        let session = SessionId::new();
+        let now = chrono::Utc::now();
+        {
+            let old = rusqlite::Connection::open(&path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE events (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                 created_at TEXT NOT NULL, data TEXT NOT NULL);
+                 CREATE INDEX events_session ON events(session_id, created_at);",
+            )
+            .unwrap();
+            for (text, created_at) in [
+                ("second", now),
+                ("first", now - chrono::Duration::seconds(5)),
+                ("third", now),
+            ] {
+                let event = CanonicalEvent {
+                    id: EventId::new(),
+                    session_id: session,
+                    task_id: None,
+                    created_at,
+                    kind: CanonicalEventKind::TextDelta(text.into()),
+                };
+                old.execute(
+                    "INSERT INTO events(id,session_id,created_at,data) VALUES(?1,?2,?3,?4)",
+                    rusqlite::params![
+                        event.id.to_string(),
+                        session.to_string(),
+                        created_at.to_rfc3339(),
+                        serde_json::to_string(&event).unwrap()
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let r = SqliteRepository::open(&path).await.unwrap();
+        r.append_event(CanonicalEvent {
+            id: EventId::new(),
+            session_id: session,
+            task_id: None,
+            created_at: now - chrono::Duration::seconds(60),
+            kind: CanonicalEventKind::TextDelta("fourth".into()),
+        })
+        .await
+        .unwrap();
+        let log = r
+            .events(session)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| match event.kind {
+                CanonicalEventKind::TextDelta(text) => text,
+                other => format!("{other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(log, ["first", "second", "third", "fourth"]);
+        assert_eq!(r.events_after(session, 2).await.unwrap().1, 4);
+    }
+
+    #[tokio::test]
+    async fn a_removed_dependency_is_gone() {
+        for r in [
+            Box::new(InMemoryRepository::default()) as Box<dyn Repository>,
+            Box::new(SqliteRepository::open_in_memory().await.unwrap()),
+        ] {
+            let (a, b, c) = (TaskId::new(), TaskId::new(), TaskId::new());
+            for (task_id, depends_on) in [(a, b), (a, c)] {
+                r.save_dependency(TaskDependency {
+                    task_id,
+                    depends_on,
+                })
+                .await
+                .unwrap();
+            }
+            r.remove_dependency(TaskDependency {
+                task_id: a,
+                depends_on: b,
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                r.dependencies_for_tasks(&[a]).await.unwrap(),
+                [TaskDependency {
+                    task_id: a,
+                    depends_on: c
+                }]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn milestones_are_kept_per_root_in_order() {
+        milestone_contract(&InMemoryRepository::default()).await;
+        milestone_contract(&SqliteRepository::open_in_memory().await.unwrap()).await;
+    }
+    async fn milestone_contract<R: Repository>(r: &R) {
+        let (root, other) = (TaskId::new(), TaskId::new());
+        let session = SessionId::new();
+        let gate = vec![CheckCommand {
+            program: "cargo".into(),
+            args: vec!["test".into()],
+        }];
+        for (root, order) in [(root, 2), (other, 1), (root, 1)] {
+            r.save_milestone(Milestone::new(
+                root,
+                order,
+                format!("m{order}"),
+                gate.clone(),
+            ))
+            .await
+            .unwrap();
+        }
+        let milestones = r.milestones(root).await.unwrap();
+        assert_eq!(
+            milestones.iter().map(|m| m.order).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(milestones[0].gate_checks, gate);
+        let first = milestones[0].id;
+        let event = |to| CanonicalEvent {
+            id: EventId::new(),
+            session_id: session,
+            task_id: Some(root),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::MilestoneTransition {
+                milestone: first,
+                from: MilestoneStatus::Planned,
+                to,
+            },
+        };
+        let active = r
+            .transition_milestone_with_event(
+                first,
+                MilestoneStatus::Active,
+                event(MilestoneStatus::Active),
+            )
+            .await
+            .unwrap();
+        assert_eq!(active.status, MilestoneStatus::Active);
+        assert_eq!(
+            r.milestone(first).await.unwrap().unwrap().status,
+            MilestoneStatus::Active
+        );
+        // An invalid transition changes nothing and records nothing.
+        assert!(
+            r.transition_milestone_with_event(
+                first,
+                MilestoneStatus::Passed,
+                event(MilestoneStatus::Passed)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            r.milestone(first).await.unwrap().unwrap().status,
+            MilestoneStatus::Active
+        );
+        assert_eq!(r.events(session).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn approvals_for_tasks_returns_only_those_tasks() {
+        approvals_for_tasks_contract(&InMemoryRepository::default()).await;
+        approvals_for_tasks_contract(&SqliteRepository::open_in_memory().await.unwrap()).await;
+    }
+    async fn approvals_for_tasks_contract<R: Repository>(r: &R) {
+        let (mine, other) = (TaskId::new(), TaskId::new());
+        for task_id in [mine, other, mine] {
+            r.save_approval(Approval {
+                id: ApprovalId::new(),
+                task_id,
+                tool_call_id: ToolCallId::new(),
+                action: "file.patch".into(),
+                working_directory: ".".into(),
+                reason: String::new(),
+                decision: ApprovalDecision::Pending,
+                created_at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+        }
+        let found = r.approvals_for_tasks(&[mine]).await.unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|a| a.task_id == mine));
+        assert!(r.approvals_for_tasks(&[]).await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn events_after_returns_only_new_events_of_the_session() {
         events_after_contract(&InMemoryRepository::default()).await;
@@ -1132,7 +1587,8 @@ mod tests {
             APPROVALS_FOR_TASKS.to_owned(),
             "SELECT data FROM tasks WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY rowid".to_owned(),
             "SELECT data FROM task_dependencies WHERE task_id IN (SELECT value FROM json_each(?1)) ORDER BY rowid".to_owned(),
-            "SELECT data FROM events WHERE session_id=?1 ORDER BY created_at,rowid".to_owned(),
+            SESSION_EVENTS.to_owned(),
+            MILESTONES_OF_ROOT.to_owned(),
             EVENTS_AFTER.replace("?2", "0"),
         ] {
             let plan = r
@@ -1147,7 +1603,14 @@ mod tests {
                 .await
                 .unwrap();
             let plan = plan.join(" | ");
-            let table = ["artifacts", "approvals", "tasks", "task_dependencies", "events"]
+            let table = [
+                "artifacts",
+                "approvals",
+                "tasks",
+                "task_dependencies",
+                "events",
+                "milestones",
+            ]
                 .into_iter()
                 .find(|table| plan.contains(&format!("SEARCH {table} ")))
                 .unwrap_or_else(|| panic!("no indexed search: {plan}"));
@@ -1299,6 +1762,7 @@ mod tests {
                 "composer_history",
                 "credentials",
                 "events",
+                "milestones",
                 "sessions",
                 "task_dependencies",
                 "tasks",

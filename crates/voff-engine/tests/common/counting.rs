@@ -10,6 +10,9 @@ pub struct Reads {
     rows: AtomicU64,
     /// Rows returned by incremental event reads, a part of `rows`.
     events_after_rows: AtomicU64,
+    /// Reads of a session's whole event log, including the one a
+    /// repository makes to find a session's approvals.
+    full_log_reads: AtomicU64,
 }
 
 impl Reads {
@@ -21,6 +24,9 @@ impl Reads {
     }
     pub fn events_after_rows(&self) -> u64 {
         self.events_after_rows.load(Ordering::SeqCst)
+    }
+    pub fn full_log_reads(&self) -> u64 {
+        self.full_log_reads.load(Ordering::SeqCst)
     }
     fn one<T>(&self, value: &Option<T>) {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -95,6 +101,7 @@ impl<R: Repository> Repository for Counting<R> {
         self.inner.append_event(v).await
     }
     async fn events(&self, s: SessionId) -> Result<Vec<CanonicalEvent>, RepositoryError> {
+        self.reads.full_log_reads.fetch_add(1, Ordering::SeqCst);
         read_many!(self, self.inner.events(s).await)
     }
     async fn events_after(
@@ -116,7 +123,12 @@ impl<R: Repository> Repository for Counting<R> {
         read_one!(self, self.inner.approval(id).await)
     }
     async fn approvals(&self, s: SessionId) -> Result<Vec<Approval>, RepositoryError> {
+        // Repositories find a session's approvals through its whole log.
+        self.reads.full_log_reads.fetch_add(1, Ordering::SeqCst);
         read_many!(self, self.inner.approvals(s).await)
+    }
+    async fn approvals_for_tasks(&self, ids: &[TaskId]) -> Result<Vec<Approval>, RepositoryError> {
+        read_many!(self, self.inner.approvals_for_tasks(ids).await)
     }
     async fn save_artifact(&self, v: Artifact) -> Result<(), RepositoryError> {
         self.inner.save_artifact(v).await
@@ -141,6 +153,28 @@ impl<R: Repository> Repository for Counting<R> {
         ids: &[TaskId],
     ) -> Result<Vec<TaskDependency>, RepositoryError> {
         read_many!(self, self.inner.dependencies_for_tasks(ids).await)
+    }
+    async fn save_milestone(&self, v: Milestone) -> Result<(), RepositoryError> {
+        self.inner.save_milestone(v).await
+    }
+    async fn milestone(&self, id: MilestoneId) -> Result<Option<Milestone>, RepositoryError> {
+        read_one!(self, self.inner.milestone(id).await)
+    }
+    async fn milestones(&self, root: TaskId) -> Result<Vec<Milestone>, RepositoryError> {
+        read_many!(self, self.inner.milestones(root).await)
+    }
+    async fn transition_milestone_with_event(
+        &self,
+        id: MilestoneId,
+        to: MilestoneStatus,
+        event: CanonicalEvent,
+    ) -> Result<Milestone, RepositoryError> {
+        self.inner
+            .transition_milestone_with_event(id, to, event)
+            .await
+    }
+    async fn remove_dependency(&self, v: TaskDependency) -> Result<(), RepositoryError> {
+        self.inner.remove_dependency(v).await
     }
     async fn update_task_status(
         &self,

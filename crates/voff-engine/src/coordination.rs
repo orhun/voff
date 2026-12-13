@@ -330,7 +330,7 @@ impl<R: Repository + 'static> Engine<R> {
             .into_iter()
             .filter(|task| session_tasks.contains(&task.id))
             .collect::<Vec<_>>();
-        let events = self.repo.events(self.session).await?;
+        let events = self.session_log().await?;
         for parent in &tasks {
             let Some(child) = child_completed_since_decision(parent, &tasks, &events) else {
                 continue;
@@ -385,7 +385,7 @@ impl<R: Repository + 'static> Engine<R> {
         approval: &Approval,
         rule: &str,
     ) -> Result<(), EngineError> {
-        let events = self.repo.events(self.session).await?;
+        let events = self.session_log().await?;
         let announced = events
             .iter()
             .rev()
@@ -414,7 +414,7 @@ impl<R: Repository + 'static> Engine<R> {
         }
         let _guard = self.coordinator_lock.lock().await;
         let _lead = self.team_lead.ok_or(EngineError::TeamLeadRequired)?;
-        let mut approvals = self.repo.approvals(self.session).await?;
+        let mut approvals = self.session_approvals().await?;
         approvals.sort_by_key(|approval| approval.created_at);
         let mut review_jobs = Vec::new();
         let mut verdicts = Vec::new();
@@ -467,7 +467,7 @@ impl<R: Repository + 'static> Engine<R> {
             // The rule table decides who approves. A person's approval is
             // never replaced: such an action waits, announced once, and no
             // automatic step below can reach it.
-            let (route, rule) = self.approval_route(&approval);
+            let (route, rule) = self.approval_route(&approval).await;
             if route == policy::Route::Person {
                 Box::pin(self.announce_person_approval(&task, &approval, rule)).await?;
                 continue;
@@ -496,7 +496,7 @@ impl<R: Repository + 'static> Engine<R> {
                 ));
                 continue;
             }
-            let events = self.repo.events(self.session).await?;
+            let events = self.session_log().await?;
             let last_review = events
                 .iter()
                 .filter(|event| match event.kind {
@@ -623,7 +623,8 @@ impl<R: Repository + 'static> Engine<R> {
                 .task(task.id)
                 .await?
                 .is_some_and(|t| t.status == TaskStatus::WaitingApproval)
-                && !(verdict.approve && self.approval_route(&approval).0 == policy::Route::Person)
+                && !(verdict.approve
+                    && self.approval_route(&approval).await.0 == policy::Route::Person)
             {
                 self.decide_approval(
                     approval.id,
@@ -677,7 +678,7 @@ impl<R: Repository + 'static> Engine<R> {
             }
         }
 
-        let events = self.repo.events(self.session).await?;
+        let events = self.session_log().await?;
         let tasks = self.session_tasks().await?;
         for task in tasks
             .iter()
@@ -821,11 +822,9 @@ impl<R: Repository + 'static> Engine<R> {
                 evidence.push_str(&child_states.join("\n"));
             }
             let recovery_history = self
-                .repo
-                .events(self.session)
+                .task_events(task.id)
                 .await?
                 .into_iter()
-                .filter(|event| event.task_id == Some(task.id))
                 .filter_map(|event| match event.kind {
                     CanonicalEventKind::WorkRecoveryRequested { reason } => {
                         Some(format!("Recovery requested: {reason}"))
@@ -863,8 +862,7 @@ impl<R: Repository + 'static> Engine<R> {
                     .map(|agent| format!("{} [{}]", agent.name, agent.tools.join(", ")))
                     .collect::<Vec<_>>();
                 let approvals = self
-                    .repo
-                    .approvals(self.session)
+                    .session_approvals()
                     .await?
                     .into_iter()
                     .filter(|approval| approval.task_id == task.id)
@@ -1014,7 +1012,7 @@ impl<R: Repository + 'static> Engine<R> {
         if current.status != TaskStatus::Blocked || approval.action != "task.complete" {
             return Ok(());
         }
-        let events = self.repo.events(self.session).await?;
+        let events = self.session_log().await?;
         if Box::pin(self.exhaust_spent_budgets(&current, &events)).await? {
             return Ok(());
         }
@@ -1030,7 +1028,7 @@ impl<R: Repository + 'static> Engine<R> {
             ),
         })
         .await?;
-        let attempt = next_work_retry_attempt(&self.repo.events(self.session).await?, task.id);
+        let attempt = next_work_retry_attempt(&self.session_log().await?, task.id);
         self.record(
             Some(task.id),
             CanonicalEventKind::WorkRetrying {
@@ -1041,12 +1039,12 @@ impl<R: Repository + 'static> Engine<R> {
         .await?;
         self.transition(task.id, TaskStatus::Ready).await?;
         self.events
-            .send(EngineEvent::TaskUpdated(
+            .send(EngineEvent::TaskUpdated(Box::new(
                 self.repo
                     .task(task.id)
                     .await?
                     .ok_or(EngineError::TaskNotFound)?,
-            ))
+            )))
             .await
             .map_err(|_| EngineError::ChannelClosed)?;
         Ok(())
@@ -1060,7 +1058,7 @@ impl<R: Repository + 'static> Engine<R> {
         owned_paths: Option<Vec<PathBuf>>,
     ) -> Result<(), EngineError> {
         let _approval_guard = self.approval_lock.lock().await;
-        if self.repo.events(self.session).await?.iter().any(|event| {
+        if self.session_log().await?.iter().any(|event| {
             event.task_id == Some(task.id)
                 && matches!(event.kind, CanonicalEventKind::TaskCancelled)
         }) {
@@ -1072,7 +1070,7 @@ impl<R: Repository + 'static> Engine<R> {
         if !matches!(current.status, TaskStatus::Blocked | TaskStatus::Failed) {
             return Ok(());
         }
-        let events = self.repo.events(self.session).await?;
+        let events = self.session_log().await?;
         let attempt = next_work_retry_attempt(&events, task.id);
         let old_owner = current.owner;
         if let Some(new_owner) = new_owner {
@@ -1158,9 +1156,9 @@ impl<R: Repository + 'static> Engine<R> {
         approval: &Approval,
     ) -> Result<bool, EngineError> {
         let tasks = self.session_tasks().await?;
-        let approvals = self.repo.approvals(self.session).await?;
+        let approvals = self.session_approvals().await?;
         let artifacts = self.session_artifacts().await?;
-        let events = self.repo.events(self.session).await?;
+        let events = self.session_log().await?;
         fn arguments(json: &str) -> Result<serde_json::Value, serde_json::Error> {
             let mut value: serde_json::Value = serde_json::from_str(json)?;
             if let Some(object) = value.as_object_mut() {
