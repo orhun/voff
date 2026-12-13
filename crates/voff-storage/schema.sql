@@ -17,7 +17,10 @@ CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    data TEXT NOT NULL
+    data TEXT NOT NULL,
+    -- Position in the session's log, from 1. The one order every reader
+    -- uses; added by migration to databases created before it existed.
+    seq INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS approvals (
@@ -65,6 +68,5 @@ CREATE TABLE IF NOT EXISTS transcripts (
     PRIMARY KEY (task_id, seq)
 );
 
-CREATE INDEX IF NOT EXISTS events_session ON events(session_id, created_at);
 CREATE INDEX IF NOT EXISTS approvals_task ON approvals(task_id);
 CREATE INDEX IF NOT EXISTS artifacts_task ON artifacts(task_id);
