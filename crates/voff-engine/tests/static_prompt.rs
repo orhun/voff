@@ -23,7 +23,7 @@ fn static_text(request: &CanonicalRequest) -> String {
 
 async fn finished_run() -> Run {
     let run = start(|c| match (&c.kind, c.agent) {
-        (Kind::Work, "Lead") => Some(delegate()),
+        (Kind::Work, "Lead") => Some(delegate_or_accept(c)),
         (Kind::Work, "Api") => Some(worker_after_read(c, true)),
         _ => None,
     })

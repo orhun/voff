@@ -77,12 +77,24 @@ rule wins.
 | Reads, plans and delegation | Automatic |
 | A patch whose **every** file is covered by a check, which it passed | Automatic |
 | A command on `allowed_commands` | Automatic |
+| A root's acceptance of work it delegated entirely, each part already reviewed, checked by Voff against the root's criteria, its milestone gates and the delegated evidence | Automatic |
 | `task.complete`, reviewed with its full diff and evidence | Team Lead |
 | A patch with any file no check covers | Team Lead |
 | A command not on `allowed_commands` | Team Lead |
 
 Person-only rules come before every automatic rule. Allow-listing a
 command or passing a check never lifts them.
+
+### A root is accepted, not assembled
+
+A root is never completed by joining its items' summaries. When its work
+is done, the Team Lead gets an acceptance turn and completes the root
+against the root's own criteria, citing the delegated work's test
+reports. Voff refuses it while any milestone's gate has not passed, and
+its own messages to the Lead are not evidence. When the root's work was
+all delegated, each part was reviewed on its own, so the acceptance is
+not reviewed again by the Lead that wrote it; if the Lead also changed
+files itself, it is.
 
 ### Plan checks come from the allow-list
 

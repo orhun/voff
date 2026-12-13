@@ -360,9 +360,10 @@ async fn related_outputs_are_integrated_and_tested_before_parent_completion() {
                 ))
     );
     let requests = provider.requests.lock().await;
-    // The plan, the Planner turn after the milestone (the root no longer
-    // finishes from its children's summaries), and the review of the
-    // root's completion. The plan itself is never reviewed by its author.
+    // The plan and the Planner turn after the milestone (the root no
+    // longer finishes from its children's summaries). Neither the plan nor
+    // the root's acceptance of its delegated work is reviewed by its own
+    // author: Voff checks the acceptance against the criteria and gates.
     let root_requests = requests
         .iter()
         .filter(|r| r.task_id == root.id)
@@ -370,7 +371,7 @@ async fn related_outputs_are_integrated_and_tested_before_parent_completion() {
         .collect::<Vec<_>>();
     assert_eq!(
         root_requests,
-        [false, false, true],
+        [false, false],
         "Lead does not self-review delegation"
     );
     assert!(

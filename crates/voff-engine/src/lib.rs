@@ -3236,9 +3236,12 @@ impl<R: Repository + 'static> Engine<R> {
                 .iter()
                 .all(|child| child.status == TaskStatus::Completed)
             {
-                // A planned root is never completed from its items'
-                // summaries: the Planner decides what comes next.
-                if parent.parent.is_none() && !self.repo.milestones(parent.id).await?.is_empty() {
+                // A root of verified work is never completed from its
+                // items' summaries: the Planner decides what comes next,
+                // or accepts it against its own criteria. (A root outside
+                // the verified workflow has no task.complete to accept
+                // with, and still finishes from its results.)
+                if parent.parent.is_none() && parent.work.is_some() {
                     Box::pin(self.planner_turn(&parent, &children)).await?;
                     continue;
                 }
