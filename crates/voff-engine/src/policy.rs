@@ -455,6 +455,9 @@ pub struct ActionFacts {
     /// A plan amendment drops or changes a gate check of a milestone that
     /// has started.
     pub weakens_gates: bool,
+    /// A root's completion whose work was all delegated, each part
+    /// reviewed, checked by Voff against its criteria and gates.
+    pub delegated_acceptance: bool,
 }
 
 const DEPENDENCY_MANIFESTS: &[&str] = &[
@@ -653,6 +656,11 @@ pub const RULES: &[Rule] = &[
         "lead: patch no project check covers",
         |facts| facts.action == "file.patch",
         Route::LeadReview,
+    ),
+    (
+        "automatic: root acceptance of reviewed delegated work, checked against its criteria and gates",
+        |facts| facts.action == "task.complete" && facts.delegated_acceptance,
+        Route::Automatic,
     ),
     (
         "lead: completion with its full diff and evidence",
@@ -994,6 +1002,7 @@ impl<R: Repository + 'static> Engine<R> {
     pub(super) async fn approval_route(&self, approval: &Approval) -> (Route, &'static str) {
         let workspace = self.workspace_of(approval.task_id).await.ok();
         let mut facts = self.action_facts(approval, workspace.as_ref());
+        facts.delegated_acceptance = self.is_delegated_root_acceptance(approval).await;
         if approval.action == "plan.amend" {
             match self.amendment_weakens_gates(approval).await {
                 Some(weakens) => facts.weakens_gates = weakens,
@@ -1444,6 +1453,14 @@ mod tests {
                 action("plan.amend"),
                 Route::Automatic,
                 "automatic: task start authority",
+            ),
+            (
+                ActionFacts {
+                    delegated_acceptance: true,
+                    ..action("task.complete")
+                },
+                Route::Automatic,
+                "automatic: root acceptance of reviewed delegated work, checked against its criteria and gates",
             ),
             (
                 ActionFacts {

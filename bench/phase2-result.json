@@ -1,114 +1,123 @@
 {
   "exp6": {
     "calls_by_role": {
-      "lead": 1,
+      "lead": 2,
       "review": 1,
-      "worker": 2
+      "worker": 1
     },
-    "events_read": 50,
-    "events_recorded": 50,
+    "events_read": 62,
+    "events_recorded": 62,
     "foreign_artifacts": 0,
     "full_log_reads": 0,
     "input_chars_by_role": {
-      "lead": 9529,
-      "review": 7276,
-      "worker": 13347
+      "lead": 19821,
+      "review": 7206,
+      "worker": 6138
     },
-    "input_chars_total": 30152,
+    "input_chars_total": 33165,
     "model_calls": 4,
     "requests": [
       {
-        "input_chars": 9529,
+        "input_chars": 9609,
         "kind": "work",
         "message_chars": 4116,
         "role": "lead",
-        "tool_chars": 5413
+        "tool_chars": 5493
       },
       {
-        "input_chars": 6140,
+        "input_chars": 6138,
         "kind": "work",
         "message_chars": 2604,
         "role": "worker",
-        "tool_chars": 3536
+        "tool_chars": 3534
       },
       {
-        "input_chars": 7207,
-        "kind": "work",
-        "message_chars": 3671,
-        "role": "worker",
-        "tool_chars": 3536
-      },
-      {
-        "input_chars": 7276,
+        "input_chars": 7206,
         "kind": "task.complete",
-        "message_chars": 6348,
+        "message_chars": 6278,
         "role": "review",
         "tool_chars": 928
+      },
+      {
+        "input_chars": 10212,
+        "kind": "work",
+        "message_chars": 4719,
+        "role": "lead",
+        "tool_chars": 5493
       }
     ],
     "scenario": "EXP-6",
-    "storage_read_calls": 427,
-    "storage_read_calls_per_model_call": 106.75,
-    "storage_rows_per_model_call": 96.0,
-    "storage_rows_read": 384
+    "storage_read_calls": 544,
+    "storage_read_calls_per_model_call": 136.0,
+    "storage_rows_per_model_call": 130.25,
+    "storage_rows_read": 521
   },
   "exp6_with_foreign_history": {
     "calls_by_role": {
-      "lead": 1,
+      "lead": 2,
       "review": 1,
-      "worker": 2
+      "worker": 1
     },
-    "events_read": 50,
-    "events_recorded": 50,
+    "events_read": 62,
+    "events_recorded": 62,
     "foreign_artifacts": 1000,
     "full_log_reads": 0,
     "input_chars_by_role": {
-      "lead": 9529,
-      "review": 7276,
-      "worker": 13347
+      "lead": 19821,
+      "review": 7206,
+      "worker": 6138
     },
-    "input_chars_total": 30152,
+    "input_chars_total": 33165,
     "model_calls": 4,
     "requests": [
       {
-        "input_chars": 9529,
+        "input_chars": 9609,
         "kind": "work",
         "message_chars": 4116,
         "role": "lead",
-        "tool_chars": 5413
+        "tool_chars": 5493
       },
       {
-        "input_chars": 6140,
+        "input_chars": 6138,
         "kind": "work",
         "message_chars": 2604,
         "role": "worker",
-        "tool_chars": 3536
+        "tool_chars": 3534
       },
       {
-        "input_chars": 7207,
-        "kind": "work",
-        "message_chars": 3671,
-        "role": "worker",
-        "tool_chars": 3536
-      },
-      {
-        "input_chars": 7276,
+        "input_chars": 7206,
         "kind": "task.complete",
-        "message_chars": 6348,
+        "message_chars": 6278,
         "role": "review",
         "tool_chars": 928
+      },
+      {
+        "input_chars": 10212,
+        "kind": "work",
+        "message_chars": 4719,
+        "role": "lead",
+        "tool_chars": 5493
       }
     ],
     "scenario": "EXP-6",
-    "storage_read_calls": 427,
-    "storage_read_calls_per_model_call": 106.75,
-    "storage_rows_per_model_call": 96.0,
-    "storage_rows_read": 384
+    "storage_read_calls": 544,
+    "storage_read_calls_per_model_call": 136.0,
+    "storage_rows_per_model_call": 130.25,
+    "storage_rows_read": 521
+  },
+  "input_chars_total": {
+    "phase1": 30152,
+    "phase2": 33165,
+    "phase2_over_phase1_percent": 10.0
+  },
+  "model_calls": {
+    "phase1": 4,
+    "phase2": 4
   },
   "storage_rows_per_model_call": {
     "baseline": 418.0,
     "phase1": 502.25,
-    "phase2": 96.0,
-    "phase2_with_foreign_history": 96.0
+    "phase2": 130.25,
+    "phase2_with_foreign_history": 130.25
   }
 }

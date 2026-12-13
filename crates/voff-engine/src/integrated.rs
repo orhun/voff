@@ -34,6 +34,33 @@ pub(super) fn check_command(argv: &[String]) -> Result<CheckCommand, EngineError
 }
 
 impl<R: Repository + 'static> Engine<R> {
+    /// Whether `approval` completes a root whose work was all delegated: it
+    /// patched nothing itself and its delegated work completed, each part
+    /// reviewed on its own. Such a completion is checked by Voff against
+    /// the root's criteria, its gates and the delegated evidence; a review
+    /// by the Team Lead would be the Lead reviewing its own claim.
+    pub(super) async fn is_delegated_root_acceptance(&self, approval: &Approval) -> bool {
+        if approval.action != "task.complete" {
+            return false;
+        }
+        let (Ok(tasks), Ok(approvals)) =
+            (self.session_tasks().await, self.session_approvals().await)
+        else {
+            return false;
+        };
+        let Some(task) = tasks.iter().find(|task| task.id == approval.task_id) else {
+            return false;
+        };
+        let lineage = retry_lineage_ids(task, &tasks);
+        task.parent.is_none()
+            && !completed_descendants(&lineage, &tasks).is_empty()
+            && !approvals.iter().any(|other| {
+                lineage.contains(&other.task_id)
+                    && other.action == "file.patch"
+                    && other.decision == ApprovalDecision::ApprovedOnce
+            })
+    }
+
     /// A plan's check: a valid argv the project's allow-list permits. The
     /// allow-list comes from the project, never from the model, so a plan
     /// cannot make the engine run a command the project did not allow.
@@ -167,6 +194,10 @@ fn completion_context_task_ids(task: &Task, tasks: &[Task]) -> HashSet<TaskId> {
     }
     ids
 }
+
+/// Cites the newest test report of the completing task, so a worker can
+/// send its check and its completion in one response.
+pub(super) const LATEST_TEST_REPORT: &str = "latest:test_report";
 
 pub(super) fn completion_proposal_digest(json: &str) -> String {
     let normalized = serde_json::from_str::<serde_json::Value>(json)
@@ -749,18 +780,18 @@ pub(super) fn configure_tools(tools: &mut Vec<ToolDefinition>, targets: &[String
         tool.name != "review.request" && !(tool.name == "task.delegate" && limit == 0)
     });
     if let Some(tool) = tools.iter_mut().find(|tool| tool.name == "task.delegate") {
-        let argv = serde_json::json!({"type":"array","items":{"type":"array","items":{"type":"string"},"minItems":1}});
+        // An empty argv is rejected when the plan is checked.
+        let argv =
+            serde_json::json!({"type":"array","items":{"type":"array","items":{"type":"string"}}});
         let item = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
             "owned_paths":{"type":"array","items":{"type":"string"},"minItems":1},
-            "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1},
-            "checks":argv
+            "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1}
         },"required":["target_agent","objective","acceptance_criteria"],"additionalProperties":false});
         let plan_item = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
             "owned_paths":{"type":"array","items":{"type":"string"},"minItems":1},
-            "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1},
-            "checks":argv
+            "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1}
         },"required":["target_agent","objective","owned_paths","acceptance_criteria"],"additionalProperties":false});
         let verification = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets}
@@ -1509,6 +1540,20 @@ impl<R: Repository + 'static> Engine<R> {
                 }
             }
         }
+        // A root is accepted only once every milestone's gate has passed.
+        if task.parent.is_none() {
+            for milestone in self.repo.milestones(task.id).await? {
+                if !matches!(
+                    milestone.status,
+                    MilestoneStatus::Passed | MilestoneStatus::Cancelled
+                ) {
+                    return Err(invalid(format!(
+                        "milestone {} \"{}\" has not passed its gate ({:?}); the task completes only after every milestone's gate passes",
+                        milestone.order, milestone.title, milestone.status
+                    )));
+                }
+            }
+        }
         let retry_lineage = retry_lineage_ids(task, &tasks);
         let mut evidence_scope = completion_context_task_ids(task, &tasks);
         evidence_scope.extend(completed_descendants(&retry_lineage, &tasks));
@@ -1549,6 +1594,22 @@ impl<R: Repository + 'static> Engine<R> {
                 .artifact_ids
                 .iter()
                 .map(|id| {
+                    if id == LATEST_TEST_REPORT {
+                        return artifacts
+                            .iter()
+                            .rev()
+                            .find(|artifact| {
+                                retry_lineage.contains(&artifact.producer)
+                                    && artifact.kind == "test_report"
+                            })
+                            .map(|artifact| artifact.id)
+                            .ok_or_else(|| {
+                                invalid(format!(
+                                    "criterion {} cites {LATEST_TEST_REPORT}, but this task has no test report yet",
+                                    item.criterion
+                                ))
+                            });
+                    }
                     id.parse::<ArtifactId>().map_err(|_| {
                         invalid(format!(
                             "criterion {} cites an invalid artifact ID {id:?}; use the exact art_ prefixed ID shown in the Artifact index",
@@ -1567,6 +1628,14 @@ impl<R: Repository + 'static> Engine<R> {
                         item.criterion
                     )));
                 };
+                // Voff's own messages to the root are not evidence that
+                // its criteria are met.
+                if task.parent.is_none() && artifact.kind == "workflow_feedback" {
+                    return Err(invalid(format!(
+                        "criterion {} cites {raw_id}, which is Voff's feedback, not evidence; cite the delegated work's evidence (its test reports)",
+                        item.criterion
+                    )));
+                }
                 if !evidence_scope.contains(&artifact.producer) {
                     let available = available_artifacts
                         .iter()

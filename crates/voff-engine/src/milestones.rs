@@ -352,21 +352,21 @@ impl<R: Repository + 'static> Engine<R> {
 
     /// Give a root task its Planner turn once every milestone planned so
     /// far has passed and its items are done, once per round of work.
-    /// Returns whether it did.
+    /// A root never completes from its items' summaries: in this turn the
+    /// Planner plans more work or completes the root against its own
+    /// acceptance criteria. Returns whether it did.
     pub(super) async fn planner_turn(
         &self,
         root: &Task,
         children: &[&Task],
     ) -> Result<bool, EngineError> {
         let milestones = self.repo.milestones(root.id).await?;
-        if milestones.is_empty()
-            || !milestones.iter().all(|m| {
-                matches!(
-                    m.status,
-                    MilestoneStatus::Passed | MilestoneStatus::Cancelled
-                )
-            })
-        {
+        if !milestones.iter().all(|m| {
+            matches!(
+                m.status,
+                MilestoneStatus::Passed | MilestoneStatus::Cancelled
+            )
+        }) {
             return Ok(false);
         }
         let events = self.session_log().await?;
@@ -409,7 +409,14 @@ impl<R: Repository + 'static> Engine<R> {
         children: &[&Task],
     ) -> Result<String, EngineError> {
         let events = self.task_events(root.id).await?;
-        let mut lines = vec!["Every milestone planned so far is done.".to_owned()];
+        let mut lines = vec![if milestones.is_empty() {
+            "Delegated work is done.".to_owned()
+        } else {
+            "Every milestone planned so far is done.".to_owned()
+        }];
+        for item in children.iter().filter(|item| item.milestone.is_none()) {
+            lines.push(item_line(item));
+        }
         for milestone in milestones {
             lines.push(format!(
                 "Milestone {} \"{}\": {:?}.",
@@ -434,26 +441,38 @@ impl<R: Repository + 'static> Engine<R> {
                 .iter()
                 .filter(|item| item.milestone == Some(milestone.id))
             {
-                lines.push(format!(
-                    "- item {} {:?}: {}{}",
-                    item.id,
-                    item.status,
-                    item.objective.lines().next().unwrap_or_default(),
-                    item.result
-                        .as_ref()
-                        .map(|result| format!(
-                            " — {}",
-                            result.summary.lines().next().unwrap_or_default()
-                        ))
-                        .unwrap_or_default()
-                ));
+                lines.push(item_line(item));
             }
         }
         lines.push(
-            "Plan the next milestone with task.delegate, or complete this task with task.complete, citing evidence for each acceptance criterion.".into(),
+            "Next: task.delegate another milestone, or task.complete citing these test reports per criterion.".into(),
         );
         Ok(lines.join("\n"))
     }
+}
+
+/// One item for the Planner: its state, objective, result and the
+/// evidence it completed with.
+fn item_line(item: &Task) -> String {
+    format!(
+        "- {} {:?}: {}{}",
+        item.id,
+        item.status,
+        item.objective.lines().next().unwrap_or_default(),
+        item.result
+            .as_ref()
+            .map(|result| format!(
+                " — {} [evidence {}]",
+                result.summary.lines().next().unwrap_or_default(),
+                result
+                    .evidence
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .unwrap_or_default()
+    )
 }
 
 /// A milestone's items: the latest attempt of each.

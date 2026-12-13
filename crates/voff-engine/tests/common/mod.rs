@@ -276,20 +276,36 @@ pub fn worker(call: &Call<'_>) -> Response {
     }
 }
 
-/// The Lead delegates once; later turns complete from its own records.
+/// The Lead delegates once; its later turn accepts the root, citing the
+/// test reports of the completed delegated work.
 pub fn lead(call: &Call<'_>) -> Response {
     if latest_children(call).is_empty() {
         crate::common::call("task.delegate", phase_one_plan())
     } else {
-        let ids = call
-            .artifacts
-            .iter()
-            .filter(|a| a.producer == call.task.id)
-            .map(|a| a.id)
-            .take(1)
-            .collect::<Vec<_>>();
-        complete(call, &ids)
+        complete(call, &delegated_reports(call))
     }
+}
+
+/// Test reports of the completed tasks below this one.
+pub fn delegated_reports(call: &Call<'_>) -> Vec<ArtifactId> {
+    let mut below = vec![call.task.id];
+    let mut found = Vec::new();
+    while let Some(parent) = below.pop() {
+        for child in call
+            .tasks
+            .iter()
+            .filter(|t| t.parent == Some(parent) && t.status == TaskStatus::Completed)
+        {
+            below.push(child.id);
+            found.extend(
+                call.artifacts
+                    .iter()
+                    .filter(|a| a.producer == child.id && a.kind == "test_report")
+                    .map(|a| a.id),
+            );
+        }
+    }
+    found
 }
 
 pub fn default_response(call: &Call<'_>) -> Response {

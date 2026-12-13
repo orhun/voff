@@ -13,7 +13,11 @@
 //! sends the edit and its node check in one response, and the project's
 //! policy file lets the checked edit and the allow-listed command run
 //! without a review. `VOFF_BENCH_RESULT_OUT` writes its measurement
-//! (bench/phase1-result.json).
+//! (bench/phase1-result.json was recorded this way at the end of Phase 1).
+//!
+//! Phase 2 gives the root an acceptance turn of its own instead of closing
+//! it from the worker's summary. The Phase 2 worker sends its edit, check
+//! and completion in one response, citing `latest:test_report`.
 mod common;
 
 use common::counting::Counting;
@@ -156,6 +160,36 @@ fn phase1_worker_step(c: &Call<'_>) -> Response {
     Ok(vec![edit, test, ProviderEvent::Completed])
 }
 
+/// The Phase 2 worker: the edit, its check and the completion in one
+/// response. The completion cites `latest:test_report`, the report the
+/// check records just before it runs.
+fn phase2_worker_step(c: &Call<'_>) -> Response {
+    let edit = ProviderEvent::ToolRequest(StructuredToolRequest {
+        id: ToolCallId::new(),
+        name: "file.patch".into(),
+        arguments_json: serde_json::json!({"path": "app.js", "edits": [{"old_text": "\"hello\"", "new_text": "\"hi\""}]}).to_string(),
+    });
+    let test = ProviderEvent::ToolRequest(StructuredToolRequest {
+        id: ToolCallId::new(),
+        name: "process.test".into(),
+        arguments_json: serde_json::json!({"program": "node", "args": ["app.js"], "purpose": "Run app.js with node", "verification": true}).to_string(),
+    });
+    let done = ProviderEvent::ToolRequest(StructuredToolRequest {
+        id: ToolCallId::new(),
+        name: "task.complete".into(),
+        arguments_json: serde_json::json!({
+            "summary": "app.js now greets with hi",
+            "evidence": (0..c.task.acceptance_criteria.len()).map(|criterion| serde_json::json!({
+                "criterion": criterion,
+                "artifact_ids": ["latest:test_report"],
+                "explanation": "node app.js printed hi"
+            })).collect::<Vec<_>>(),
+        })
+        .to_string(),
+    });
+    Ok(vec![edit, test, done, ProviderEvent::Completed])
+}
+
 /// The project policy of the Phase 1 run: JavaScript is parsed before any
 /// patch is approved, and running app.js is allow-listed.
 const PROJECT_POLICY: &str = r#"{
@@ -167,6 +201,14 @@ const PROJECT_POLICY: &str = r#"{
 enum Worker {
     OneActionPerTurn,
     Phase1,
+    Phase2,
+}
+
+fn phase2_script(c: &Call<'_>) -> Option<Response> {
+    match (&c.kind, c.agent) {
+        (Kind::Work, "Api") => Some(phase2_worker_step(c)),
+        _ => script(c),
+    }
 }
 
 fn phase1_script(c: &Call<'_>) -> Option<Response> {
@@ -178,6 +220,9 @@ fn phase1_script(c: &Call<'_>) -> Option<Response> {
 
 fn script(c: &Call<'_>) -> Option<Response> {
     match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") if !latest_children(c).is_empty() => {
+            Some(complete(c, &delegated_reports(c)))
+        }
         (Kind::Work, "Lead") => Some(call(
             "task.delegate",
             serde_json::json!({
@@ -252,7 +297,7 @@ async fn run_exp6(foreign_artifacts: usize) -> Measurement {
 async fn run_exp6_with(foreign_artifacts: usize, worker: Worker) -> Measurement {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("app.js"), ORIGINAL).unwrap();
-    if worker == Worker::Phase1 {
+    if worker != Worker::OneActionPerTurn {
         std::fs::create_dir_all(dir.path().join(".voff")).unwrap();
         std::fs::write(dir.path().join(".voff/policy.json"), PROJECT_POLICY).unwrap();
     }
@@ -269,6 +314,7 @@ async fn run_exp6_with(foreign_artifacts: usize, worker: Worker) -> Measurement 
         team: Arc::new(match worker {
             Worker::OneActionPerTurn => Team::new(observer.clone(), script),
             Worker::Phase1 => Team::new(observer.clone(), phase1_script),
+            Worker::Phase2 => Team::new(observer.clone(), phase2_script),
         }),
         repo: observer,
         requests: Mutex::new(vec![]),
@@ -384,10 +430,17 @@ async fn exp6_meets_the_phase1_targets() {
     .unwrap();
     let baseline_chars = baseline["exp6"]["input_chars_total"].as_u64().unwrap() as usize;
     let baseline_calls = baseline["exp6"]["model_calls"].as_u64().unwrap() as usize;
-    let result = run_exp6_with(0, Worker::Phase1).await;
-    let with_history = run_exp6_with(1_000, Worker::Phase1).await;
+    // Phase 2 gives the root an acceptance turn of its own (one more Lead
+    // call), so the four calls are met by the worker that sends its edit,
+    // check and completion in one response (latest:test_report).
+    let result = run_exp6_with(0, Worker::Phase2).await;
+    let with_history = run_exp6_with(1_000, Worker::Phase2).await;
+    // The Phase 1 worker (edit and check, then completion in a second
+    // turn), kept for comparison: five calls now.
+    let phase1_worker = run_exp6_with(0, Worker::Phase1).await;
     let saved = 1.0 - result.input_chars_total as f64 / baseline_chars as f64;
     let report = serde_json::json!({
+        "phase1_worker": {"model_calls": phase1_worker.model_calls, "input_chars_total": phase1_worker.input_chars_total},
         "baseline": {"model_calls": baseline_calls, "input_chars_total": baseline_chars},
         "exp6": result,
         "exp6_with_foreign_history": with_history,
@@ -428,9 +481,18 @@ async fn exp6_reads_from_the_session_projection() {
     let phase1_rows = phase1["exp6"]["storage_rows_per_model_call"]
         .as_f64()
         .unwrap();
-    let result = run_exp6_with(0, Worker::Phase1).await;
-    let with_history = run_exp6_with(1_000, Worker::Phase1).await;
+    let phase1_chars = phase1["exp6"]["input_chars_total"].as_u64().unwrap() as usize;
+    let phase1_calls = phase1["exp6"]["model_calls"].as_u64().unwrap() as usize;
+    let result = run_exp6_with(0, Worker::Phase2).await;
+    let with_history = run_exp6_with(1_000, Worker::Phase2).await;
     let report = serde_json::json!({
+        "model_calls": {"phase1": phase1_calls, "phase2": result.model_calls},
+        "input_chars_total": {
+            "phase1": phase1_chars,
+            "phase2": result.input_chars_total,
+            "phase2_over_phase1_percent":
+                ((result.input_chars_total as f64 / phase1_chars as f64 - 1.0) * 1000.0).round() / 10.0,
+        },
         "storage_rows_per_model_call": {
             "baseline": baseline_rows,
             "phase1": phase1_rows,
@@ -445,6 +507,18 @@ async fn exp6_reads_from_the_session_projection() {
     if let Ok(path) = std::env::var("VOFF_BENCH_PHASE2_OUT") {
         std::fs::write(path, format!("{json}\n")).unwrap();
     }
+    // EXP-6 does not regress: the root's acceptance turn is one more Lead
+    // call, so the worker sends its edit, check and completion at once.
+    assert!(
+        result.model_calls <= 4,
+        "{} model calls",
+        result.model_calls
+    );
+    assert!(
+        result.input_chars_total * 10 <= phase1_chars * 11,
+        "{} input characters against Phase 1's {phase1_chars} (at most 10% more)",
+        result.input_chars_total
+    );
     assert!(
         result.storage_rows_per_model_call < baseline_rows,
         "{} rows per model call against a baseline of {baseline_rows}",

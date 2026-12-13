@@ -15,6 +15,9 @@ const CHANGED: &str = "const greeting = \"hi\";\nconsole.log(greeting);\n";
 /// completes, one step per turn.
 fn script(c: &Call<'_>) -> Option<Response> {
     match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") if !latest_children(c).is_empty() => {
+            Some(complete(c, &delegated_reports(c)))
+        }
         (Kind::Work, "Lead") => Some(call(
             "task.delegate",
             serde_json::json!({
