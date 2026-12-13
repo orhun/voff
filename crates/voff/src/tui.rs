@@ -1361,6 +1361,7 @@ impl AppModel {
     pub fn apply_event(&mut self, event: EngineEvent) {
         match event {
             EngineEvent::TaskUpdated(task) => {
+                let task = *task;
                 let previous_status = self
                     .tasks
                     .iter()
@@ -2348,6 +2349,42 @@ fn format_event(kind: &CanonicalEventKind) -> String {
         CanonicalEventKind::DependencyAdded { task, depends_on } => {
             format!("dependency: {task} waits for {depends_on}")
         }
+        CanonicalEventKind::DependencyRemoved { task, depends_on } => {
+            format!("dependency removed: {task} no longer waits for {depends_on}")
+        }
+        CanonicalEventKind::ItemWithdrawn { reason, .. } => {
+            format!("removed from the plan: {}", truncate_text(reason, 160))
+        }
+        CanonicalEventKind::WorktreeMerged { branch, into } => {
+            format!("merged {} into {}", sanitize(branch), sanitize(into))
+        }
+        CanonicalEventKind::MergeConflict { branch, files, .. } => format!(
+            "merge conflict: {} ({}); an integration item will resolve it",
+            sanitize(branch),
+            sanitize(&files.join(", "))
+        ),
+        CanonicalEventKind::WorktreeRemoved { branch } => {
+            format!("worktree removed: {}", sanitize(branch))
+        }
+        CanonicalEventKind::GateFinished {
+            passed, command, ..
+        } => format!(
+            "gate {}: {}",
+            if *passed { "passed" } else { "FAILED" },
+            sanitize(command)
+        ),
+        CanonicalEventKind::PlannerTurnRequested { .. } => {
+            "every milestone passed; the Planner decides what comes next".into()
+        }
+        CanonicalEventKind::PlanAmended { summary, .. } => {
+            format!("plan amended: {}", sanitize(summary))
+        }
+        CanonicalEventKind::MilestonePlanned { order, title, .. } => {
+            format!("milestone {order} planned: {}", sanitize(title))
+        }
+        CanonicalEventKind::MilestoneTransition { from, to, .. } => {
+            format!("milestone: {from:?} -> {to:?}")
+        }
         CanonicalEventKind::TaskResultPublished { summary, .. } => {
             format!("result: {}", sanitize(summary))
         }
@@ -2553,6 +2590,8 @@ pub enum TuiError {
 }
 pub(crate) struct ConfiguredRun {
     pub automatic_review: bool,
+    /// Context limits in tokens set in the configuration, by model.
+    pub context_limits: HashMap<String, u64>,
     pub repo: Arc<SqliteRepository>,
     pub provider: Arc<dyn voff_provider::ModelProvider>,
     pub providers: std::collections::HashMap<String, Arc<dyn voff_provider::ModelProvider>>,
@@ -2611,8 +2650,11 @@ pub(crate) async fn run_configured(config: ConfiguredRun) -> Result<Option<TuiEx
             .with_automatic_review(config.automatic_review)
             .with_verified_workflow()
             .with_runtime(config.model_name, config.system_prompt)
+            .with_context_limits(config.context_limits)
             .with_workspace_context(config.workspace_context)
             .with_safe_workflow(&config.workspace_root)
+            // Every delegated item works in its own git worktree.
+            .and_then(Engine::with_worktrees)
             .map_err(|e| TuiError::Io(io::Error::other(e)))?,
     );
     let (input_tx, input_rx) = mpsc::channel(32);
@@ -3275,7 +3317,7 @@ async fn terminal_loop<R: Repository + 'static>(
                             for event in events {
                                 model.apply_event(EngineEvent::Canonical(event));
                             }
-                            model.apply_event(EngineEvent::TaskUpdated(task));
+                            model.apply_event(EngineEvent::TaskUpdated(Box::new(task)));
                         }
                         Err(error) => model.startup_scan_error = Some(format!("Could not save team builder task: {error}")),
                     }
@@ -7753,11 +7795,11 @@ mod tests {
             vec![],
             voff_core::TaskLimits::default(),
         );
-        app.apply_event(EngineEvent::TaskUpdated(task.clone()));
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(task.clone())));
         assert!(!app.notifications.has_notification());
 
         task.status = TaskStatus::Completed;
-        app.apply_event(EngineEvent::TaskUpdated(task.clone()));
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(task.clone())));
         assert!(app.notifications.has_notification());
         app.notifications.tick(Duration::from_millis(500));
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -7778,7 +7820,7 @@ mod tests {
         assert!(notification_row >= 3, "notification overlaps the top bar");
         app.notifications.clear();
 
-        app.apply_event(EngineEvent::TaskUpdated(task));
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(task)));
         assert!(!app.notifications.has_notification());
     }
 
@@ -7818,7 +7860,7 @@ mod tests {
         task.transition(TaskStatus::Ready).unwrap();
         task.transition(TaskStatus::Running).unwrap();
         task.transition(TaskStatus::Blocked).unwrap();
-        app.apply_event(EngineEvent::TaskUpdated(task.clone()));
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(task.clone())));
         let session = app.session;
         let event = |kind| {
             EngineEvent::Canonical(CanonicalEvent {
@@ -8155,8 +8197,8 @@ mod tests {
         newest.attempt = 2;
         newest.retry_of = Some(voff_core::TaskId::new());
 
-        app.apply_event(EngineEvent::TaskUpdated(newest.clone()));
-        app.apply_event(EngineEvent::TaskUpdated(older.clone()));
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(newest.clone())));
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(older.clone())));
 
         assert_eq!(app.tasks[0].id, newest.id);
         assert_eq!(app.tasks[1].id, older.id);
@@ -9676,12 +9718,14 @@ mod tests {
                 objective: "Create calculator API".into(),
                 owned_paths: vec!["backend".into()],
                 acceptance_criteria: vec!["API responds".into()],
+                checks: Vec::new(),
             },
             DelegationProposal {
                 target_agent: frontend_agent.name.clone(),
                 objective: "Create calculator interface".into(),
                 owned_paths: vec!["frontend".into()],
                 acceptance_criteria: vec!["UI calls API".into()],
+                checks: Vec::new(),
             },
         ];
         app.approvals = proposals
@@ -9752,12 +9796,14 @@ mod tests {
                 objective: "Create calculator API".into(),
                 owned_paths: vec!["backend".into()],
                 acceptance_criteria: vec!["API responds".into()],
+                checks: Vec::new(),
             },
             DelegationProposal {
                 target_agent: "Frontend".into(),
                 objective: "Create calculator interface".into(),
                 owned_paths: vec!["frontend".into()],
                 acceptance_criteria: vec!["UI calls API".into()],
+                checks: Vec::new(),
             },
         ];
         app.approvals = proposals

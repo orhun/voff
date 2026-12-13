@@ -14,6 +14,74 @@ struct Plan {
     shared_contract: String,
     proposals: Vec<DelegationProposal>,
     integration: DelegationProposal,
+    /// Commands (argv) that must pass on the integrated work before the
+    /// milestone is done.
+    #[serde(default)]
+    gate_checks: Vec<Vec<String>>,
+}
+
+/// A check given as an argv: the program and its arguments, never a shell.
+pub(super) fn check_command(argv: &[String]) -> Result<CheckCommand, EngineError> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| invalid("a check needs a program"))?;
+    validate_process_argv(program, args)
+        .map_err(|error| invalid(format!("check {program}: {error}")))?;
+    Ok(CheckCommand {
+        program: program.clone(),
+        args: args.to_vec(),
+    })
+}
+
+impl<R: Repository + 'static> Engine<R> {
+    /// Whether `approval` completes a root whose work was all delegated: it
+    /// patched nothing itself and its delegated work completed, each part
+    /// reviewed on its own. Such a completion is checked by Voff against
+    /// the root's criteria, its gates and the delegated evidence; a review
+    /// by the Team Lead would be the Lead reviewing its own claim.
+    pub(super) async fn is_delegated_root_acceptance(&self, approval: &Approval) -> bool {
+        if approval.action != "task.complete" {
+            return false;
+        }
+        let (Ok(tasks), Ok(approvals)) =
+            (self.session_tasks().await, self.session_approvals().await)
+        else {
+            return false;
+        };
+        let Some(task) = tasks.iter().find(|task| task.id == approval.task_id) else {
+            return false;
+        };
+        let lineage = retry_lineage_ids(task, &tasks);
+        task.parent.is_none()
+            && !completed_descendants(&lineage, &tasks).is_empty()
+            && !approvals.iter().any(|other| {
+                lineage.contains(&other.task_id)
+                    && other.action == "file.patch"
+                    && other.decision == ApprovalDecision::ApprovedOnce
+            })
+    }
+
+    /// A plan's check: a valid argv the project's allow-list permits. The
+    /// allow-list comes from the project, never from the model, so a plan
+    /// cannot make the engine run a command the project did not allow.
+    pub(super) fn allowed_check(&self, argv: &[String]) -> Result<CheckCommand, EngineError> {
+        let check = check_command(argv)?;
+        if !self.project_policy.allows_command(argv) {
+            return Err(invalid(format!(
+                "check `{}` is not on the project's allow-list ({PROJECT_POLICY_PATH} allowed_commands); use a command the project allows",
+                check_line(&check)
+            )));
+        }
+        Ok(check)
+    }
+}
+
+/// A check as one line, for messages and records.
+pub(super) fn check_line(check: &CheckCommand) -> String {
+    std::iter::once(check.program.as_str())
+        .chain(check.args.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 enum WorkDelegation {
@@ -126,6 +194,10 @@ fn completion_context_task_ids(task: &Task, tasks: &[Task]) -> HashSet<TaskId> {
     }
     ids
 }
+
+/// Cites the newest test report of the completing task, so a worker can
+/// send its check and its completion in one response.
+pub(super) const LATEST_TEST_REPORT: &str = "latest:test_report";
 
 pub(super) fn completion_proposal_digest(json: &str) -> String {
     let normalized = serde_json::from_str::<serde_json::Value>(json)
@@ -708,6 +780,9 @@ pub(super) fn configure_tools(tools: &mut Vec<ToolDefinition>, targets: &[String
         tool.name != "review.request" && !(tool.name == "task.delegate" && limit == 0)
     });
     if let Some(tool) = tools.iter_mut().find(|tool| tool.name == "task.delegate") {
+        // An empty argv is rejected when the plan is checked.
+        let argv =
+            serde_json::json!({"type":"array","items":{"type":"array","items":{"type":"string"}}});
         let item = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
             "owned_paths":{"type":"array","items":{"type":"string"},"minItems":1},
@@ -726,7 +801,8 @@ pub(super) fn configure_tools(tools: &mut Vec<ToolDefinition>, targets: &[String
             let plan = serde_json::json!({"type":"object","properties":{
                     "shared_contract":{"type":"string"},
                     "proposals":{"type":"array","minItems":1,"maxItems":limit.saturating_sub(1),"items":plan_item},
-                    "integration":item
+                    "integration":item,
+                    "gate_checks":argv
                 },"required":["shared_contract","proposals","integration"],"additionalProperties":false});
             alternatives.insert(0, plan);
         }
@@ -810,9 +886,10 @@ impl<R: Repository + 'static> Engine<R> {
         &self,
         task: &Task,
     ) -> Result<Option<String>, EngineError> {
-        let Some(workspace) = &self.workspace else {
+        if self.workspace.is_none() {
             return Ok(self.workspace_context.clone());
-        };
+        }
+        let workspace = self.task_workspace(task).await?;
         let mut scopes = task
             .work
             .as_ref()
@@ -885,6 +962,7 @@ impl<R: Repository + 'static> Engine<R> {
                     objective: task.objective.clone(),
                     owned_paths: Vec::new(),
                     acceptance_criteria: task.acceptance_criteria.clone(),
+                    checks: Vec::new(),
                 };
                 self.validate_delegation_proposals(task, agent, std::slice::from_ref(&proposal))
                     .await?;
@@ -945,19 +1023,19 @@ impl<R: Repository + 'static> Engine<R> {
             ));
         }
         validate_plan_ownership(&plan.proposals)?;
-        if self
-            .session_tasks()
-            .await?
+        for argv in plan
+            .gate_checks
             .iter()
-            .any(|child| child.parent == Some(task.id))
+            .chain(plan.proposals.iter().flat_map(|p| &p.checks))
+            .chain(&plan.integration.checks)
         {
-            return Err(invalid(
-                "task already dispatched a plan; do not duplicate work",
-            ));
+            self.allowed_check(argv)?;
         }
+        // A plan after a plan is the next milestone: it runs once the
+        // milestones before it pass.
         let mut proposals = plan.proposals;
         proposals.push(plan.integration);
-        self.validate_delegation_proposals(task, agent, &proposals)
+        self.validate_proposals(task, agent, &proposals, true)
             .await?;
         for (index, proposal) in proposals.iter().enumerate() {
             if proposal.acceptance_criteria.is_empty()
@@ -1041,7 +1119,7 @@ impl<R: Repository + 'static> Engine<R> {
                 });
                 self.repo.save_task(child.clone()).await?;
                 self.events
-                    .send(EngineEvent::TaskUpdated(child))
+                    .send(EngineEvent::TaskUpdated(Box::new(child)))
                     .await
                     .map_err(|_| EngineError::ChannelClosed)?;
                 self.record(
@@ -1074,7 +1152,7 @@ impl<R: Repository + 'static> Engine<R> {
                 });
                 self.repo.save_task(child.clone()).await?;
                 self.events
-                    .send(EngineEvent::TaskUpdated(child))
+                    .send(EngineEvent::TaskUpdated(Box::new(child)))
                     .await
                     .map_err(|_| EngineError::ChannelClosed)?;
                 self.record(
@@ -1089,6 +1167,14 @@ impl<R: Repository + 'static> Engine<R> {
             }
             WorkDelegation::Plan(plan) => plan,
         };
+        let gate_checks = plan
+            .gate_checks
+            .iter()
+            .map(|argv| self.allowed_check(argv))
+            .collect::<Result<Vec<_>, _>>()?;
+        let milestone =
+            Box::pin(self.plan_milestone(&parent, approval, &plan.shared_contract, gate_checks))
+                .await?;
         let mut implementations = Vec::new();
         let count = plan.proposals.len();
         for (index, proposal) in plan
@@ -1098,13 +1184,19 @@ impl<R: Repository + 'static> Engine<R> {
             .enumerate()
         {
             let owned_paths = proposal.owned_paths.clone();
+            let checks = proposal
+                .checks
+                .iter()
+                .map(|argv| self.allowed_check(argv))
+                .collect::<Result<Vec<_>, _>>()?;
             let owner = self
                 .delegation_target(&proposal.target_agent)
                 .await?
                 .ok_or(EngineError::TaskNotFound)?;
             let mut child = self
-                .delegate_task(
+                .delegate_task_in(
                     parent.id,
+                    Some(milestone),
                     owner.id,
                     proposal.objective,
                     proposal.acceptance_criteria,
@@ -1120,6 +1212,7 @@ impl<R: Repository + 'static> Engine<R> {
                 integration: index == count,
                 turns: 0,
             });
+            child.checks = checks;
             self.repo.save_task(child.clone()).await?;
             if index == count {
                 for implementation in &implementations {
@@ -1129,7 +1222,7 @@ impl<R: Repository + 'static> Engine<R> {
                 implementations.push(child.id);
             }
             self.events
-                .send(EngineEvent::TaskUpdated(child))
+                .send(EngineEvent::TaskUpdated(Box::new(child)))
                 .await
                 .map_err(|_| EngineError::ChannelClosed)?;
         }
@@ -1152,7 +1245,7 @@ impl<R: Repository + 'static> Engine<R> {
                 .find(|candidate| candidate.id == parent_id)
                 .and_then(|candidate| candidate.parent);
         }
-        let events = self.repo.events(self.session).await?;
+        let events = self.session_log().await?;
         let artifact_times = events
             .iter()
             .filter_map(|event| match event.kind {
@@ -1234,7 +1327,7 @@ impl<R: Repository + 'static> Engine<R> {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let all_approvals = self.repo.approvals(self.session).await?;
+        let all_approvals = self.session_approvals().await?;
         let mut approval_counts = HashMap::new();
         for approval in all_approvals
             .iter()
@@ -1447,8 +1540,23 @@ impl<R: Repository + 'static> Engine<R> {
                 }
             }
         }
+        // A root is accepted only once every milestone's gate has passed.
+        if task.parent.is_none() {
+            for milestone in self.repo.milestones(task.id).await? {
+                if !matches!(
+                    milestone.status,
+                    MilestoneStatus::Passed | MilestoneStatus::Cancelled
+                ) {
+                    return Err(invalid(format!(
+                        "milestone {} \"{}\" has not passed its gate ({:?}); the task completes only after every milestone's gate passes",
+                        milestone.order, milestone.title, milestone.status
+                    )));
+                }
+            }
+        }
         let retry_lineage = retry_lineage_ids(task, &tasks);
-        let evidence_scope = completion_context_task_ids(task, &tasks);
+        let mut evidence_scope = completion_context_task_ids(task, &tasks);
+        evidence_scope.extend(completed_descendants(&retry_lineage, &tasks));
         let artifacts = self.session_artifacts().await?;
         let available_artifacts = artifacts
             .iter()
@@ -1486,6 +1594,22 @@ impl<R: Repository + 'static> Engine<R> {
                 .artifact_ids
                 .iter()
                 .map(|id| {
+                    if id == LATEST_TEST_REPORT {
+                        return artifacts
+                            .iter()
+                            .rev()
+                            .find(|artifact| {
+                                retry_lineage.contains(&artifact.producer)
+                                    && artifact.kind == "test_report"
+                            })
+                            .map(|artifact| artifact.id)
+                            .ok_or_else(|| {
+                                invalid(format!(
+                                    "criterion {} cites {LATEST_TEST_REPORT}, but this task has no test report yet",
+                                    item.criterion
+                                ))
+                            });
+                    }
                     id.parse::<ArtifactId>().map_err(|_| {
                         invalid(format!(
                             "criterion {} cites an invalid artifact ID {id:?}; use the exact art_ prefixed ID shown in the Artifact index",
@@ -1504,6 +1628,14 @@ impl<R: Repository + 'static> Engine<R> {
                         item.criterion
                     )));
                 };
+                // Voff's own messages to the root are not evidence that
+                // its criteria are met.
+                if task.parent.is_none() && artifact.kind == "workflow_feedback" {
+                    return Err(invalid(format!(
+                        "criterion {} cites {raw_id}, which is Voff's feedback, not evidence; cite the delegated work's evidence (its test reports)",
+                        item.criterion
+                    )));
+                }
                 if !evidence_scope.contains(&artifact.producer) {
                     let available = available_artifacts
                         .iter()
@@ -1540,22 +1672,29 @@ impl<R: Repository + 'static> Engine<R> {
         }
         // A later patch anywhere in this shared session invalidates earlier
         // verification. Failed and incomplete checks still fail closed.
-        let approvals = self.repo.approvals(self.session).await?;
+        let approvals = self.session_approvals().await?;
         let delegated_verification = has_integration_sibling(task, &tasks);
+        // A task that delegated its work is verified by what its completed
+        // descendants (and its own gates) ran; a later patch still voids it.
+        let verified_by = retry_lineage
+            .iter()
+            .copied()
+            .chain(completed_descendants(&retry_lineage, &tasks))
+            .collect::<HashSet<_>>();
         let owner_can_verify = self.repo.agent(task.owner).await?.is_some_and(|owner| {
             owner.enabled && owner.tools.iter().any(|tool| tool == "process.test")
         });
         let mut verification = false;
         let mut required_verification =
             (!delegated_verification && owner_can_verify).then_some(VerificationKind::Tests);
-        for event in self.repo.events(self.session).await? {
-            match event.kind {
+        for event in self.session_log().await?.iter() {
+            match &event.kind {
                 CanonicalEventKind::ApprovalDecided {
                     approval_id,
                     decision: ApprovalDecision::ApprovedOnce,
                 } if approvals
                     .iter()
-                    .any(|a| a.id == approval_id && a.action == "file.patch") =>
+                    .any(|a| a.id == *approval_id && a.action == "file.patch") =>
                 {
                     if !delegated_verification {
                         if required_verification.is_none() {
@@ -1568,10 +1707,10 @@ impl<R: Repository + 'static> Engine<R> {
                     verification: true,
                     exit_code,
                     ..
-                } if event.task_id.is_some_and(|id| retry_lineage.contains(&id))
+                } if event.task_id.is_some_and(|id| verified_by.contains(&id))
                     && required_verification.is_some() =>
                 {
-                    verification = exit_code == Some(0);
+                    verification = *exit_code == Some(0);
                 }
                 _ => {}
             }
@@ -1591,6 +1730,49 @@ impl<R: Repository + 'static> Engine<R> {
         );
         evidence.sort_by_key(ToString::to_string);
         evidence.dedup();
-        Ok((completion.summary, evidence))
+        let mut summary = completion.summary;
+        // Withdrawing an item does not meet its criteria: the root is
+        // accepted only once completed work carries them, and the items
+        // withdrawn are listed with their reasons.
+        if task.parent.is_none() {
+            let withdrawn = milestones::withdrawn_items(task, &tasks, &self.session_log().await?);
+            if let Some(open) = withdrawn.iter().find(|w| !w.uncovered.is_empty()) {
+                return Err(invalid(format!(
+                    "item {} \"{}\" was withdrawn ({}), and its criteria are not met by completed work: {}. Withdrawing an item does not meet them; add an item that carries them (plan.amend add) and complete it first",
+                    open.item.id,
+                    open.item.objective.lines().next().unwrap_or_default(),
+                    open.reason,
+                    open.uncovered.join("; ")
+                )));
+            }
+            if !withdrawn.is_empty() {
+                summary.push_str("\n\nWithdrawn from the plan:");
+                for w in &withdrawn {
+                    summary.push_str(&format!(
+                        "\n- {}: {} — {}",
+                        w.item.id,
+                        w.item.objective.lines().next().unwrap_or_default(),
+                        w.reason
+                    ));
+                }
+            }
+        }
+        Ok((summary, evidence))
     }
+}
+
+/// Completed tasks below any of `roots`, through completed parents only.
+fn completed_descendants(roots: &HashSet<TaskId>, tasks: &[Task]) -> Vec<TaskId> {
+    let mut found = Vec::new();
+    let mut frontier = roots.iter().copied().collect::<Vec<_>>();
+    while let Some(parent) = frontier.pop() {
+        for child in tasks
+            .iter()
+            .filter(|child| child.parent == Some(parent) && child.status == TaskStatus::Completed)
+        {
+            found.push(child.id);
+            frontier.push(child.id);
+        }
+    }
+    found
 }

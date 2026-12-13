@@ -47,6 +47,13 @@ typed_id!(ToolCallId, "tool");
 typed_id!(ApprovalId, "apr");
 typed_id!(ArtifactId, "art");
 typed_id!(EventId, "evt");
+typed_id!(MilestoneId, "mil");
+
+mod work;
+pub use work::{
+    Amendment, CheckCommand, GraphItem, ItemSpec, ItemState, Milestone, MilestoneStatus, PlanError,
+    PlanRules, WorkBudget, WorkGraph, paths_overlap, safe_path,
+};
 
 /// Default per-response generation limit for agent profiles.
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 16_384;
@@ -164,8 +171,19 @@ pub struct WorkProgress {
     pub turns: u16,
 }
 
+/// Earlier name of [`WorkItem`]; every task is a work item.
+pub type Task = WorkItem;
+
+/// A unit of planned work: its goal (`objective`), the capabilities and
+/// paths it needs (`capabilities`, `work.owned_paths`), the contracts it
+/// builds against (`work.contract`, `contract_refs`), the checks that show
+/// it is done, its milestone and budget, and its status. Its `depends_on`
+/// edges (to items of the same milestone) are stored as task dependencies.
+///
+/// Fields added with milestones default when absent, so work items saved
+/// before them still load: they belong to no milestone.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Task {
+pub struct WorkItem {
     pub id: TaskId,
     /// One-based execution attempt number.
     pub attempt: u16,
@@ -186,8 +204,37 @@ pub struct Task {
     pub result: Option<TaskResult>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The milestone this item belongs to; None for work planned before
+    /// milestones and for root tasks.
+    #[serde(default)]
+    pub milestone: Option<MilestoneId>,
+    /// Tools the owner must have to do this item.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Published contracts (artifacts) this item builds against.
+    #[serde(default)]
+    pub contract_refs: Vec<ArtifactId>,
+    /// Runnable checks that show this item is done.
+    #[serde(default)]
+    pub checks: Vec<CheckCommand>,
+    #[serde(default)]
+    pub budget: WorkBudget,
 }
-impl Task {
+impl WorkItem {
+    /// The item's goal.
+    #[must_use]
+    pub fn goal(&self) -> &str {
+        &self.objective
+    }
+
+    /// Workspace paths this item may change; empty for unscoped work.
+    #[must_use]
+    pub fn owned_paths(&self) -> &[std::path::PathBuf] {
+        self.work
+            .as_ref()
+            .map_or(&[][..], |work| work.owned_paths.as_slice())
+    }
+
     #[must_use]
     pub fn root(
         owner: AgentId,
@@ -212,6 +259,11 @@ impl Task {
             result: None,
             created_at: now,
             updated_at: now,
+            milestone: None,
+            capabilities: Vec::new(),
+            contract_refs: Vec::new(),
+            checks: Vec::new(),
+            budget: WorkBudget::default(),
         }
     }
     pub fn transition(&mut self, to: TaskStatus) -> Result<(), DomainError> {
@@ -371,6 +423,66 @@ pub enum CanonicalEventKind {
         task: TaskId,
         depends_on: TaskId,
     },
+    /// A plan amendment moved a dependency to the items that replaced it.
+    DependencyRemoved {
+        task: TaskId,
+        depends_on: TaskId,
+    },
+    /// A plan amendment removed this item from its milestone: it was
+    /// cancelled or split, and its parent no longer waits for it. The
+    /// planner gives the reason; a split names the items that replace it.
+    ItemWithdrawn {
+        reason: String,
+        #[serde(default)]
+        replacements: Vec<TaskId>,
+    },
+    /// A verified item's branch was merged into its run's integration
+    /// branch.
+    WorktreeMerged {
+        branch: String,
+        into: String,
+    },
+    /// A verified item's branch conflicts with the integration branch. It
+    /// was not merged; `resolution` is the integration item that will
+    /// resolve it.
+    MergeConflict {
+        branch: String,
+        files: Vec<String>,
+        resolution: TaskId,
+    },
+    /// An item's worktree and branch were removed.
+    WorktreeRemoved {
+        branch: String,
+    },
+    /// One gate check of a milestone ran on the integrated work. `report`
+    /// is its test_report artifact.
+    GateFinished {
+        milestone: MilestoneId,
+        passed: bool,
+        command: String,
+        report: ArtifactId,
+    },
+    /// The root task gets a Planner turn: every milestone planned so far
+    /// passed. `summary` is what the Planner is told.
+    PlannerTurnRequested {
+        summary: String,
+    },
+    /// A plan amendment changed the current milestone.
+    PlanAmended {
+        milestone: MilestoneId,
+        summary: String,
+    },
+    /// A milestone was added to a root task's plan.
+    MilestonePlanned {
+        milestone: MilestoneId,
+        order: u16,
+        title: String,
+    },
+    MilestoneTransition {
+        milestone: MilestoneId,
+        from: MilestoneStatus,
+        to: MilestoneStatus,
+    },
     TaskResultPublished {
         summary: String,
         evidence: Vec<ArtifactId>,
@@ -450,6 +562,11 @@ pub struct CanonicalEvent {
 pub enum DomainError {
     #[error("invalid task transition from {from:?} to {to:?}")]
     InvalidTransition { from: TaskStatus, to: TaskStatus },
+    #[error("invalid milestone transition from {from:?} to {to:?}")]
+    InvalidMilestoneTransition {
+        from: MilestoneStatus,
+        to: MilestoneStatus,
+    },
     #[error("task cannot depend on itself")]
     SelfDependency,
     #[error("dependency would create a cycle")]
@@ -480,6 +597,19 @@ impl TaskGraph {
         objective: impl Into<String>,
         criteria: Vec<String>,
     ) -> Result<TaskId, DomainError> {
+        self.add_child_in(parent, None, owner, objective, criteria)
+    }
+    /// Add a child to `milestone` of the parent's plan. The child limit
+    /// counts the children of that milestone; None is work planned without
+    /// milestones.
+    pub fn add_child_in(
+        &mut self,
+        parent: TaskId,
+        milestone: Option<MilestoneId>,
+        owner: AgentId,
+        objective: impl Into<String>,
+        criteria: Vec<String>,
+    ) -> Result<TaskId, DomainError> {
         let p = self.tasks.get(&parent).ok_or(DomainError::ParentNotFound)?;
         if p.depth >= p.limits.max_delegation_depth {
             return Err(DomainError::DepthLimit);
@@ -487,7 +617,8 @@ impl TaskGraph {
         if self
             .tasks
             .values()
-            .filter(|t| t.parent == Some(parent))
+            .filter(|t| t.parent == Some(parent) && t.milestone == milestone)
+            .filter(|t| milestone.is_none() || t.status != TaskStatus::Cancelled)
             .count()
             >= usize::from(p.limits.max_children)
         {
@@ -515,6 +646,11 @@ impl TaskGraph {
             result: None,
             created_at: now,
             updated_at: now,
+            milestone,
+            capabilities: Vec::new(),
+            contract_refs: Vec::new(),
+            checks: Vec::new(),
+            budget: WorkBudget::default(),
         };
         let id = task.id;
         self.tasks.insert(id, task);

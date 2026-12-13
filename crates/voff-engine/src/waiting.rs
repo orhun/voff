@@ -122,7 +122,7 @@ impl<R: Repository + 'static> Engine<R> {
             .filter(|task| session_tasks.contains(&task.id))
             .collect::<Vec<_>>();
         let dependencies = self.session_dependencies().await?;
-        let events = self.repo.events(self.session).await?;
+        let events = self.session_log().await?;
         for task in &tasks {
             if let Some(reason) = unannounced_human_wait(task, &tasks, &dependencies, &events) {
                 Box::pin(self.record(

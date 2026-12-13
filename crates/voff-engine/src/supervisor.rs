@@ -148,20 +148,26 @@ impl<R: Repository + 'static> Engine<R> {
             .into_iter()
             .filter(|task| session_tasks.contains(&task.id))
             .collect::<Vec<_>>();
-        if self
-            .repo
-            .approvals(self.session)
-            .await?
-            .iter()
-            .any(|approval| {
-                approval.decision == ApprovalDecision::Pending
-                    && approval.action != "provider.continue"
-                    && tasks.iter().any(|task| {
-                        task.id == approval.task_id && task.status == TaskStatus::WaitingApproval
-                    })
-            })
-        {
-            return Ok(true);
+        let events = self.session_log().await?;
+        for approval in self.session_approvals().await?.iter().filter(|approval| {
+            approval.decision == ApprovalDecision::Pending
+                && approval.action != "provider.continue"
+                && tasks.iter().any(|task| {
+                    task.id == approval.task_id && task.status == TaskStatus::WaitingApproval
+                })
+        }) {
+            // An approval only a person can give is work for the
+            // supervisor until it has been announced, not after.
+            let announced = events
+                .iter()
+                .rev()
+                .find(|event| event.task_id == Some(approval.task_id))
+                .is_some_and(|event| {
+                    matches!(event.kind, CanonicalEventKind::AwaitingHumanDecision { .. })
+                });
+            if !announced || self.approval_route(approval).await.0 != policy::Route::Person {
+                return Ok(true);
+            }
         }
         let dependencies = self.session_dependencies().await?;
         let startable = |task: &Task| {
@@ -183,7 +189,6 @@ impl<R: Repository + 'static> Engine<R> {
         if tasks.iter().any(startable) {
             return Ok(true);
         }
-        let events = self.repo.events(self.session).await?;
         Ok(tasks.iter().any(|task| {
             coordination::recovery_pending(task, &tasks, &events)
                 || coordination::resumable_dependency_failure(task, &tasks, &dependencies, &events)

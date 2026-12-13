@@ -35,6 +35,8 @@ pub struct Call<'a> {
     pub nth: usize,
     /// Owner name for work; "Lead" for reviews.
     pub agent: &'a str,
+    /// The request's messages, joined: what the model was shown.
+    pub transcript: &'a str,
 }
 
 pub type Script = dyn Fn(&Call<'_>) -> Option<Response> + Send + Sync;
@@ -144,6 +146,7 @@ impl ModelProvider for Team {
             kind,
             nth,
             agent: &agent,
+            transcript: &text,
         };
         let pause = (call.kind == Kind::Work)
             .then(|| self.delays.lock().unwrap().get(&agent).copied())
@@ -272,24 +275,60 @@ pub fn worker(call: &Call<'_>) -> Response {
     match (checkpoints.is_empty(), reports.last()) {
         (true, _) => patch(&format!("{dir}/value-{}.txt", call.task.id), "value=1"),
         (false, None) => test_call(call),
+        // A later patch by another task voided the check (the working
+        // tree is shared unless worktrees are on): check again.
+        (false, Some(_)) if verification_voided(call) => test_call(call),
         (false, Some(report)) => complete(call, &[report.id]),
     }
 }
 
-/// The Lead delegates once; later turns complete from its own records.
+/// Whether the latest word on this task's verification is that a later
+/// patch voided it.
+pub fn verification_voided(call: &Call<'_>) -> bool {
+    let rejected = call
+        .transcript
+        .rfind("requires successful verification appropriate to the request after the latest workspace patch");
+    let verified = [
+        "Verification succeeded",
+        "This exact verification already passed",
+        "The previously recorded verification is valid",
+    ]
+    .iter()
+    .filter_map(|said| call.transcript.rfind(said))
+    .max();
+    rejected > verified
+}
+
+/// The Lead delegates once; its later turn accepts the root, citing the
+/// test reports of the completed delegated work.
 pub fn lead(call: &Call<'_>) -> Response {
     if latest_children(call).is_empty() {
         crate::common::call("task.delegate", phase_one_plan())
     } else {
-        let ids = call
-            .artifacts
-            .iter()
-            .filter(|a| a.producer == call.task.id)
-            .map(|a| a.id)
-            .take(1)
-            .collect::<Vec<_>>();
-        complete(call, &ids)
+        complete(call, &delegated_reports(call))
     }
+}
+
+/// Test reports of the completed tasks below this one.
+pub fn delegated_reports(call: &Call<'_>) -> Vec<ArtifactId> {
+    let mut below = vec![call.task.id];
+    let mut found = Vec::new();
+    while let Some(parent) = below.pop() {
+        for child in call
+            .tasks
+            .iter()
+            .filter(|t| t.parent == Some(parent) && t.status == TaskStatus::Completed)
+        {
+            below.push(child.id);
+            found.extend(
+                call.artifacts
+                    .iter()
+                    .filter(|a| a.producer == child.id && a.kind == "test_report")
+                    .map(|a| a.id),
+            );
+        }
+    }
+    found
 }
 
 pub fn default_response(call: &Call<'_>) -> Response {
@@ -323,7 +362,7 @@ pub fn agents(options: &Options) -> Vec<AgentProfile> {
     let mut lead = profile("Lead", &["task.delegate", "file.patch", "process.test"]);
     lead.allowed_targets = vec!["Api".into(), "Ui".into(), "Integrator".into()];
     lead.delegation_limits = Some(TaskLimits {
-        max_children: 3,
+        max_children: options.max_children.unwrap_or(3),
         max_delegation_depth: options
             .max_delegation_depth
             .unwrap_or(TaskLimits::default().max_delegation_depth),
@@ -345,6 +384,15 @@ pub struct Options {
     pub heartbeat_period: Option<Duration>,
     pub max_repairs: Option<u32>,
     pub max_turns: Option<u32>,
+    /// The Lead's child limit (per milestone); None keeps 3.
+    pub max_children: Option<u16>,
+    /// Run every delegated item in its own git worktree.
+    pub worktrees: bool,
+    /// Context limits in tokens from the configuration, by model.
+    pub context_limits: HashMap<String, u64>,
+    /// The project's allow-list, written to `.voff/policy.json` before the
+    /// engine starts; empty writes no policy file.
+    pub allowed_commands: Vec<Vec<String>>,
 }
 
 impl Default for Options {
@@ -355,6 +403,10 @@ impl Default for Options {
             heartbeat_period: None,
             max_repairs: None,
             max_turns: None,
+            max_children: None,
+            worktrees: false,
+            context_limits: HashMap::new(),
+            allowed_commands: Vec::new(),
         }
     }
 }
@@ -368,6 +420,14 @@ pub fn engine<R: Repository + 'static>(
     workspace: &std::path::Path,
     options: &Options,
 ) -> Arc<Engine<R>> {
+    if !options.allowed_commands.is_empty() {
+        std::fs::create_dir_all(workspace.join(".voff")).unwrap();
+        std::fs::write(
+            workspace.join(".voff/policy.json"),
+            serde_json::json!({ "allowed_commands": options.allowed_commands }).to_string(),
+        )
+        .unwrap();
+    }
     let (tx, mut rx) = mpsc::channel::<EngineEvent>(1024);
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let mut engine = Engine::new(repo, team, session, tx)
@@ -385,7 +445,15 @@ pub fn engine<R: Repository + 'static>(
     if let Some(turns) = options.max_turns {
         engine = engine.with_max_turns(turns);
     }
-    Arc::new(engine.with_safe_workflow(workspace).unwrap())
+    let engine = engine
+        .with_context_limits(options.context_limits.clone())
+        .with_safe_workflow(workspace)
+        .unwrap();
+    Arc::new(if options.worktrees {
+        engine.with_worktrees().unwrap()
+    } else {
+        engine
+    })
 }
 
 pub struct Fixture {

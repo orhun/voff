@@ -19,14 +19,28 @@ pub const PROJECT_POLICY_PATH: &str = ".voff/policy.json";
 pub const CHECKED_FILE: &str = "{file}";
 const DEFAULT_MAX_PATCH_LINES: usize = 400;
 const CHECK_TIMEOUT_SECONDS: u64 = 60;
+/// A whole-project check compiles or type-checks the project.
+const PROJECT_CHECK_TIMEOUT_SECONDS: u64 = 600;
+/// Left out of a project check's private copy: version control and Voff's
+/// own state.
+const NOT_COPIED: &[&str] = &[".git", ".voff"];
+/// Build caches a project check reuses from the working tree instead of a
+/// copy: they are large, and `tsc` needs the installed packages.
+const SHARED_CACHES: &[&str] = &["target", "node_modules"];
 const CHECK_OUTPUT_CHARS: usize = 4_000;
 
 fn default_max_patch_lines() -> usize {
     DEFAULT_MAX_PATCH_LINES
 }
 
-/// A parse or lint command run on every patched file with one of its
-/// extensions, before any review.
+/// A command run before any review on every patch that changes a file
+/// with one of its extensions.
+///
+/// With `{file}` in its arguments it judges one file: it runs on a private
+/// copy of each proposed file (`node --check {file}`). Without it, it
+/// judges the whole project: it runs at the root of a private copy of the
+/// task's working tree with the whole patch set applied (`cargo check`,
+/// `tsc --noEmit`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchCheck {
@@ -35,6 +49,50 @@ pub struct PatchCheck {
     pub program: String,
     /// Arguments; `{file}` is replaced by the path of the proposed content.
     pub args: Vec<String>,
+}
+
+impl PatchCheck {
+    /// Whether it judges the whole project rather than one file.
+    #[must_use]
+    pub fn whole_project(&self) -> bool {
+        !self.args.iter().any(|arg| arg.contains(CHECKED_FILE))
+    }
+
+    fn covers(&self, path: &Path) -> bool {
+        let extension = path
+            .extension()
+            .map(|extension| extension.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.extensions.contains(&extension)
+    }
+}
+
+/// Copy a working tree for a project check: everything but version
+/// control and Voff's state, with build caches linked, not copied.
+fn copy_working_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_text = name.to_string_lossy();
+        let source = entry.path();
+        let target = to.join(&name);
+        let kind = entry.file_type()?;
+        if NOT_COPIED.contains(&name_text.as_ref()) || kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            if SHARED_CACHES.contains(&name_text.as_ref()) {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&source, &target)?;
+                continue;
+            }
+            std::fs::create_dir_all(&target)?;
+            copy_working_tree(&source, &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(&source, &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// The project's policy file.
@@ -135,13 +193,13 @@ impl ProjectPolicy {
 /// The default policy for the workspace at `root`, from the languages its
 /// files show, or `None` when no known language is found.
 ///
-/// A check runs on a private copy of one proposed file, so only commands
-/// that judge a single file are checks (`node --check`, `ruff check`,
-/// `python3 -m py_compile`). Commands that judge the whole project
-/// (`cargo check`, `tsc --noEmit`) cannot see a patch before it is applied;
-/// they are allow-listed instead, so a worker can run them without a review
-/// after its patch is applied. A check is added only when its program is
-/// on `PATH`: a missing program would fail every patch it covers.
+/// File checks run on a private copy of one proposed file (`node --check`,
+/// `ruff check`, `python3 -m py_compile`); whole-project checks
+/// (`cargo check`, `tsc --noEmit`) run in a private copy of the task's
+/// working tree with the patch applied, so they see the patch before it
+/// is. They are also allow-listed, so a worker can run them after its
+/// patch. A check is added only when its program is on `PATH`: a missing
+/// program would fail every patch it covers.
 #[must_use]
 pub fn default_project_policy(root: &Path) -> Option<ProjectPolicy> {
     default_project_policy_with(root, &program_on_path)
@@ -158,6 +216,13 @@ fn default_project_policy_with(
     let mut found = false;
     if has("Cargo.toml") {
         found = true;
+        if installed("cargo") {
+            policy.checks.push(PatchCheck {
+                extensions: words(&["rs"]),
+                program: "cargo".into(),
+                args: words(&["check", "--quiet", "--all-targets"]),
+            });
+        }
         policy
             .allowed_commands
             .push(words(&["cargo", "check", "*"]));
@@ -165,6 +230,13 @@ fn default_project_policy_with(
     }
     if has("tsconfig.json") {
         found = true;
+        if installed("npx") {
+            policy.checks.push(PatchCheck {
+                extensions: words(&["ts", "tsx", "mts", "cts"]),
+                program: "npx".into(),
+                args: words(&["--no-install", "tsc", "--noEmit"]),
+            });
+        }
         policy
             .allowed_commands
             .push(words(&["npx", "--no-install", "tsc", "--noEmit"]));
@@ -254,23 +326,83 @@ fn write_project_policy_if_absent(
     Ok(Some(path))
 }
 
+/// Project files that configure the checks: a check's verdict depends on
+/// them as much as on the patched files.
+pub const CHECK_CONFIGURATION: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "clippy.toml",
+    ".clippy.toml",
+    "rustfmt.toml",
+    ".rustfmt.toml",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "tsconfig.json",
+    "jsconfig.json",
+    ".eslintrc",
+    ".eslintrc.json",
+    ".eslintrc.js",
+    "eslint.config.js",
+    "eslint.config.mjs",
+    ".prettierrc",
+    "pyproject.toml",
+    "ruff.toml",
+    ".ruff.toml",
+    "setup.cfg",
+    "setup.py",
+    "requirements.txt",
+    "mypy.ini",
+    "tox.ini",
+];
+
+/// Digest of the check configuration at the root of a working tree. A
+/// missing file is part of the digest too, so adding one counts as a
+/// change.
+pub(super) fn configuration_digest(root: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for name in CHECK_CONFIGURATION {
+        hasher.update(name.as_bytes());
+        match std::fs::read(root.join(name)) {
+            Ok(bytes) => {
+                hasher.update([1]);
+                hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+                hasher.update(bytes);
+            }
+            Err(_) => hasher.update([0]),
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
 /// Verdicts of project checks run before the approval lock, by the exact
-/// files they judged.
+/// files they judged and the configuration they ran under.
 #[derive(Default)]
 pub(super) struct EarlyChecks {
-    verdicts: Vec<(CheckedFiles, Option<String>)>,
+    verdicts: Vec<(CheckedFiles, String, Option<String>)>,
 }
 
 impl EarlyChecks {
     /// The early verdict for these proposals, if they are the ones it
-    /// judged: same paths, same proposed content, and the workspace files
-    /// still have the digests they had then. `None` means check again.
-    pub(super) fn verdict_for(&self, proposals: &[PatchProposal]) -> Option<Option<String>> {
+    /// judged: same paths, same proposed content, the workspace files still
+    /// have the digests they had then, and so does the check
+    /// configuration. `None` means check again.
+    pub(super) fn verdict_for(
+        &self,
+        proposals: &[PatchProposal],
+        configuration: &str,
+    ) -> Option<Option<String>> {
         let key = checked_key(proposals);
         self.verdicts
             .iter()
-            .find(|(judged, _)| *judged == key)
-            .map(|(_, verdict)| verdict.clone())
+            .find(|(judged, judged_configuration, _)| {
+                *judged == key && judged_configuration == configuration
+            })
+            .map(|(_, _, verdict)| verdict.clone())
     }
 }
 
@@ -320,6 +452,12 @@ pub struct ActionFacts {
     pub allow_listed: bool,
     /// The action's arguments could not be read; it goes to a person.
     pub unreadable: bool,
+    /// A plan amendment drops or changes a gate check of a milestone that
+    /// has started.
+    pub weakens_gates: bool,
+    /// A root's completion whose work was all delegated, each part
+    /// reviewed, checked by Voff against its criteria and gates.
+    pub delegated_acceptance: bool,
 }
 
 const DEPENDENCY_MANIFESTS: &[&str] = &[
@@ -473,11 +611,26 @@ pub const RULES: &[Rule] = &[
     ("person: network access", uses_network, Route::Person),
     ("person: deletion", deletes, Route::Person),
     (
+        "person: repository setup or delivery to the user's branch",
+        |facts| {
+            matches!(
+                facts.action.as_str(),
+                "workspace.git_init" | "workspace.deliver"
+            )
+        },
+        Route::Person,
+    ),
+    (
+        "person: removes or changes a gate check of a started milestone",
+        |facts| facts.weakens_gates,
+        Route::Person,
+    ),
+    (
         "automatic: task start authority",
         |facts| {
             matches!(
                 facts.action.as_str(),
-                "file.read" | "task.delegate" | "task.plan" | "review.request"
+                "file.read" | "task.delegate" | "task.plan" | "plan.amend" | "review.request"
             )
         },
         Route::Automatic,
@@ -503,6 +656,11 @@ pub const RULES: &[Rule] = &[
         "lead: patch no project check covers",
         |facts| facts.action == "file.patch",
         Route::LeadReview,
+    ),
+    (
+        "automatic: root acceptance of reviewed delegated work, checked against its criteria and gates",
+        |facts| facts.action == "task.complete" && facts.delegated_acceptance,
+        Route::Automatic,
     ),
     (
         "lead: completion with its full diff and evidence",
@@ -558,14 +716,11 @@ impl<R: Repository + 'static> Engine<R> {
     /// before it.
     pub(super) fn patch_proposals(
         &self,
+        workspace: &ScopedWorkspace,
         id: TaskId,
         task: &Task,
         args: PatchArguments,
     ) -> Result<(Vec<PatchProposal>, Option<String>), EngineError> {
-        let workspace = self
-            .workspace
-            .as_ref()
-            .ok_or(EngineError::WorkflowNotConfigured)?;
         let mut proposals = Vec::new();
         for patch in args.into_patches() {
             if !integrated::task_owns_path(task, &patch.path) {
@@ -612,6 +767,9 @@ impl<R: Repository + 'static> Engine<R> {
         response: &[ProviderEvent],
     ) -> EarlyChecks {
         let mut checks = EarlyChecks::default();
+        let Ok(workspace) = self.task_workspace(task).await else {
+            return checks;
+        };
         for event in response {
             let ProviderEvent::ToolRequest(call) = event else {
                 continue;
@@ -625,11 +783,15 @@ impl<R: Repository + 'static> Engine<R> {
             if validate_patch_batch(&args).is_err() || args.has_placeholder() {
                 continue;
             }
-            let Ok((proposals, None)) = self.patch_proposals(id, task, args) else {
+            let Ok((proposals, None)) = self.patch_proposals(&workspace, id, task, args) else {
                 continue;
             };
-            if let Ok(verdict) = Box::pin(self.precheck_patch(&proposals)).await {
-                checks.verdicts.push((checked_key(&proposals), verdict));
+            // Read before the check runs, so a change while it runs counts.
+            let configuration = configuration_digest(workspace.root());
+            if let Ok(verdict) = Box::pin(self.precheck_patch(&workspace, &proposals)).await {
+                checks
+                    .verdicts
+                    .push((checked_key(&proposals), configuration, verdict));
             }
         }
         checks
@@ -637,12 +799,9 @@ impl<R: Repository + 'static> Engine<R> {
 
     pub(super) async fn precheck_patch(
         &self,
+        workspace: &ScopedWorkspace,
         proposals: &[PatchProposal],
     ) -> Result<Option<String>, EngineError> {
-        let workspace = self
-            .workspace
-            .as_ref()
-            .ok_or(EngineError::WorkflowNotConfigured)?;
         let mut lines = 0;
         for proposal in proposals {
             let current = if workspace.existing_len(&proposal.path)?.is_some() {
@@ -659,10 +818,7 @@ impl<R: Repository + 'static> Engine<R> {
                 "the patch set changes {lines} lines, more than the project's limit of {limit}; split the change into smaller patches"
             )));
         }
-        let executor = self
-            .executor
-            .as_ref()
-            .ok_or(EngineError::WorkflowNotConfigured)?;
+        let executor = ControlledExecutor::new(workspace.root())?;
         for proposal in proposals {
             let extension = proposal
                 .path
@@ -673,7 +829,7 @@ impl<R: Repository + 'static> Engine<R> {
                 .project_policy
                 .checks
                 .iter()
-                .filter(|check| check.extensions.contains(&extension))
+                .filter(|check| !check.whole_project() && check.extensions.contains(&extension))
             {
                 // The proposed content is checked in a private copy; the
                 // workspace is not touched before an approval.
@@ -721,6 +877,71 @@ impl<R: Repository + 'static> Engine<R> {
                 }
             }
         }
+        Box::pin(self.whole_project_checks(workspace, proposals)).await
+    }
+
+    /// Run the whole-project checks that cover the patch set in a private
+    /// copy of the task's working tree with every proposal applied. The
+    /// working tree itself is not touched before an approval.
+    async fn whole_project_checks(
+        &self,
+        workspace: &ScopedWorkspace,
+        proposals: &[PatchProposal],
+    ) -> Result<Option<String>, EngineError> {
+        let checks = self
+            .project_policy
+            .checks
+            .iter()
+            .filter(|check| check.whole_project())
+            .filter(|check| {
+                proposals
+                    .iter()
+                    .any(|proposal| check.covers(&proposal.path))
+            })
+            .collect::<Vec<_>>();
+        if checks.is_empty() {
+            return Ok(None);
+        }
+        let scratch = tempfile::tempdir().map_err(ToolError::Io)?;
+        let copy = scratch.path().canonicalize().map_err(ToolError::Io)?;
+        copy_working_tree(workspace.root(), &copy).map_err(ToolError::Io)?;
+        for proposal in proposals {
+            let path = copy.join(&proposal.path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(ToolError::Io)?;
+            }
+            std::fs::write(&path, &proposal.replacement).map_err(ToolError::Io)?;
+        }
+        let executor = ControlledExecutor::new(&copy)?;
+        let copy_text = copy.to_string_lossy().into_owned();
+        for check in checks {
+            let spec = CommandSpec {
+                program: check.program.clone(),
+                args: check.args.clone(),
+                cwd: copy.clone(),
+                timeout_seconds: PROJECT_CHECK_TIMEOUT_SECONDS,
+                output_limit: 64 * 1024,
+            };
+            let failure = match executor
+                .execute(&spec, ExecutionGrant::project_check())
+                .await
+            {
+                Ok(result) if result.exit_code == Some(0) => None,
+                Ok(result) => Some(format!(
+                    "exited with {:?}:\n{}",
+                    result.exit_code,
+                    bounded(&result.output.replace(&copy_text, "."))
+                )),
+                Err(error) => Some(format!("could not run: {error}")),
+            };
+            if let Some(failure) = failure {
+                return Ok(Some(format!(
+                    "the project check `{} {}` with this patch applied {failure}",
+                    check.program,
+                    check.args.join(" ")
+                )));
+            }
+        }
         Ok(None)
     }
 }
@@ -728,7 +949,11 @@ impl<R: Repository + 'static> Engine<R> {
 impl<R: Repository + 'static> Engine<R> {
     /// The facts the rule table looks at, read from the approval itself
     /// and the workspace.
-    pub(super) fn action_facts(&self, approval: &Approval) -> ActionFacts {
+    pub(super) fn action_facts(
+        &self,
+        approval: &Approval,
+        workspace: Option<&ScopedWorkspace>,
+    ) -> ActionFacts {
         let mut facts = ActionFacts {
             action: approval.action.clone(),
             ..ActionFacts::default()
@@ -746,7 +971,7 @@ impl<R: Repository + 'static> Engine<R> {
                             .replacement
                             .as_deref()
                             .is_some_and(|text| text.trim().is_empty())
-                            && self.workspace.as_ref().is_some_and(|workspace| {
+                            && workspace.is_some_and(|workspace| {
                                 workspace
                                     .existing_len(&patch.path)
                                     .is_ok_and(|len| len.is_some_and(|len| len > 0))
@@ -773,14 +998,43 @@ impl<R: Repository + 'static> Engine<R> {
     }
 
     /// Who approves this approval, by the rule table.
-    pub(super) fn approval_route(&self, approval: &Approval) -> (Route, &'static str) {
-        route(&self.action_facts(approval))
+    /// Facts about files are read in the approval's own working tree.
+    pub(super) async fn approval_route(&self, approval: &Approval) -> (Route, &'static str) {
+        let workspace = self.workspace_of(approval.task_id).await.ok();
+        let mut facts = self.action_facts(approval, workspace.as_ref());
+        facts.delegated_acceptance = self.is_delegated_root_acceptance(approval).await;
+        if approval.action == "plan.amend" {
+            match self.amendment_weakens_gates(approval).await {
+                Some(weakens) => facts.weakens_gates = weakens,
+                None => facts.unreadable = true,
+            }
+        }
+        route(&facts)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_setup_and_delivery_always_need_a_person() {
+        for action in ["workspace.git_init", "workspace.deliver"] {
+            let facts = ActionFacts {
+                action: action.into(),
+                checked: true,
+                allow_listed: true,
+                ..ActionFacts::default()
+            };
+            assert_eq!(
+                route(&facts),
+                (
+                    Route::Person,
+                    "person: repository setup or delivery to the user's branch"
+                )
+            );
+        }
+    }
 
     fn proposal(path: &str, base_digest: &str, replacement: &str) -> PatchProposal {
         PatchProposal {
@@ -797,21 +1051,45 @@ mod tests {
     fn an_early_verdict_is_reused_only_for_unchanged_files() {
         let judged = vec![proposal("app.js", "d1", "new"), proposal("b.js", "d2", "b")];
         let checks = EarlyChecks {
-            verdicts: vec![(checked_key(&judged), Some("failed".into()))],
+            verdicts: vec![(checked_key(&judged), "c1".into(), Some("failed".into()))],
         };
         // Built again under the lock: new artifact IDs, same files.
         let again = vec![proposal("app.js", "d1", "new"), proposal("b.js", "d2", "b")];
-        assert_eq!(checks.verdict_for(&again), Some(Some("failed".into())));
+        assert_eq!(
+            checks.verdict_for(&again, "c1"),
+            Some(Some("failed".into()))
+        );
         // A workspace file changed since the early check: check again.
         let changed = vec![proposal("app.js", "d9", "new"), proposal("b.js", "d2", "b")];
-        assert_eq!(checks.verdict_for(&changed), None);
+        assert_eq!(checks.verdict_for(&changed, "c1"), None);
         // Different proposed content, or a different set of files.
         let other = vec![
             proposal("app.js", "d1", "newer"),
             proposal("b.js", "d2", "b"),
         ];
-        assert_eq!(checks.verdict_for(&other), None);
-        assert_eq!(checks.verdict_for(&judged[..1]), None);
+        assert_eq!(checks.verdict_for(&other, "c1"), None);
+        assert_eq!(checks.verdict_for(&judged[..1], "c1"), None);
+        // The check configuration changed since: check again.
+        assert_eq!(checks.verdict_for(&again, "c2"), None);
+    }
+
+    #[test]
+    fn the_configuration_digest_sees_every_configuration_file() {
+        let root = project(&[("app.js", "x")]);
+        let before = configuration_digest(root.path());
+        // Unrelated files do not count.
+        std::fs::write(root.path().join("other.js"), "y").unwrap();
+        assert_eq!(configuration_digest(root.path()), before);
+        for name in CHECK_CONFIGURATION {
+            let path = root.path().join(name);
+            std::fs::write(&path, "a").unwrap();
+            let added = configuration_digest(root.path());
+            assert_ne!(added, before, "{name}");
+            std::fs::write(&path, "b").unwrap();
+            assert_ne!(configuration_digest(root.path()), added, "{name}");
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(configuration_digest(root.path()), before, "{name}");
+        }
     }
 
     fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
@@ -892,6 +1170,54 @@ mod tests {
             write_project_policy_if_absent(root.path(), &policy).unwrap();
             assert_eq!(ProjectPolicy::load(root.path()).unwrap(), policy);
         }
+    }
+
+    #[test]
+    fn rust_and_typescript_get_whole_project_checks() {
+        let installed = &["cargo", "npx", "node"];
+        let rust = defaults(&[("Cargo.toml", "[package]")], installed).unwrap();
+        assert_eq!(
+            summary(&rust).0,
+            ["cargo check --quiet --all-targets".to_owned()]
+        );
+        assert!(rust.checks[0].whole_project());
+        assert_eq!(rust.checks[0].extensions, ["rs"]);
+        let typescript = defaults(&[("tsconfig.json", "{}")], installed).unwrap();
+        assert_eq!(
+            summary(&typescript).0,
+            [
+                "npx --no-install tsc --noEmit".to_owned(),
+                "node --check {file}".to_owned()
+            ]
+        );
+        assert!(typescript.checks[0].whole_project());
+        assert!(!typescript.checks[1].whole_project());
+        // Both stay allow-listed for workers to run after a patch.
+        assert!(rust.allows_command(&["cargo".into(), "check".into()]));
+        assert!(typescript.allows_command(&[
+            "npx".into(),
+            "--no-install".into(),
+            "tsc".into(),
+            "--noEmit".into()
+        ]));
+    }
+
+    #[test]
+    fn a_project_check_copy_leaves_out_git_and_links_caches() {
+        let from = project(&[("Cargo.toml", "[package]")]);
+        std::fs::create_dir_all(from.path().join("src")).unwrap();
+        std::fs::write(from.path().join("src/lib.rs"), "").unwrap();
+        for dir in [".git", ".voff", "target"] {
+            std::fs::create_dir_all(from.path().join(dir)).unwrap();
+            std::fs::write(from.path().join(dir).join("x"), "").unwrap();
+        }
+        let to = tempfile::tempdir().unwrap();
+        copy_working_tree(from.path(), to.path()).unwrap();
+        assert!(to.path().join("src/lib.rs").is_file());
+        assert!(!to.path().join(".git").exists());
+        assert!(!to.path().join(".voff").exists());
+        let target = std::fs::symlink_metadata(to.path().join("target")).unwrap();
+        assert!(target.file_type().is_symlink());
     }
 
     #[test]
@@ -1122,6 +1448,27 @@ mod tests {
                 action("shell.exec"),
                 Route::Person,
                 "person: unknown action",
+            ),
+            (
+                action("plan.amend"),
+                Route::Automatic,
+                "automatic: task start authority",
+            ),
+            (
+                ActionFacts {
+                    delegated_acceptance: true,
+                    ..action("task.complete")
+                },
+                Route::Automatic,
+                "automatic: root acceptance of reviewed delegated work, checked against its criteria and gates",
+            ),
+            (
+                ActionFacts {
+                    weakens_gates: true,
+                    ..action("plan.amend")
+                },
+                Route::Person,
+                "person: removes or changes a gate check of a started milestone",
             ),
         ];
         for (facts, expected, rule) in rows {

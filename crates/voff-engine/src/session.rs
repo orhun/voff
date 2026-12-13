@@ -16,6 +16,19 @@ pub const DEFAULT_CONTEXT_WINDOW_CHARS: usize = 400_000;
 /// Characters per token when a model's token limit becomes characters;
 /// low on purpose, since code tokenizes densely.
 const CHARS_PER_TOKEN: u64 = 3;
+
+/// A context window in characters from, in order: the configured limit,
+/// the provider's reported limit, the known models table, the default.
+/// Limits are in tokens; zero counts as unknown.
+pub(super) fn context_window(configured: Option<u64>, reported: Option<u64>, model: &str) -> usize {
+    configured
+        .filter(|tokens| *tokens > 0)
+        .or_else(|| reported.filter(|tokens| *tokens > 0))
+        .or_else(|| voff_provider::known_context_limit(model))
+        .map_or(DEFAULT_CONTEXT_WINDOW_CHARS, |tokens| {
+            usize::try_from(tokens.saturating_mul(CHARS_PER_TOKEN)).unwrap_or(usize::MAX)
+        })
+}
 /// Share of the context window a transcript may fill before it is condensed.
 const CONDENSE_AT_PERCENT: usize = 60;
 /// The most recent entries are never condensed.
@@ -107,10 +120,19 @@ impl<R: Repository + 'static> Engine<R> {
         self
     }
 
+    /// Context limits, in tokens, that the configuration sets per model.
+    /// They come before anything a provider reports.
+    #[must_use]
+    pub fn with_context_limits(mut self, limits: HashMap<String, u64>) -> Self {
+        self.configured_context_limits = limits;
+        self
+    }
+
     /// The context window of `model` on the provider at `route`, in
-    /// characters: a fixed window if one was set, else the model's limit
-    /// from the provider's model list, else the default. The answer is kept
-    /// per model; a failed model list is asked again next time.
+    /// characters: a fixed window if one was set, else the first of the
+    /// configured limit, the limit the provider's model list reports, the
+    /// known models table and the default. The answer is kept per model; a
+    /// failed model list is asked again next time.
     pub(super) async fn context_window_chars(
         &self,
         provider: &Arc<dyn ModelProvider>,
@@ -120,21 +142,22 @@ impl<R: Repository + 'static> Engine<R> {
         if let Some(chars) = self.context_window_override {
             return chars;
         }
+        let configured = self.configured_context_limits.get(model).copied();
+        if configured.is_some() {
+            return context_window(configured, None, model);
+        }
         let key = (route.to_owned(), model.to_owned());
         if let Some(chars) = self.known_context_windows().get(&key) {
             return *chars;
         }
         let Ok(models) = provider.models().await else {
-            return DEFAULT_CONTEXT_WINDOW_CHARS;
+            return context_window(None, None, model);
         };
-        let chars = models
+        let reported = models
             .iter()
             .find(|descriptor| descriptor.id == model)
-            .and_then(|descriptor| descriptor.context_limit)
-            .filter(|tokens| *tokens > 0)
-            .map_or(DEFAULT_CONTEXT_WINDOW_CHARS, |tokens| {
-                usize::try_from(tokens.saturating_mul(CHARS_PER_TOKEN)).unwrap_or(usize::MAX)
-            });
+            .and_then(|descriptor| descriptor.context_limit);
+        let chars = context_window(None, reported, model);
         self.known_context_windows().insert(key, chars);
         chars
     }
@@ -156,7 +179,7 @@ impl<R: Repository + 'static> Engine<R> {
         let Some(last) = entries.last() else {
             return Ok(None);
         };
-        let events = self.repo.events(self.session).await?;
+        let events = self.session_log().await?;
         let cursor = usize::try_from(last.cursor)
             .unwrap_or(usize::MAX)
             .min(events.len());
@@ -199,7 +222,7 @@ impl<R: Repository + 'static> Engine<R> {
         task: &Task,
         messages: &[CanonicalMessage],
     ) -> Result<(), EngineError> {
-        let cursor = self.repo.events(self.session).await?.len() as u64;
+        let cursor = self.session_log().await?.len() as u64;
         for (seq, message) in messages.iter().enumerate() {
             self.repo
                 .append_transcript(TranscriptEntry {
@@ -257,7 +280,7 @@ impl<R: Repository + 'static> Engine<R> {
             content = "(no output)".into();
         }
         let seq = self.repo.transcript(task).await?.len();
-        let cursor = self.repo.events(self.session).await?.len() as u64;
+        let cursor = self.session_log().await?.len() as u64;
         self.repo
             .append_transcript(TranscriptEntry {
                 task_id: task,
@@ -351,5 +374,36 @@ impl<R: Repository + 'static> Engine<R> {
             }
         }
         Ok(updates)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn chars(tokens: u64) -> usize {
+        (tokens * CHARS_PER_TOKEN) as usize
+    }
+
+    /// Configuration first, then what the provider reports, then the known
+    /// models table, then the default.
+    #[test]
+    fn the_context_window_sources_come_in_order() {
+        // A provider that reports nothing (OpenAI, Codex).
+        assert_eq!(context_window(Some(50_000), None, "gpt-5"), chars(50_000));
+        assert_eq!(context_window(None, None, "gpt-5"), chars(272_000));
+        assert_eq!(
+            context_window(None, None, "an-unknown-model"),
+            DEFAULT_CONTEXT_WINDOW_CHARS
+        );
+        // A provider that reports a limit: the configuration still wins,
+        // and the report beats the table.
+        assert_eq!(
+            context_window(Some(50_000), Some(90_000), "gpt-5"),
+            chars(50_000)
+        );
+        assert_eq!(context_window(None, Some(90_000), "gpt-5"), chars(90_000));
+        // Zero is no limit at all.
+        assert_eq!(context_window(Some(0), Some(0), "gpt-5"), chars(272_000));
     }
 }

@@ -35,7 +35,7 @@ async fn a_patch_that_fails_the_project_check_never_reaches_review() {
     let run = start_in(
         |root| node_check(root, ""),
         |c| match (&c.kind, c.agent) {
-            (Kind::Work, "Lead") => Some(delegate()),
+            (Kind::Work, "Lead") => Some(delegate_or_accept(c)),
             (Kind::Work, "Api") if !patched(c) && c.nth == 0 => Some(calls(&[
                 (
                     "file.patch",
@@ -101,7 +101,7 @@ async fn a_patch_over_the_size_limit_never_reaches_review() {
     let run = start_in(
         |root| node_check(root, r#","max_patch_lines":4"#),
         move |c| match (&c.kind, c.agent) {
-            (Kind::Work, "Lead") => Some(delegate()),
+            (Kind::Work, "Lead") => Some(delegate_or_accept(c)),
             (Kind::Work, "Api") if !patched(c) && c.nth == 0 => Some(calls(&[(
                 "file.patch",
                 serde_json::json!({"path": "app.js", "replacement": big}),
