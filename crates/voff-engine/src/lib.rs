@@ -5,6 +5,7 @@ mod coordination;
 mod integrated;
 mod loops;
 mod policy;
+mod projection;
 mod session;
 mod supervisor;
 mod waiting;
@@ -140,7 +141,8 @@ pub struct Engine<R: Repository> {
     context_windows: std::sync::Mutex<HashMap<(String, String), usize>>,
     /// The session's task IDs and the event cursor they were read up to.
     /// Events are append-only, so each pass reads only newer events.
-    session_task_ids: std::sync::Mutex<(u64, HashSet<TaskId>)>,
+    /// State derived from the session's event log; see `projection`.
+    projection: std::sync::Mutex<projection::SessionProjection>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -513,7 +515,7 @@ impl<R: Repository + 'static> Engine<R> {
             max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
             context_window_override: None,
             context_windows: std::sync::Mutex::new(HashMap::new()),
-            session_task_ids: std::sync::Mutex::new((0, HashSet::new())),
+            projection: std::sync::Mutex::new(projection::SessionProjection::default()),
         }
     }
     /// Longest pause between two background supervisor passes. Events wake
@@ -969,8 +971,7 @@ impl<R: Repository + 'static> Engine<R> {
     }
     pub async fn run_task(&self, id: TaskId) -> Result<(), EngineError> {
         let approved_continuation = self
-            .repo
-            .approvals(self.session)
+            .session_approvals()
             .await?
             .iter()
             .filter(|a| {
@@ -1051,7 +1052,7 @@ impl<R: Repository + 'static> Engine<R> {
         }
         // A task whose model turns are spent fails and is escalated instead
         // of running again.
-        if Box::pin(self.exhaust_spent_turns(id, &self.repo.events(self.session).await?)).await? {
+        if Box::pin(self.exhaust_spent_turns(id, &self.session_log().await?)).await? {
             return Ok(());
         }
         // Actions queued behind an approved decision run without a model
@@ -1261,8 +1262,7 @@ impl<R: Repository + 'static> Engine<R> {
             );
             let user_content = if let Some(previous) = task.retry_of {
                 let proposals = self
-                    .repo
-                    .approvals(self.session)
+                    .session_approvals()
                     .await?
                     .into_iter()
                     .filter(|approval| {
@@ -1273,11 +1273,9 @@ impl<R: Repository + 'static> Engine<R> {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let feedback = self
-                    .repo
-                    .events(self.session)
+                    .task_events(previous)
                     .await?
                     .into_iter()
-                    .filter(|event| event.task_id == Some(previous))
                     .filter_map(|event| match event.kind {
                         CanonicalEventKind::LeadReviewFinished {
                             approved: false,
@@ -1299,7 +1297,7 @@ impl<R: Repository + 'static> Engine<R> {
             };
             let user_content = if task.retry_of.is_none() {
                 let artifacts = self.session_artifacts().await?;
-                let events = self.repo.events(self.session).await?;
+                let events = self.session_log().await?;
                 let feedback_times = events
                     .iter()
                     .filter_map(|event| match event.kind {
@@ -1362,8 +1360,7 @@ impl<R: Repository + 'static> Engine<R> {
             messages
         };
         let approved_continuation = self
-            .repo
-            .approvals(self.session)
+            .session_approvals()
             .await?
             .into_iter()
             .filter(|a| {
@@ -1534,8 +1531,8 @@ impl<R: Repository + 'static> Engine<R> {
         let inspection_evidence = if has_inspections {
             Some((
                 self.session_artifacts().await?,
-                self.repo.approvals(self.session).await?,
-                self.repo.events(self.session).await?,
+                self.session_approvals().await?,
+                self.session_log().await?,
             ))
         } else {
             None
@@ -2254,8 +2251,8 @@ impl<R: Repository + 'static> Engine<R> {
             task,
             request,
             &self.session_tasks().await?,
-            &self.repo.approvals(self.session).await?,
-            &self.repo.events(self.session).await?,
+            &self.session_approvals().await?,
+            &self.session_log().await?,
             &self.session_artifacts().await?,
         ))
     }
@@ -2383,15 +2380,15 @@ impl<R: Repository + 'static> Engine<R> {
                             "could not persist task continuation checkpoint"
                         );
                     }
-                    let has_pending =
-                        self.repo
-                            .approvals(self.session)
-                            .await?
-                            .into_iter()
-                            .any(|candidate| {
-                                candidate.task_id == approval.task_id
-                                    && candidate.decision == ApprovalDecision::Pending
-                            });
+                    let has_pending = self
+                        .repo
+                        .approvals_for_tasks(&[approval.task_id])
+                        .await?
+                        .into_iter()
+                        .any(|candidate| {
+                            candidate.task_id == approval.task_id
+                                && candidate.decision == ApprovalDecision::Pending
+                        });
                     if !has_pending {
                         let inspection_continuing = parent.work.is_none()
                             && matches!(
@@ -2763,8 +2760,7 @@ impl<R: Repository + 'static> Engine<R> {
         let current = self.repo.task(id).await?.ok_or(EngineError::TaskNotFound)?;
         if current.work.is_some() {
             let completion_approval = self
-                .repo
-                .approvals(self.session)
+                .session_approvals()
                 .await?
                 .into_iter()
                 .filter(|approval| {
@@ -2815,8 +2811,7 @@ impl<R: Repository + 'static> Engine<R> {
                 });
                 if !answer_artifact {
                     let approval = self
-                        .repo
-                        .approvals(self.session)
+                        .session_approvals()
                         .await?
                         .into_iter()
                         .find(|approval| {
@@ -2988,7 +2983,7 @@ impl<R: Repository + 'static> Engine<R> {
                     && session_tasks.contains(&dependency.depends_on)
             })
             .collect::<Vec<_>>();
-        let events = self.repo.events(self.session).await?;
+        let events = self.session_log().await?;
         for task in tasks.iter().filter(|task| {
             coordination::resumable_dependency_failure(task, &tasks, &dependencies, &events)
         }) {
@@ -3042,7 +3037,7 @@ impl<R: Repository + 'static> Engine<R> {
             .cloned()
             .collect::<Vec<_>>();
         let dependencies = self.session_dependencies().await?;
-        let events = self.repo.events(self.session).await?;
+        let events = self.session_log().await?;
         // A child under automatic recovery is still active. A queued child
         // whose prerequisite can no longer complete keeps waiting, but its
         // parent must not wait for it.
@@ -3127,6 +3122,14 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(self.repo.artifacts_for_tasks(&ids).await?)
     }
 
+    /// The approvals of every task with an event in this session, read by
+    /// task: the event log is not read again to find them.
+    pub(crate) async fn session_approvals(&self) -> Result<Vec<Approval>, EngineError> {
+        self.refresh_projection().await?;
+        let ids = self.projection().tasks_with_events().collect::<Vec<_>>();
+        Ok(self.repo.approvals_for_tasks(&ids).await?)
+    }
+
     /// The dependencies of this session's tasks.
     pub(crate) async fn session_dependencies(&self) -> Result<Vec<TaskDependency>, EngineError> {
         let ids = self
@@ -3137,32 +3140,41 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(self.repo.dependencies_for_tasks(&ids).await?)
     }
 
-    /// The tasks this session created, retried or delegated. Only events
-    /// recorded since the last call are read; a task never leaves the set.
-    async fn session_task_ids(&self) -> Result<HashSet<TaskId>, EngineError> {
-        let cursor = self.cached_task_ids().0;
-        let (events, next) = self.repo.events_after(self.session, cursor).await?;
-        let mut cache = self.cached_task_ids();
-        cache.1.extend(
-            events
-                .into_iter()
-                .filter(|event| {
-                    matches!(
-                        event.kind,
-                        CanonicalEventKind::TaskCreated
-                            | CanonicalEventKind::TaskRetried { .. }
-                            | CanonicalEventKind::TaskDelegated { .. }
-                    )
-                })
-                .filter_map(|event| event.task_id),
-        );
-        // Two passes may overlap; the set is a union, the cursor the newest.
-        cache.0 = cache.0.max(next);
-        Ok(cache.1.clone())
+    /// Bring the session projection up to date: read only the events
+    /// recorded since its cursor, by this engine or any other writer.
+    async fn refresh_projection(&self) -> Result<(), EngineError> {
+        let from = self.projection().cursor();
+        let (events, next) = self.repo.events_after(self.session, from).await?;
+        self.projection().apply(from, events, next);
+        Ok(())
     }
 
-    fn cached_task_ids(&self) -> std::sync::MutexGuard<'_, (u64, HashSet<TaskId>)> {
-        self.session_task_ids
+    /// The session's event log in `seq` order, from the projection.
+    pub(crate) async fn session_log(
+        &self,
+    ) -> Result<std::sync::Arc<Vec<CanonicalEvent>>, EngineError> {
+        self.refresh_projection().await?;
+        Ok(self.projection().log())
+    }
+
+    /// One task's events in `seq` order, from the projection.
+    pub(crate) async fn task_events(
+        &self,
+        task: TaskId,
+    ) -> Result<Vec<CanonicalEvent>, EngineError> {
+        self.refresh_projection().await?;
+        Ok(self.projection().task_events(task).cloned().collect())
+    }
+
+    /// The tasks this session created, retried or delegated; a task never
+    /// leaves the set.
+    async fn session_task_ids(&self) -> Result<HashSet<TaskId>, EngineError> {
+        self.refresh_projection().await?;
+        Ok(self.projection().task_ids().clone())
+    }
+
+    fn projection(&self) -> std::sync::MutexGuard<'_, projection::SessionProjection> {
+        self.projection
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -3211,8 +3223,7 @@ impl<R: Repository + 'static> Engine<R> {
             .filter(|candidate| candidate.parent == Some(task.id))
             .count();
         let pending_children = self
-            .repo
-            .approvals(self.session)
+            .session_approvals()
             .await?
             .into_iter()
             .filter(|approval| {
@@ -3490,14 +3501,14 @@ impl<R: Repository + 'static> Engine<R> {
         }
     }
     async fn close_pending_approvals(&self, task_id: TaskId) -> Result<(), EngineError> {
-        for mut approval in
-            self.repo
-                .approvals(self.session)
-                .await?
-                .into_iter()
-                .filter(|approval| {
-                    approval.task_id == task_id && approval.decision == ApprovalDecision::Pending
-                })
+        for mut approval in self
+            .repo
+            .approvals_for_tasks(&[task_id])
+            .await?
+            .into_iter()
+            .filter(|approval| {
+                approval.task_id == task_id && approval.decision == ApprovalDecision::Pending
+            })
         {
             approval.decision = ApprovalDecision::Denied;
             self.repo.save_approval(approval.clone()).await?;

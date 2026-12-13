@@ -49,6 +49,9 @@ pub trait Repository: Send + Sync {
     async fn save_approval(&self, v: Approval) -> Result<(), RepositoryError>;
     async fn approval(&self, id: ApprovalId) -> Result<Option<Approval>, RepositoryError>;
     async fn approvals(&self, s: SessionId) -> Result<Vec<Approval>, RepositoryError>;
+    /// The approvals of these tasks, through the task index: unlike
+    /// `approvals`, the session's event log is not read to find its tasks.
+    async fn approvals_for_tasks(&self, ids: &[TaskId]) -> Result<Vec<Approval>, RepositoryError>;
     async fn save_artifact(&self, v: Artifact) -> Result<(), RepositoryError>;
     async fn artifacts(&self) -> Result<Vec<Artifact>, RepositoryError>;
     async fn save_dependency(&self, v: TaskDependency) -> Result<(), RepositoryError>;
@@ -208,6 +211,18 @@ impl Repository for InMemoryRepository {
             .filter(|a| task_ids.contains(&a.task_id))
             .cloned()
             .collect())
+    }
+    async fn approvals_for_tasks(&self, ids: &[TaskId]) -> Result<Vec<Approval>, RepositoryError> {
+        let wanted = ids.iter().collect::<std::collections::HashSet<_>>();
+        let state = self.state.read().await;
+        let mut approvals = state
+            .approvals
+            .values()
+            .filter(|a| wanted.contains(&a.task_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        approvals.sort_by_key(|a| a.created_at);
+        Ok(approvals)
     }
     async fn save_artifact(&self, v: Artifact) -> Result<(), RepositoryError> {
         self.state.write().await.artifacts.insert(v.id, v);
@@ -637,6 +652,19 @@ impl Repository for SqliteRepository {
             .map_err(|error| RepositoryError::Invariant(error.to_string()))?;
             let mut approvals = connection.prepare(APPROVALS_FOR_TASKS).map_err(db)?;
             approvals
+                .query_map([ids], |row| row.get::<_, String>(0))
+                .map_err(db)?
+                .map(|value| Self::decode(value.map_err(db)?))
+                .collect()
+        })
+        .await
+    }
+
+    async fn approvals_for_tasks(&self, ids: &[TaskId]) -> Result<Vec<Approval>, RepositoryError> {
+        let ids = id_list(ids)?;
+        self.call(move |connection| {
+            let mut query = connection.prepare(APPROVALS_FOR_TASKS).map_err(db)?;
+            query
                 .query_map([ids], |row| row.get::<_, String>(0))
                 .map_err(db)?
                 .map(|value| Self::decode(value.map_err(db)?))
@@ -1195,6 +1223,33 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(log, ["first", "second", "third", "fourth"]);
         assert_eq!(r.events_after(session, 2).await.unwrap().1, 4);
+    }
+
+    #[tokio::test]
+    async fn approvals_for_tasks_returns_only_those_tasks() {
+        approvals_for_tasks_contract(&InMemoryRepository::default()).await;
+        approvals_for_tasks_contract(&SqliteRepository::open_in_memory().await.unwrap()).await;
+    }
+    async fn approvals_for_tasks_contract<R: Repository>(r: &R) {
+        let (mine, other) = (TaskId::new(), TaskId::new());
+        for task_id in [mine, other, mine] {
+            r.save_approval(Approval {
+                id: ApprovalId::new(),
+                task_id,
+                tool_call_id: ToolCallId::new(),
+                action: "file.patch".into(),
+                working_directory: ".".into(),
+                reason: String::new(),
+                decision: ApprovalDecision::Pending,
+                created_at: chrono::Utc::now(),
+            })
+            .await
+            .unwrap();
+        }
+        let found = r.approvals_for_tasks(&[mine]).await.unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|a| a.task_id == mine));
+        assert!(r.approvals_for_tasks(&[]).await.unwrap().is_empty());
     }
 
     #[tokio::test]

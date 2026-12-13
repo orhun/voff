@@ -205,6 +205,11 @@ struct Measurement {
     storage_read_calls_per_model_call: f64,
     storage_rows_per_model_call: f64,
     foreign_artifacts: usize,
+    /// Reads of the session's whole event log.
+    full_log_reads: u64,
+    /// Events the session recorded, and event rows read incrementally.
+    events_recorded: u64,
+    events_read: u64,
 }
 
 /// Unrelated history: finished tasks with artifacts in other sessions.
@@ -317,6 +322,7 @@ async fn run_exp6_with(foreign_artifacts: usize, worker: Worker) -> Measurement 
     let model_calls = requests.len();
     let calls = repo.reads.calls();
     let rows = repo.reads.rows();
+    let events_recorded = inner.events(session).await.unwrap().len() as u64;
     Measurement {
         scenario: "EXP-6",
         model_calls,
@@ -329,6 +335,9 @@ async fn run_exp6_with(foreign_artifacts: usize, worker: Worker) -> Measurement 
         storage_read_calls_per_model_call: calls as f64 / model_calls as f64,
         storage_rows_per_model_call: rows as f64 / model_calls as f64,
         foreign_artifacts,
+        full_log_reads: repo.reads.full_log_reads(),
+        events_recorded,
+        events_read: repo.reads.events_after_rows(),
     }
 }
 
@@ -400,4 +409,51 @@ async fn exp6_meets_the_phase1_targets() {
         result.input_chars_total
     );
     assert_eq!(result.storage_rows_read, with_history.storage_rows_read);
+}
+
+/// Phase 2 acceptance (A2): with the session projection, a model call reads
+/// fewer than the Phase 1 baseline's 418 storage rows, independent of other
+/// sessions' history. No pass reads the whole event log; each recorded event
+/// is read once. `VOFF_BENCH_PHASE2_OUT` writes bench/phase2-result.json.
+#[tokio::test]
+async fn exp6_reads_from_the_session_projection() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench");
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(root.join(name)).unwrap()).unwrap()
+    };
+    let phase1 = read("phase1-result.json");
+    let baseline_rows = phase1["session_task_id_cache"]["storage_rows_per_model_call_baseline"]
+        .as_f64()
+        .unwrap();
+    let phase1_rows = phase1["exp6"]["storage_rows_per_model_call"]
+        .as_f64()
+        .unwrap();
+    let result = run_exp6_with(0, Worker::Phase1).await;
+    let with_history = run_exp6_with(1_000, Worker::Phase1).await;
+    let report = serde_json::json!({
+        "storage_rows_per_model_call": {
+            "baseline": baseline_rows,
+            "phase1": phase1_rows,
+            "phase2": result.storage_rows_per_model_call,
+            "phase2_with_foreign_history": with_history.storage_rows_per_model_call,
+        },
+        "exp6": result,
+        "exp6_with_foreign_history": with_history,
+    });
+    let json = serde_json::to_string_pretty(&report).unwrap();
+    println!("{json}");
+    if let Ok(path) = std::env::var("VOFF_BENCH_PHASE2_OUT") {
+        std::fs::write(path, format!("{json}\n")).unwrap();
+    }
+    assert!(
+        result.storage_rows_per_model_call < baseline_rows,
+        "{} rows per model call against a baseline of {baseline_rows}",
+        result.storage_rows_per_model_call
+    );
+    assert_eq!(result.storage_rows_read, with_history.storage_rows_read);
+    assert_eq!(result.full_log_reads, 0, "a pass read the whole event log");
+    assert_eq!(
+        result.events_read, result.events_recorded,
+        "an event was read more than once"
+    );
 }

@@ -179,11 +179,11 @@ impl<R: Repository + 'static> Engine<R> {
         &self,
         task_id: TaskId,
     ) -> Result<Option<(Vec<QueuedAction>, bool)>, EngineError> {
-        let events = self.repo.events(self.session).await?;
-        let Some(position) = events.iter().rposition(|event| {
-            event.task_id == Some(task_id)
-                && matches!(event.kind, CanonicalEventKind::ActionsQueued { .. })
-        }) else {
+        let events = self.task_events(task_id).await?;
+        let Some(position) = events
+            .iter()
+            .rposition(|event| matches!(event.kind, CanonicalEventKind::ActionsQueued { .. }))
+        else {
             return Ok(None);
         };
         let CanonicalEventKind::ActionsQueued { actions } = &events[position].kind else {
@@ -193,14 +193,13 @@ impl<R: Repository + 'static> Engine<R> {
             return Ok(None);
         }
         let denied = events[position + 1..].iter().any(|event| {
-            event.task_id == Some(task_id)
-                && matches!(
-                    event.kind,
-                    CanonicalEventKind::ApprovalDecided {
-                        decision: ApprovalDecision::Denied,
-                        ..
-                    }
-                )
+            matches!(
+                event.kind,
+                CanonicalEventKind::ApprovalDecided {
+                    decision: ApprovalDecision::Denied,
+                    ..
+                }
+            )
         });
         Ok(Some((actions.clone(), denied)))
     }

@@ -144,7 +144,7 @@ impl<R: Repository + 'static> Engine<R> {
         events: &[CanonicalEvent],
     ) -> Result<bool, EngineError> {
         let tasks = self.session_tasks().await?;
-        let approvals = self.repo.approvals(self.session).await?;
+        let approvals = self.session_approvals().await?;
         let stalled = stalled_attempts(task.id, &tasks, &approvals, events);
         if stalled >= self.max_stalled_attempts {
             self.fail_and_escalate(

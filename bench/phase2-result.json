@@ -1,0 +1,114 @@
+{
+  "exp6": {
+    "calls_by_role": {
+      "lead": 1,
+      "review": 1,
+      "worker": 2
+    },
+    "events_read": 50,
+    "events_recorded": 50,
+    "foreign_artifacts": 0,
+    "full_log_reads": 0,
+    "input_chars_by_role": {
+      "lead": 9529,
+      "review": 7276,
+      "worker": 13347
+    },
+    "input_chars_total": 30152,
+    "model_calls": 4,
+    "requests": [
+      {
+        "input_chars": 9529,
+        "kind": "work",
+        "message_chars": 4116,
+        "role": "lead",
+        "tool_chars": 5413
+      },
+      {
+        "input_chars": 6140,
+        "kind": "work",
+        "message_chars": 2604,
+        "role": "worker",
+        "tool_chars": 3536
+      },
+      {
+        "input_chars": 7207,
+        "kind": "work",
+        "message_chars": 3671,
+        "role": "worker",
+        "tool_chars": 3536
+      },
+      {
+        "input_chars": 7276,
+        "kind": "task.complete",
+        "message_chars": 6348,
+        "role": "review",
+        "tool_chars": 928
+      }
+    ],
+    "scenario": "EXP-6",
+    "storage_read_calls": 427,
+    "storage_read_calls_per_model_call": 106.75,
+    "storage_rows_per_model_call": 96.0,
+    "storage_rows_read": 384
+  },
+  "exp6_with_foreign_history": {
+    "calls_by_role": {
+      "lead": 1,
+      "review": 1,
+      "worker": 2
+    },
+    "events_read": 50,
+    "events_recorded": 50,
+    "foreign_artifacts": 1000,
+    "full_log_reads": 0,
+    "input_chars_by_role": {
+      "lead": 9529,
+      "review": 7276,
+      "worker": 13347
+    },
+    "input_chars_total": 30152,
+    "model_calls": 4,
+    "requests": [
+      {
+        "input_chars": 9529,
+        "kind": "work",
+        "message_chars": 4116,
+        "role": "lead",
+        "tool_chars": 5413
+      },
+      {
+        "input_chars": 6140,
+        "kind": "work",
+        "message_chars": 2604,
+        "role": "worker",
+        "tool_chars": 3536
+      },
+      {
+        "input_chars": 7207,
+        "kind": "work",
+        "message_chars": 3671,
+        "role": "worker",
+        "tool_chars": 3536
+      },
+      {
+        "input_chars": 7276,
+        "kind": "task.complete",
+        "message_chars": 6348,
+        "role": "review",
+        "tool_chars": 928
+      }
+    ],
+    "scenario": "EXP-6",
+    "storage_read_calls": 427,
+    "storage_read_calls_per_model_call": 106.75,
+    "storage_rows_per_model_call": 96.0,
+    "storage_rows_read": 384
+  },
+  "storage_rows_per_model_call": {
+    "baseline": 418.0,
+    "phase1": 502.25,
+    "phase2": 96.0,
+    "phase2_with_foreign_history": 96.0
+  }
+}
