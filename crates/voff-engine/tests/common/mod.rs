@@ -351,6 +351,9 @@ pub struct Options {
     pub worktrees: bool,
     /// Context limits in tokens from the configuration, by model.
     pub context_limits: HashMap<String, u64>,
+    /// The project's allow-list, written to `.voff/policy.json` before the
+    /// engine starts; empty writes no policy file.
+    pub allowed_commands: Vec<Vec<String>>,
 }
 
 impl Default for Options {
@@ -364,6 +367,7 @@ impl Default for Options {
             max_children: None,
             worktrees: false,
             context_limits: HashMap::new(),
+            allowed_commands: Vec::new(),
         }
     }
 }
@@ -377,6 +381,14 @@ pub fn engine<R: Repository + 'static>(
     workspace: &std::path::Path,
     options: &Options,
 ) -> Arc<Engine<R>> {
+    if !options.allowed_commands.is_empty() {
+        std::fs::create_dir_all(workspace.join(".voff")).unwrap();
+        std::fs::write(
+            workspace.join(".voff/policy.json"),
+            serde_json::json!({ "allowed_commands": options.allowed_commands }).to_string(),
+        )
+        .unwrap();
+    }
     let (tx, mut rx) = mpsc::channel::<EngineEvent>(1024);
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let mut engine = Engine::new(repo, team, session, tx)

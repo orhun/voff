@@ -71,10 +71,19 @@ struct Run {
     dir: tempfile::TempDir,
 }
 
+/// The project allows the `test` command the gates use.
+fn allowing_test(options: Options) -> Options {
+    Options {
+        allowed_commands: vec![vec!["test".into(), "*".into()]],
+        ..options
+    }
+}
+
 async fn start(
     options: Options,
     script: impl Fn(&Call<'_>) -> Option<Response> + Send + Sync + 'static,
 ) -> Run {
+    let options = allowing_test(options);
     let dir = tempfile::tempdir().unwrap();
     let agents = agents(&options);
     let repo = Arc::new(InMemoryRepository::default());

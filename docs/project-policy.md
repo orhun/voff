@@ -72,6 +72,8 @@ rule wins.
 | Action | Approved by |
 | --- | --- |
 | Writes outside the workspace, secrets, dependency changes, network access, deletion, unreadable or unknown actions | **A person, always** |
+| Setting up a repository, delivering to your branch | **A person, always** |
+| A plan amendment that removes or changes a gate check of a milestone that has started | **A person, always** |
 | Reads, plans and delegation | Automatic |
 | A patch whose **every** file is covered by a check, which it passed | Automatic |
 | A command on `allowed_commands` | Automatic |
@@ -81,6 +83,14 @@ rule wins.
 
 Person-only rules come before every automatic rule. Allow-listing a
 command or passing a check never lifts them.
+
+### Plan checks come from the allow-list
+
+The checks of a plan's items and the gate checks of its milestones must
+each be on `allowed_commands`; a plan or amendment with any other command
+is rejected, so a plan cannot make Voff run a command the project did
+not allow. Once a milestone has started, an amendment may add gate
+checks on its own, but removing or changing one waits for a person.
 
 ### Patches no check covers go to the Team Lead
 

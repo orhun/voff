@@ -452,6 +452,9 @@ pub struct ActionFacts {
     pub allow_listed: bool,
     /// The action's arguments could not be read; it goes to a person.
     pub unreadable: bool,
+    /// A plan amendment drops or changes a gate check of a milestone that
+    /// has started.
+    pub weakens_gates: bool,
 }
 
 const DEPENDENCY_MANIFESTS: &[&str] = &[
@@ -612,6 +615,11 @@ pub const RULES: &[Rule] = &[
                 "workspace.git_init" | "workspace.deliver"
             )
         },
+        Route::Person,
+    ),
+    (
+        "person: removes or changes a gate check of a started milestone",
+        |facts| facts.weakens_gates,
         Route::Person,
     ),
     (
@@ -985,7 +993,14 @@ impl<R: Repository + 'static> Engine<R> {
     /// Facts about files are read in the approval's own working tree.
     pub(super) async fn approval_route(&self, approval: &Approval) -> (Route, &'static str) {
         let workspace = self.workspace_of(approval.task_id).await.ok();
-        route(&self.action_facts(approval, workspace.as_ref()))
+        let mut facts = self.action_facts(approval, workspace.as_ref());
+        if approval.action == "plan.amend" {
+            match self.amendment_weakens_gates(approval).await {
+                Some(weakens) => facts.weakens_gates = weakens,
+                None => facts.unreadable = true,
+            }
+        }
+        route(&facts)
     }
 }
 
@@ -1424,6 +1439,19 @@ mod tests {
                 action("shell.exec"),
                 Route::Person,
                 "person: unknown action",
+            ),
+            (
+                action("plan.amend"),
+                Route::Automatic,
+                "automatic: task start authority",
+            ),
+            (
+                ActionFacts {
+                    weakens_gates: true,
+                    ..action("plan.amend")
+                },
+                Route::Person,
+                "person: removes or changes a gate check of a started milestone",
             ),
         ];
         for (facts, expected, rule) in rows {
