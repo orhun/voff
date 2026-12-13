@@ -1041,7 +1041,7 @@ impl<R: Repository + 'static> Engine<R> {
                 });
                 self.repo.save_task(child.clone()).await?;
                 self.events
-                    .send(EngineEvent::TaskUpdated(child))
+                    .send(EngineEvent::TaskUpdated(Box::new(child)))
                     .await
                     .map_err(|_| EngineError::ChannelClosed)?;
                 self.record(
@@ -1074,7 +1074,7 @@ impl<R: Repository + 'static> Engine<R> {
                 });
                 self.repo.save_task(child.clone()).await?;
                 self.events
-                    .send(EngineEvent::TaskUpdated(child))
+                    .send(EngineEvent::TaskUpdated(Box::new(child)))
                     .await
                     .map_err(|_| EngineError::ChannelClosed)?;
                 self.record(
@@ -1129,7 +1129,7 @@ impl<R: Repository + 'static> Engine<R> {
                 implementations.push(child.id);
             }
             self.events
-                .send(EngineEvent::TaskUpdated(child))
+                .send(EngineEvent::TaskUpdated(Box::new(child)))
                 .await
                 .map_err(|_| EngineError::ChannelClosed)?;
         }
