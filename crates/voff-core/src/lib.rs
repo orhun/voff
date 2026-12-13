@@ -431,6 +431,24 @@ pub enum CanonicalEventKind {
     /// A plan amendment removed this item from its milestone: it was
     /// cancelled or split, and its parent no longer waits for it.
     ItemWithdrawn,
+    /// A verified item's branch was merged into its run's integration
+    /// branch.
+    WorktreeMerged {
+        branch: String,
+        into: String,
+    },
+    /// A verified item's branch conflicts with the integration branch. It
+    /// was not merged; `resolution` is the integration item that will
+    /// resolve it.
+    MergeConflict {
+        branch: String,
+        files: Vec<String>,
+        resolution: TaskId,
+    },
+    /// An item's worktree and branch were removed.
+    WorktreeRemoved {
+        branch: String,
+    },
     /// A plan amendment changed the current milestone.
     PlanAmended {
         milestone: MilestoneId,

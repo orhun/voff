@@ -467,7 +467,7 @@ impl<R: Repository + 'static> Engine<R> {
             // The rule table decides who approves. A person's approval is
             // never replaced: such an action waits, announced once, and no
             // automatic step below can reach it.
-            let (route, rule) = self.approval_route(&approval);
+            let (route, rule) = self.approval_route(&approval).await;
             if route == policy::Route::Person {
                 Box::pin(self.announce_person_approval(&task, &approval, rule)).await?;
                 continue;
@@ -623,7 +623,8 @@ impl<R: Repository + 'static> Engine<R> {
                 .task(task.id)
                 .await?
                 .is_some_and(|t| t.status == TaskStatus::WaitingApproval)
-                && !(verdict.approve && self.approval_route(&approval).0 == policy::Route::Person)
+                && !(verdict.approve
+                    && self.approval_route(&approval).await.0 == policy::Route::Person)
             {
                 self.decide_approval(
                     approval.id,

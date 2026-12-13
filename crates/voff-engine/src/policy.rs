@@ -473,6 +473,16 @@ pub const RULES: &[Rule] = &[
     ("person: network access", uses_network, Route::Person),
     ("person: deletion", deletes, Route::Person),
     (
+        "person: repository setup or delivery to the user's branch",
+        |facts| {
+            matches!(
+                facts.action.as_str(),
+                "workspace.git_init" | "workspace.deliver"
+            )
+        },
+        Route::Person,
+    ),
+    (
         "automatic: task start authority",
         |facts| {
             matches!(
@@ -558,14 +568,11 @@ impl<R: Repository + 'static> Engine<R> {
     /// before it.
     pub(super) fn patch_proposals(
         &self,
+        workspace: &ScopedWorkspace,
         id: TaskId,
         task: &Task,
         args: PatchArguments,
     ) -> Result<(Vec<PatchProposal>, Option<String>), EngineError> {
-        let workspace = self
-            .workspace
-            .as_ref()
-            .ok_or(EngineError::WorkflowNotConfigured)?;
         let mut proposals = Vec::new();
         for patch in args.into_patches() {
             if !integrated::task_owns_path(task, &patch.path) {
@@ -612,6 +619,9 @@ impl<R: Repository + 'static> Engine<R> {
         response: &[ProviderEvent],
     ) -> EarlyChecks {
         let mut checks = EarlyChecks::default();
+        let Ok(workspace) = self.task_workspace(task).await else {
+            return checks;
+        };
         for event in response {
             let ProviderEvent::ToolRequest(call) = event else {
                 continue;
@@ -625,10 +635,10 @@ impl<R: Repository + 'static> Engine<R> {
             if validate_patch_batch(&args).is_err() || args.has_placeholder() {
                 continue;
             }
-            let Ok((proposals, None)) = self.patch_proposals(id, task, args) else {
+            let Ok((proposals, None)) = self.patch_proposals(&workspace, id, task, args) else {
                 continue;
             };
-            if let Ok(verdict) = Box::pin(self.precheck_patch(&proposals)).await {
+            if let Ok(verdict) = Box::pin(self.precheck_patch(&workspace, &proposals)).await {
                 checks.verdicts.push((checked_key(&proposals), verdict));
             }
         }
@@ -637,12 +647,9 @@ impl<R: Repository + 'static> Engine<R> {
 
     pub(super) async fn precheck_patch(
         &self,
+        workspace: &ScopedWorkspace,
         proposals: &[PatchProposal],
     ) -> Result<Option<String>, EngineError> {
-        let workspace = self
-            .workspace
-            .as_ref()
-            .ok_or(EngineError::WorkflowNotConfigured)?;
         let mut lines = 0;
         for proposal in proposals {
             let current = if workspace.existing_len(&proposal.path)?.is_some() {
@@ -659,10 +666,7 @@ impl<R: Repository + 'static> Engine<R> {
                 "the patch set changes {lines} lines, more than the project's limit of {limit}; split the change into smaller patches"
             )));
         }
-        let executor = self
-            .executor
-            .as_ref()
-            .ok_or(EngineError::WorkflowNotConfigured)?;
+        let executor = ControlledExecutor::new(workspace.root())?;
         for proposal in proposals {
             let extension = proposal
                 .path
@@ -728,7 +732,11 @@ impl<R: Repository + 'static> Engine<R> {
 impl<R: Repository + 'static> Engine<R> {
     /// The facts the rule table looks at, read from the approval itself
     /// and the workspace.
-    pub(super) fn action_facts(&self, approval: &Approval) -> ActionFacts {
+    pub(super) fn action_facts(
+        &self,
+        approval: &Approval,
+        workspace: Option<&ScopedWorkspace>,
+    ) -> ActionFacts {
         let mut facts = ActionFacts {
             action: approval.action.clone(),
             ..ActionFacts::default()
@@ -746,7 +754,7 @@ impl<R: Repository + 'static> Engine<R> {
                             .replacement
                             .as_deref()
                             .is_some_and(|text| text.trim().is_empty())
-                            && self.workspace.as_ref().is_some_and(|workspace| {
+                            && workspace.is_some_and(|workspace| {
                                 workspace
                                     .existing_len(&patch.path)
                                     .is_ok_and(|len| len.is_some_and(|len| len > 0))
@@ -773,14 +781,35 @@ impl<R: Repository + 'static> Engine<R> {
     }
 
     /// Who approves this approval, by the rule table.
-    pub(super) fn approval_route(&self, approval: &Approval) -> (Route, &'static str) {
-        route(&self.action_facts(approval))
+    /// Facts about files are read in the approval's own working tree.
+    pub(super) async fn approval_route(&self, approval: &Approval) -> (Route, &'static str) {
+        let workspace = self.workspace_of(approval.task_id).await.ok();
+        route(&self.action_facts(approval, workspace.as_ref()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_setup_and_delivery_always_need_a_person() {
+        for action in ["workspace.git_init", "workspace.deliver"] {
+            let facts = ActionFacts {
+                action: action.into(),
+                checked: true,
+                allow_listed: true,
+                ..ActionFacts::default()
+            };
+            assert_eq!(
+                route(&facts),
+                (
+                    Route::Person,
+                    "person: repository setup or delivery to the user's branch"
+                )
+            );
+        }
+    }
 
     fn proposal(path: &str, base_digest: &str, replacement: &str) -> PatchProposal {
         PatchProposal {
