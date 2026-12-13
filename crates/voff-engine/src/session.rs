@@ -10,8 +10,12 @@
 //! place, never deleted.
 use super::*;
 
-/// Default context window, in characters (about 100k tokens).
+/// Context window, in characters, when the provider does not report the
+/// model's limit (about 130k tokens).
 pub const DEFAULT_CONTEXT_WINDOW_CHARS: usize = 400_000;
+/// Characters per token when a model's token limit becomes characters;
+/// low on purpose, since code tokenizes densely.
+const CHARS_PER_TOKEN: u64 = 3;
 /// Share of the context window a transcript may fill before it is condensed.
 const CONDENSE_AT_PERCENT: usize = 60;
 /// The most recent entries are never condensed.
@@ -95,9 +99,50 @@ impl<R: Repository + 'static> Engine<R> {
     /// Size of the model's context window, in characters; a transcript is
     /// condensed once it fills ~60% of it.
     #[must_use]
+    ///
+    /// Without it, the window comes from the context limit the provider
+    /// reports for the session's model.
     pub fn with_context_window_chars(mut self, chars: usize) -> Self {
-        self.context_window_chars = chars.max(1);
+        self.context_window_override = Some(chars.max(1));
         self
+    }
+
+    /// The context window of `model` on the provider at `route`, in
+    /// characters: a fixed window if one was set, else the model's limit
+    /// from the provider's model list, else the default. The answer is kept
+    /// per model; a failed model list is asked again next time.
+    pub(super) async fn context_window_chars(
+        &self,
+        provider: &Arc<dyn ModelProvider>,
+        route: &str,
+        model: &str,
+    ) -> usize {
+        if let Some(chars) = self.context_window_override {
+            return chars;
+        }
+        let key = (route.to_owned(), model.to_owned());
+        if let Some(chars) = self.known_context_windows().get(&key) {
+            return *chars;
+        }
+        let Ok(models) = provider.models().await else {
+            return DEFAULT_CONTEXT_WINDOW_CHARS;
+        };
+        let chars = models
+            .iter()
+            .find(|descriptor| descriptor.id == model)
+            .and_then(|descriptor| descriptor.context_limit)
+            .filter(|tokens| *tokens > 0)
+            .map_or(DEFAULT_CONTEXT_WINDOW_CHARS, |tokens| {
+                usize::try_from(tokens.saturating_mul(CHARS_PER_TOKEN)).unwrap_or(usize::MAX)
+            });
+        self.known_context_windows().insert(key, chars);
+        chars
+    }
+
+    fn known_context_windows(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), usize>> {
+        self.context_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The transcript of a session that already started, extended with what
@@ -105,6 +150,7 @@ impl<R: Repository + 'static> Engine<R> {
     pub(super) async fn continue_session(
         &self,
         task: &Task,
+        context_window_chars: usize,
     ) -> Result<Option<Vec<CanonicalMessage>>, EngineError> {
         let mut entries = self.repo.transcript(task.id).await?;
         let Some(last) = entries.last() else {
@@ -134,7 +180,7 @@ impl<R: Repository + 'static> Engine<R> {
             self.repo.append_transcript(entry.clone()).await?;
             entries.push(entry);
         }
-        if condense(&mut entries, self.context_window_chars) {
+        if condense(&mut entries, context_window_chars) {
             self.repo
                 .replace_transcript(task.id, entries.clone())
                 .await?;

@@ -15,7 +15,10 @@ pub use coordination::{
     CHILD_COMPLETED_PREFIX, DEPENDENCY_FAILED_PREFIX, INTERRUPTED_REVIEW_PREFIX,
 };
 pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
-pub use policy::{PROJECT_POLICY_PATH, PatchCheck, ProjectPolicy};
+pub use policy::{
+    PROJECT_POLICY_PATH, PatchCheck, ProjectPolicy, default_project_policy,
+    write_default_project_policy,
+};
 use serde::{Deserialize, Serialize};
 pub use session::{CONDENSED_MARKER, DEFAULT_CONTEXT_WINDOW_CHARS};
 use std::{
@@ -130,7 +133,14 @@ pub struct Engine<R: Repository> {
     max_turns: u32,
     /// Consecutive attempts without new evidence before a task escalates.
     max_stalled_attempts: u32,
-    context_window_chars: usize,
+    /// A fixed context window, in characters, instead of the model's own.
+    context_window_override: Option<usize>,
+    /// Context windows, in characters, learned from each provider's model
+    /// list, by provider route and model.
+    context_windows: std::sync::Mutex<HashMap<(String, String), usize>>,
+    /// The session's task IDs and the event cursor they were read up to.
+    /// Events are append-only, so each pass reads only newer events.
+    session_task_ids: std::sync::Mutex<(u64, HashSet<TaskId>)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -501,7 +511,9 @@ impl<R: Repository + 'static> Engine<R> {
             max_repairs: budget::DEFAULT_MAX_REPAIRS,
             max_turns: budget::DEFAULT_MAX_TURNS,
             max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
-            context_window_chars: session::DEFAULT_CONTEXT_WINDOW_CHARS,
+            context_window_override: None,
+            context_windows: std::sync::Mutex::new(HashMap::new()),
+            session_task_ids: std::sync::Mutex::new((0, HashSet::new())),
         }
     }
     /// Longest pause between two background supervisor passes. Events wake
@@ -1228,7 +1240,14 @@ impl<R: Repository + 'static> Engine<R> {
         // A session that already started resends its transcript; only a
         // first turn builds the system and user messages.
         let continuing = if session::uses_session(&task, mode) {
-            Box::pin(self.continue_session(&task)).await?
+            let model = if agent.model.trim().is_empty() {
+                &self.default_model
+            } else {
+                &agent.model
+            };
+            let window =
+                Box::pin(self.context_window_chars(&provider, provider_route, model)).await;
+            Box::pin(self.continue_session(&task, window)).await?
         } else {
             None
         };
@@ -1485,6 +1504,9 @@ impl<R: Repository + 'static> Engine<R> {
         let mut waiting_approval = false;
         let mut inspected_workspace = false;
         let mut response_text = String::new();
+        // Slow project checks run before the approval lock, so other tasks'
+        // approvals are not held up while they run.
+        let early_checks = Box::pin(self.early_prechecks(id, task, &response)).await;
         // Publish only after the complete provider response has succeeded.
         let _approval_guard = self.approval_lock.lock().await;
         let current = self.repo.task(id).await?.ok_or(EngineError::TaskNotFound)?;
@@ -2000,53 +2022,17 @@ impl<R: Repository + 'static> Engine<R> {
                                 waiting_approval = true;
                                 continue;
                             }
-                            let workspace = self
-                                .workspace
-                                .as_ref()
-                                .ok_or(EngineError::WorkflowNotConfigured)?;
-                            let mut proposals = Vec::new();
-                            let mut problem = None;
-                            for patch in args.into_patches() {
-                                if !integrated::task_owns_path(task, &patch.path) {
-                                    return Err(ToolError::OutsideWorkspace.into());
-                                }
-                                let path = patch.path.display().to_string();
-                                let proposal = match (patch.replacement, patch.edits) {
-                                    (Some(replacement), _) => {
-                                        if workspace
-                                            .existing_len(&patch.path)?
-                                            .is_some_and(|len| len > FULL_REPLACEMENT_MAX_BYTES)
-                                        {
-                                            problem = Some(format!(
-                                                "{path} is larger than {FULL_REPLACEMENT_MAX_BYTES} bytes; change it with edits (old_text → new_text) instead of a full replacement"
-                                            ));
-                                            break;
-                                        }
-                                        workspace.propose_replacement(
-                                            id,
-                                            &patch.path,
-                                            replacement,
-                                        )?
-                                    }
-                                    (None, edits) => match workspace.propose_edits(
-                                        id,
-                                        &patch.path,
-                                        &edits.unwrap_or_default(),
-                                    ) {
-                                        Ok(proposal) => proposal,
-                                        Err(ToolError::Edit(error)) => {
-                                            problem = Some(format!("{path}: {error}"));
-                                            break;
-                                        }
-                                        Err(error) => return Err(error.into()),
-                                    },
-                                };
-                                proposals.push(proposal);
-                            }
+                            let (proposals, mut problem) = self.patch_proposals(id, task, args)?;
                             // Deterministic checks run before any review: a
-                            // failing patch never reaches a reviewer.
+                            // failing patch never reaches a reviewer. They
+                            // ran before the approval lock was taken; here
+                            // only the files they judged are compared. A
+                            // file changed since then is checked again.
                             if problem.is_none() {
-                                problem = Box::pin(self.precheck_patch(&proposals)).await?;
+                                problem = match early_checks.verdict_for(&proposals) {
+                                    Some(verdict) => verdict,
+                                    None => Box::pin(self.precheck_patch(&proposals)).await?,
+                                };
                             }
                             if let Some(problem) = problem {
                                 self.protocol_feedback(
@@ -3151,22 +3137,34 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(self.repo.dependencies_for_tasks(&ids).await?)
     }
 
+    /// The tasks this session created, retried or delegated. Only events
+    /// recorded since the last call are read; a task never leaves the set.
     async fn session_task_ids(&self) -> Result<HashSet<TaskId>, EngineError> {
-        Ok(self
-            .repo
-            .events(self.session)
-            .await?
-            .into_iter()
-            .filter(|event| {
-                matches!(
-                    event.kind,
-                    CanonicalEventKind::TaskCreated
-                        | CanonicalEventKind::TaskRetried { .. }
-                        | CanonicalEventKind::TaskDelegated { .. }
-                )
-            })
-            .filter_map(|event| event.task_id)
-            .collect())
+        let cursor = self.cached_task_ids().0;
+        let (events, next) = self.repo.events_after(self.session, cursor).await?;
+        let mut cache = self.cached_task_ids();
+        cache.1.extend(
+            events
+                .into_iter()
+                .filter(|event| {
+                    matches!(
+                        event.kind,
+                        CanonicalEventKind::TaskCreated
+                            | CanonicalEventKind::TaskRetried { .. }
+                            | CanonicalEventKind::TaskDelegated { .. }
+                    )
+                })
+                .filter_map(|event| event.task_id),
+        );
+        // Two passes may overlap; the set is a union, the cursor the newest.
+        cache.0 = cache.0.max(next);
+        Ok(cache.1.clone())
+    }
+
+    fn cached_task_ids(&self) -> std::sync::MutexGuard<'_, (u64, HashSet<TaskId>)> {
+        self.session_task_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     async fn enabled_delegation_targets(
@@ -4019,6 +4017,63 @@ mod tests {
     use std::time::Duration;
     use voff_provider::{MockProvider, MockStep};
     use voff_storage::InMemoryRepository;
+
+    #[tokio::test]
+    async fn cached_session_task_ids_follow_every_writer() {
+        let repo = Arc::new(InMemoryRepository::default());
+        let session = SessionId::new();
+        let engine_for = |session| {
+            let (events, mut receiver) = mpsc::channel(64);
+            tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+            Engine::new(
+                Arc::clone(&repo),
+                Arc::new(MockProvider::new(vec![])),
+                session,
+                events,
+            )
+        };
+        let first = engine_for(session);
+        let second = engine_for(session);
+        let other = engine_for(SessionId::new());
+        let mine = first
+            .create_task(AgentId::new(), "a", vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            first.session_task_ids().await.unwrap(),
+            HashSet::from([mine.id])
+        );
+        // A task recorded by another engine on the same session is seen at
+        // the next read; one of another session is not.
+        let theirs = second
+            .create_task(AgentId::new(), "b", vec![])
+            .await
+            .unwrap();
+        other
+            .create_task(AgentId::new(), "c", vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            first.session_task_ids().await.unwrap(),
+            HashSet::from([mine.id, theirs.id])
+        );
+        // A retry and a delegation event add their task too.
+        let retried = TaskId::new();
+        repo.append_event(CanonicalEvent {
+            id: EventId::new(),
+            session_id: session,
+            task_id: Some(retried),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::TaskRetried {
+                previous: mine.id,
+                retry: retried,
+                attempt: 1,
+            },
+        })
+        .await
+        .unwrap();
+        assert!(first.session_task_ids().await.unwrap().contains(&retried));
+    }
 
     #[test]
     fn command_spec_accepts_reviewable_argv_and_legacy_approvals() {

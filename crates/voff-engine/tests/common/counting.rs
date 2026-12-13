@@ -8,6 +8,8 @@ use voff_storage::{Repository, RepositoryError};
 pub struct Reads {
     calls: AtomicU64,
     rows: AtomicU64,
+    /// Rows returned by incremental event reads, a part of `rows`.
+    events_after_rows: AtomicU64,
 }
 
 impl Reads {
@@ -16,6 +18,9 @@ impl Reads {
     }
     pub fn rows(&self) -> u64 {
         self.rows.load(Ordering::SeqCst)
+    }
+    pub fn events_after_rows(&self) -> u64 {
+        self.events_after_rows.load(Ordering::SeqCst)
     }
     fn one<T>(&self, value: &Option<T>) {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -91,6 +96,18 @@ impl<R: Repository> Repository for Counting<R> {
     }
     async fn events(&self, s: SessionId) -> Result<Vec<CanonicalEvent>, RepositoryError> {
         read_many!(self, self.inner.events(s).await)
+    }
+    async fn events_after(
+        &self,
+        s: SessionId,
+        cursor: u64,
+    ) -> Result<(Vec<CanonicalEvent>, u64), RepositoryError> {
+        let (events, next) = self.inner.events_after(s, cursor).await?;
+        self.reads.many(&events);
+        self.reads
+            .events_after_rows
+            .fetch_add(events.len() as u64, Ordering::SeqCst);
+        Ok((events, next))
     }
     async fn save_approval(&self, v: Approval) -> Result<(), RepositoryError> {
         self.inner.save_approval(v).await

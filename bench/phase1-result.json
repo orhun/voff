@@ -50,8 +50,8 @@
     "scenario": "EXP-6",
     "storage_read_calls": 395,
     "storage_read_calls_per_model_call": 98.75,
-    "storage_rows_per_model_call": 1433.25,
-    "storage_rows_read": 5733
+    "storage_rows_per_model_call": 502.25,
+    "storage_rows_read": 2009
   },
   "exp6_with_foreign_history": {
     "calls_by_role": {
@@ -100,8 +100,15 @@
     "scenario": "EXP-6",
     "storage_read_calls": 395,
     "storage_read_calls_per_model_call": 98.75,
-    "storage_rows_per_model_call": 1433.25,
-    "storage_rows_read": 5733
+    "storage_rows_per_model_call": 502.25,
+    "storage_rows_read": 2009
   },
-  "input_chars_saved_percent": 63.6
+  "input_chars_saved_percent": 63.6,
+  "session_task_id_cache": {
+    "note": "Phase 1 closeout: the session's task IDs are cached and only events recorded since the previous read are fetched (Repository::events_after).",
+    "storage_rows_per_model_call_after_cache": 502.25,
+    "storage_rows_per_model_call_baseline": 418.0,
+    "storage_rows_per_model_call_before_cache": 1433.25,
+    "storage_rows_per_model_call_with_foreign_history": 502.25
+  }
 }
