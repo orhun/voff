@@ -810,9 +810,10 @@ impl<R: Repository + 'static> Engine<R> {
         &self,
         task: &Task,
     ) -> Result<Option<String>, EngineError> {
-        let Some(workspace) = &self.workspace else {
+        if self.workspace.is_none() {
             return Ok(self.workspace_context.clone());
-        };
+        }
+        let workspace = self.task_workspace(task).await?;
         let mut scopes = task
             .work
             .as_ref()

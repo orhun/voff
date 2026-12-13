@@ -11,6 +11,7 @@ mod projection;
 mod session;
 mod supervisor;
 mod waiting;
+mod worktree;
 pub use budget::{
     DEFAULT_MAX_REPAIRS, DEFAULT_MAX_TURNS, REPAIR_BUDGET_PREFIX, TURN_BUDGET_PREFIX,
 };
@@ -116,6 +117,8 @@ pub struct Engine<R: Repository> {
     workspace_context: Option<String>,
     workspace: Option<ScopedWorkspace>,
     executor: Option<ControlledExecutor>,
+    /// Git worktrees for isolated items, when enabled.
+    worktrees: Option<worktree::Worktrees>,
     /// The workspace's own policy file; the default without one.
     project_policy: ProjectPolicy,
     approval_lock: Mutex<()>,
@@ -503,6 +506,7 @@ impl<R: Repository + 'static> Engine<R> {
             workspace_context: None,
             workspace: None,
             executor: None,
+            worktrees: None,
             project_policy: ProjectPolicy::default(),
             approval_lock: Mutex::new(()),
             scheduler_lock: Mutex::new(()),
@@ -1075,6 +1079,14 @@ impl<R: Repository + 'static> Engine<R> {
         if task.status != TaskStatus::Ready {
             return Err(EngineError::NotRunnable(task.status));
         }
+        // With worktrees, work runs only in a git repository; otherwise a
+        // person is asked to make the workspace one.
+        if mode == RunMode::Work
+            && task.work.is_some()
+            && !Box::pin(self.repository_ready(&task)).await?
+        {
+            return Ok(());
+        }
         // A task whose model turns are spent fails and is escalated instead
         // of running again.
         if Box::pin(self.exhaust_spent_turns(id, &self.session_log().await?)).await? {
@@ -1534,6 +1546,12 @@ impl<R: Repository + 'static> Engine<R> {
         // Slow project checks run before the approval lock, so other tasks'
         // approvals are not held up while they run.
         let early_checks = Box::pin(self.early_prechecks(id, task, &response)).await;
+        // The task's own working tree: its worktree, or the shared one.
+        let work_space = if self.workspace.is_some() {
+            Some(self.task_workspace(task).await?)
+        } else {
+            None
+        };
         // Publish only after the complete provider response has succeeded.
         let _approval_guard = self.approval_lock.lock().await;
         let current = self.repo.task(id).await?.ok_or(EngineError::TaskNotFound)?;
@@ -1697,7 +1715,7 @@ impl<R: Repository + 'static> Engine<R> {
                             artifacts,
                             approvals,
                             events,
-                            self.workspace.as_ref(),
+                            work_space.as_ref(),
                         )? {
                             let feedback_key =
                                 format!("file.read:{}:{}", args.path.display(), args.offset);
@@ -1729,7 +1747,7 @@ impl<R: Repository + 'static> Engine<R> {
                             artifacts,
                             approvals,
                             events,
-                            self.workspace.as_ref(),
+                            work_space.as_ref(),
                         )? {
                             let feedback_key = format!("search.text:{}", args.query);
                             repeated_inspections.insert((call.name.clone(), feedback_key));
@@ -1976,8 +1994,7 @@ impl<R: Repository + 'static> Engine<R> {
                                 inspected_workspace = true;
                                 continue;
                             }
-                            let (preview, digest) = self
-                                .workspace
+                            let (preview, digest) = work_space
                                 .as_ref()
                                 .ok_or(EngineError::WorkflowNotConfigured)?
                                 .read_page_with_digest(&args.path, args.offset)?;
@@ -2034,8 +2051,7 @@ impl<R: Repository + 'static> Engine<R> {
                                 inspected_workspace = true;
                                 continue;
                             }
-                            let workspace = self
-                                .workspace
+                            let workspace = work_space
                                 .as_ref()
                                 .ok_or(EngineError::WorkflowNotConfigured)?;
                             let matches = workspace.search_text(&args.query, args.limit)?;
@@ -2090,7 +2106,11 @@ impl<R: Repository + 'static> Engine<R> {
                                 waiting_approval = true;
                                 continue;
                             }
-                            let (proposals, mut problem) = self.patch_proposals(id, task, args)?;
+                            let workspace = work_space
+                                .as_ref()
+                                .ok_or(EngineError::WorkflowNotConfigured)?;
+                            let (proposals, mut problem) =
+                                self.patch_proposals(workspace, id, task, args)?;
                             // Deterministic checks run before any review: a
                             // failing patch never reaches a reviewer. They
                             // ran before the approval lock was taken; here
@@ -2099,7 +2119,9 @@ impl<R: Repository + 'static> Engine<R> {
                             if problem.is_none() {
                                 problem = match early_checks.verdict_for(&proposals) {
                                     Some(verdict) => verdict,
-                                    None => Box::pin(self.precheck_patch(&proposals)).await?,
+                                    None => {
+                                        Box::pin(self.precheck_patch(workspace, &proposals)).await?
+                                    }
                                 };
                             }
                             if let Some(problem) = problem {
@@ -2471,7 +2493,8 @@ impl<R: Repository + 'static> Engine<R> {
                                 approval.action.as_str(),
                                 "file.patch" | "process.test" | "file.read"
                             ))
-                            || inspection_continuing;
+                            || inspection_continuing
+                            || approval.action == worktree::GIT_INIT;
                         self.transition(
                             approval.task_id,
                             if continuing {
@@ -2506,6 +2529,12 @@ impl<R: Repository + 'static> Engine<R> {
                             approval.action.as_str(),
                             "task.delegate" | "review.request" | "task.plan" | "plan.amend"
                         ) {
+                            self.finalize_parent_tasks().await?;
+                        } else if approval.action == worktree::DELIVER {
+                            let delivery: worktree::Delivery =
+                                serde_json::from_str(&approval.reason)?;
+                            self.finish_task(parent.id, delivery.summary, delivery.evidence)
+                                .await?;
                             self.finalize_parent_tasks().await?;
                         } else if parent.work.is_some() && approval.action == "task.complete" {
                             let completion = async {
@@ -2586,6 +2615,26 @@ impl<R: Repository + 'static> Engine<R> {
                     )
                     .await?;
                 }
+                Err(error) if approval.action == worktree::DELIVER => {
+                    // Only a person can clean their tree or merge by hand:
+                    // the run stays ready for another delivery approval.
+                    let delivery: worktree::Delivery = serde_json::from_str(&approval.reason)?;
+                    self.record(
+                        Some(approval.task_id),
+                        CanonicalEventKind::AwaitingHumanDecision {
+                            reason: format!("delivery to your branch failed: {error}"),
+                        },
+                    )
+                    .await?;
+                    self.request_approval(
+                        approval.task_id,
+                        ToolCallId::new(),
+                        worktree::DELIVER.into(),
+                        ".".into(),
+                        serde_json::to_string(&delivery)?,
+                    )
+                    .await?;
+                }
                 Err(error) => {
                     let recovery_review = self.route_work_error(approval.task_id, &error).await?;
                     if !recovery_review {
@@ -2619,6 +2668,8 @@ impl<R: Repository + 'static> Engine<R> {
         match approval.action.as_str() {
             "task.plan" => self.dispatch_integrated_plan(approval).await,
             "plan.amend" => Box::pin(self.apply_plan_amendment(approval)).await,
+            worktree::GIT_INIT => self.initialize_repository(),
+            worktree::DELIVER => Box::pin(self.deliver(approval)).await,
             "task.complete" => {
                 let task = self
                     .repo
@@ -2666,18 +2717,16 @@ impl<R: Repository + 'static> Engine<R> {
                         preview: artifact.preview.clone(),
                     });
                 }
-                self.workspace
-                    .as_ref()
-                    .ok_or(EngineError::WorkflowNotConfigured)?
+                self.workspace_of(approval.task_id)
+                    .await?
                     .apply_patch_batch(&proposals, true)?;
                 Ok(())
             }
             "file.read" => {
                 let args: ReadArguments = serde_json::from_str(&approval.reason)?;
                 let (preview, digest) = self
-                    .workspace
-                    .as_ref()
-                    .ok_or(EngineError::WorkflowNotConfigured)?
+                    .workspace_of(approval.task_id)
+                    .await?
                     .read_page_with_digest(&args.path, args.offset)?;
                 self.publish_artifact(Artifact {
                     id: ArtifactId::new(),
@@ -2692,19 +2741,12 @@ impl<R: Repository + 'static> Engine<R> {
             }
             "process.test" => {
                 let args: TestArguments = serde_json::from_str(&approval.reason)?;
-                let workspace = self
-                    .workspace
-                    .as_ref()
-                    .ok_or(EngineError::WorkflowNotConfigured)?;
+                let workspace = self.workspace_of(approval.task_id).await?;
                 let (spec, purpose, verification) =
                     command_spec(&args, &workspace.root().join(&approval.working_directory))?;
                 let command = format!("{} {}", spec.program, spec.args.join(" "));
                 let grant = ExecutionGrant::from_approval(approval)?;
-                let executor = self
-                    .executor
-                    .as_ref()
-                    .ok_or(EngineError::WorkflowNotConfigured)?
-                    .clone();
+                let executor = self.executor_of(approval.task_id).await?;
                 let (output_tx, mut output_rx) = mpsc::channel(32);
                 let execution = executor.execute_streaming(&spec, grant, output_tx);
                 tokio::pin!(execution);
@@ -2899,6 +2941,27 @@ impl<R: Repository + 'static> Engine<R> {
                     self.validate_completion(&current, &approval.reason).await?;
                 }
             }
+        }
+        if current.work.is_some() && self.delivers_by_approval(&current) {
+            let delivered = self.session_approvals().await?.into_iter().any(|approval| {
+                approval.task_id == id
+                    && approval.action == worktree::DELIVER
+                    && approval.decision != ApprovalDecision::Denied
+            });
+            let approved = self.session_approvals().await?.into_iter().any(|approval| {
+                approval.task_id == id
+                    && approval.action == worktree::DELIVER
+                    && approval.decision == ApprovalDecision::ApprovedOnce
+            });
+            if !approved {
+                if !delivered {
+                    Box::pin(self.request_delivery(&current, summary, evidence)).await?;
+                }
+                return Ok(current);
+            }
+        }
+        if current.work.is_some() && current.parent.is_some() {
+            Box::pin(self.merge_finished_item(&current)).await?;
         }
         let mut task = self.transition(id, TaskStatus::Completed).await?;
         task.result = Some(TaskResult {
@@ -3590,6 +3653,7 @@ impl<R: Repository + 'static> Engine<R> {
         } else if (reviewing.is_some() || self.automatic_review) && task.status.can_retry() {
             self.record(Some(id), CanonicalEventKind::TaskCancelled)
                 .await?;
+            Box::pin(self.remove_cancelled_worktree(&task)).await?;
             Ok(task)
         } else {
             Err(EngineError::NotRunnable(task.status))
@@ -3651,6 +3715,9 @@ impl<R: Repository + 'static> Engine<R> {
             .send(EngineEvent::TaskUpdated(Box::new(t.clone())))
             .await
             .map_err(|_| EngineError::ChannelClosed)?;
+        if to == TaskStatus::Cancelled && self.worktrees.is_some() {
+            Box::pin(self.remove_cancelled_worktree(&t)).await?;
+        }
         Ok(t)
     }
     async fn record(

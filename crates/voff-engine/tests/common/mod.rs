@@ -347,6 +347,8 @@ pub struct Options {
     pub max_turns: Option<u32>,
     /// The Lead's child limit (per milestone); None keeps 3.
     pub max_children: Option<u16>,
+    /// Run every delegated item in its own git worktree.
+    pub worktrees: bool,
 }
 
 impl Default for Options {
@@ -358,6 +360,7 @@ impl Default for Options {
             max_repairs: None,
             max_turns: None,
             max_children: None,
+            worktrees: false,
         }
     }
 }
@@ -388,7 +391,12 @@ pub fn engine<R: Repository + 'static>(
     if let Some(turns) = options.max_turns {
         engine = engine.with_max_turns(turns);
     }
-    Arc::new(engine.with_safe_workflow(workspace).unwrap())
+    let engine = engine.with_safe_workflow(workspace).unwrap();
+    Arc::new(if options.worktrees {
+        engine.with_worktrees().unwrap()
+    } else {
+        engine
+    })
 }
 
 pub struct Fixture {

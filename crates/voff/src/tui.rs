@@ -2353,6 +2353,17 @@ fn format_event(kind: &CanonicalEventKind) -> String {
             format!("dependency removed: {task} no longer waits for {depends_on}")
         }
         CanonicalEventKind::ItemWithdrawn => "removed from the plan".into(),
+        CanonicalEventKind::WorktreeMerged { branch, into } => {
+            format!("merged {} into {}", sanitize(branch), sanitize(into))
+        }
+        CanonicalEventKind::MergeConflict { branch, files, .. } => format!(
+            "merge conflict: {} ({}); an integration item will resolve it",
+            sanitize(branch),
+            sanitize(&files.join(", "))
+        ),
+        CanonicalEventKind::WorktreeRemoved { branch } => {
+            format!("worktree removed: {}", sanitize(branch))
+        }
         CanonicalEventKind::PlanAmended { summary, .. } => {
             format!("plan amended: {}", sanitize(summary))
         }
@@ -2627,6 +2638,8 @@ pub(crate) async fn run_configured(config: ConfiguredRun) -> Result<Option<TuiEx
             .with_runtime(config.model_name, config.system_prompt)
             .with_workspace_context(config.workspace_context)
             .with_safe_workflow(&config.workspace_root)
+            // Every delegated item works in its own git worktree.
+            .and_then(Engine::with_worktrees)
             .map_err(|e| TuiError::Io(io::Error::other(e)))?,
     );
     let (input_tx, input_rx) = mpsc::channel(32);
