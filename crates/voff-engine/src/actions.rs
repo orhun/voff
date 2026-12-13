@@ -29,7 +29,10 @@ fn is_inspection(name: &str) -> bool {
 
 /// Actions that end the turn on their own: nothing is queued behind them.
 fn stands_alone(name: &str) -> bool {
-    matches!(name, "task.delegate" | "task.answer" | "task.blocked")
+    matches!(
+        name,
+        "task.delegate" | "plan.amend" | "task.answer" | "task.blocked"
+    )
 }
 
 fn queued(call: &StructuredToolRequest) -> QueuedAction {
@@ -80,6 +83,9 @@ fn protocol_problem(call: &StructuredToolRequest) -> Option<String> {
             }
             Ok(_) => None,
         },
+        "plan.amend" => serde_json::from_str::<amend::AmendArguments>(&call.arguments_json)
+            .err()
+            .map(|error| format!("invalid arguments ({error})")),
         "review.request" => Some(
             "is not part of work; put the whole plan, integration included, in one task.delegate"
                 .into(),
@@ -154,7 +160,17 @@ pub(super) fn plan_work_response(response: Vec<ProviderEvent>) -> ResponsePlan {
     }
     let mut actions = actions.into_iter();
     if let Some(first) = actions.next() {
-        let rest = actions.collect::<Vec<_>>();
+        let mut rest = actions.collect::<Vec<_>>();
+        // Plans right after a plan are the next milestones: each is
+        // reviewed on its own, in order.
+        let mut more_plans = Vec::new();
+        if first.name == "task.delegate" {
+            let count = rest
+                .iter()
+                .take_while(|call| call.name == "task.delegate")
+                .count();
+            more_plans = rest.drain(..count).collect();
+        }
         if stands_alone(&first.name) && !rest.is_empty() {
             plan.notes.push(format!(
                 "{} not run: {} is handled on its own.",
@@ -168,6 +184,8 @@ pub(super) fn plan_work_response(response: Vec<ProviderEvent>) -> ResponsePlan {
             plan.queued = rest.iter().map(queued).collect();
         }
         plan.now.push(ProviderEvent::ToolRequest(first));
+        plan.now
+            .extend(more_plans.into_iter().map(ProviderEvent::ToolRequest));
     }
     plan
 }

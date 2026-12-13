@@ -1,9 +1,11 @@
 //! Bounded, cancellation-aware orchestration engine.
 mod actions;
+mod amend;
 mod budget;
 mod coordination;
 mod integrated;
 mod loops;
+mod milestones;
 mod policy;
 mod projection;
 mod session;
@@ -869,6 +871,18 @@ impl<R: Repository + 'static> Engine<R> {
         objective: String,
         criteria: Vec<String>,
     ) -> Result<Task, EngineError> {
+        self.delegate_task_in(parent, None, owner, objective, criteria)
+            .await
+    }
+    /// Delegate a child into `milestone` of the parent's plan.
+    pub(crate) async fn delegate_task_in(
+        &self,
+        parent: TaskId,
+        milestone: Option<MilestoneId>,
+        owner: AgentId,
+        objective: String,
+        criteria: Vec<String>,
+    ) -> Result<Task, EngineError> {
         let tasks = self.session_tasks().await?;
         let mut graph = TaskGraph::default();
         for task in tasks {
@@ -880,7 +894,7 @@ impl<R: Repository + 'static> Engine<R> {
                 .map_err(|e| RepositoryError::Invariant(e.to_string()))?;
         }
         let child_id = graph
-            .add_child(parent, owner, objective, criteria)
+            .add_child_in(parent, milestone, owner, objective, criteria)
             .map_err(|e| RepositoryError::Invariant(e.to_string()))?;
         let child = graph
             .tasks()
@@ -931,6 +945,7 @@ impl<R: Repository + 'static> Engine<R> {
     pub async fn refresh_ready(&self, max_ready: usize) -> Result<Vec<Task>, EngineError> {
         let session_tasks = self.session_task_ids().await?;
         let tasks = self.session_tasks().await?;
+        let milestones = Box::pin(self.advance_milestones(&tasks)).await?;
         let mut graph = TaskGraph::default();
         for mut value in tasks
             .iter()
@@ -960,10 +975,10 @@ impl<R: Repository + 'static> Engine<R> {
             .into_iter()
             .filter(|id| !tasks.iter().any(|task| task.retry_of == Some(*id)))
             .filter(|id| {
-                tasks
-                    .iter()
-                    .find(|task| task.id == *id)
-                    .is_none_or(|task| parent_allows_scheduling(task, &tasks))
+                tasks.iter().find(|task| task.id == *id).is_none_or(|task| {
+                    parent_allows_scheduling(task, &tasks)
+                        && milestones::milestone_allows(task, &milestones)
+                })
             })
             .take(max_ready)
         {
@@ -1226,6 +1241,11 @@ impl<R: Repository + 'static> Engine<R> {
                 &delegation_target_names,
                 task.limits.max_children,
             );
+            if agent.tools.iter().any(|tool| tool == "task.delegate")
+                && self.current_milestone(task.id).await?.is_some()
+            {
+                tools.push(amend::amend_tool(&delegation_target_names));
+            }
             if task.parent.is_none()
                 && task.requested_target.is_none()
                 && self.team_lead == Some(agent.id)
@@ -1521,7 +1541,8 @@ impl<R: Repository + 'static> Engine<R> {
             return Err(EngineError::NotRunnable(current.status));
         }
         let mut proposals = Vec::new();
-        let mut side_effects = 0;
+        let mut side_effects = 0_usize;
+        let mut plans = 0_usize;
         let mut inspections = 0;
         let mut seen_inspections = HashSet::new();
         let mut repeated_inspections = HashSet::new();
@@ -1552,6 +1573,9 @@ impl<R: Repository + 'static> Engine<R> {
                 if !(agent.tools.contains(&call.name)
                     || task.work.is_some()
                         && matches!(call.name.as_str(), "task.complete" | "task.blocked")
+                    || task.work.is_some()
+                        && call.name == "plan.amend"
+                        && agent.tools.iter().any(|tool| tool == "task.delegate")
                     || call.name == "task.answer"
                         && task.work.is_some()
                         && task.parent.is_none()
@@ -1574,6 +1598,30 @@ impl<R: Repository + 'static> Engine<R> {
                             Box::pin(self.reject_work_action(
                                 task,
                                 "task.delegate",
+                                &call.arguments_json,
+                                &error,
+                            ))
+                            .await?;
+                            return Ok(());
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    // Plans after the first are the next milestones; they
+                    // count as one delegation.
+                    plans += 1;
+                    continue;
+                }
+                if task.work.is_some() && call.name == "plan.amend" {
+                    match self
+                        .validate_plan_amendment(task, agent, &call.arguments_json)
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(error @ EngineError::InvalidDelegationPlan(_))
+                        | Err(error @ EngineError::InvalidToolArguments(_)) => {
+                            Box::pin(self.reject_work_action(
+                                task,
+                                "plan.amend",
                                 &call.arguments_json,
                                 &error,
                             ))
@@ -1711,6 +1759,7 @@ impl<R: Repository + 'static> Engine<R> {
                 "one response may inspect at most eight workspace items".into(),
             ));
         }
+        let side_effects = side_effects + usize::from(plans > 0);
         if side_effects > 1
             || (side_effects > 0 && (!proposals.is_empty() || inspections > 0))
             || (inspections > 0 && !proposals.is_empty())
@@ -1784,6 +1833,18 @@ impl<R: Repository + 'static> Engine<R> {
                         };
                         self.publish_artifact(artifact.clone()).await?;
                         direct_answer = Some((answer.summary, artifact.id));
+                        continue;
+                    }
+                    if task.work.is_some() && request.name == "plan.amend" {
+                        self.request_approval(
+                            id,
+                            request.id,
+                            "plan.amend".into(),
+                            ".".into(),
+                            request.arguments_json,
+                        )
+                        .await?;
+                        waiting_approval = true;
                         continue;
                     }
                     if task.work.is_some() && request.name == "task.delegate" {
@@ -2443,7 +2504,7 @@ impl<R: Repository + 'static> Engine<R> {
                             .await?;
                         } else if matches!(
                             approval.action.as_str(),
-                            "task.delegate" | "review.request" | "task.plan"
+                            "task.delegate" | "review.request" | "task.plan" | "plan.amend"
                         ) {
                             self.finalize_parent_tasks().await?;
                         } else if parent.work.is_some() && approval.action == "task.complete" {
@@ -2557,6 +2618,7 @@ impl<R: Repository + 'static> Engine<R> {
     async fn dispatch_approved(&self, approval: &Approval) -> Result<(), EngineError> {
         match approval.action.as_str() {
             "task.plan" => self.dispatch_integrated_plan(approval).await,
+            "plan.amend" => Box::pin(self.apply_plan_amendment(approval)).await,
             "task.complete" => {
                 let task = self
                     .repo
@@ -3062,10 +3124,17 @@ impl<R: Repository + 'static> Engine<R> {
                             coordination::settled_unsuccessfully(prerequisite, &tasks, &events)
                         })
         };
+        // Items a plan amendment removed are not waited for.
+        let withdrawn = events
+            .iter()
+            .filter(|event| matches!(event.kind, CanonicalEventKind::ItemWithdrawn))
+            .filter_map(|event| event.task_id)
+            .collect::<HashSet<_>>();
         for parent in parents {
             let children = tasks
                 .iter()
                 .filter(|task| task.parent == Some(parent.id))
+                .filter(|task| !withdrawn.contains(&task.id))
                 .filter(|task| {
                     !tasks
                         .iter()
@@ -3216,6 +3285,18 @@ impl<R: Repository + 'static> Engine<R> {
         agent: &AgentProfile,
         proposals: &[DelegationProposal],
     ) -> Result<(), EngineError> {
+        self.validate_proposals(task, agent, proposals, false).await
+    }
+
+    /// Validate delegated children. A milestone plan forms its own
+    /// milestone, so only its own children count toward the child limit.
+    pub(crate) async fn validate_proposals(
+        &self,
+        task: &Task,
+        agent: &AgentProfile,
+        proposals: &[DelegationProposal],
+        new_milestone: bool,
+    ) -> Result<(), EngineError> {
         if proposals.is_empty() {
             return Err(EngineError::InvalidDelegationPlan(
                 "at least one child task is required".into(),
@@ -3242,9 +3323,13 @@ impl<R: Repository + 'static> Engine<R> {
                     && matches!(approval.action.as_str(), "task.delegate" | "review.request")
             })
             .count();
-        let proposed_children = existing_children
-            .saturating_add(pending_children)
-            .saturating_add(proposals.len());
+        let proposed_children = if new_milestone {
+            proposals.len()
+        } else {
+            existing_children
+                .saturating_add(pending_children)
+                .saturating_add(proposals.len())
+        };
         if proposed_children > usize::from(task.limits.max_children) {
             return Err(EngineError::InvalidDelegationPlan(format!(
                 "{proposed_children} proposed children exceed the task limit of {}",

@@ -1,0 +1,416 @@
+//! plan.amend: the planner changes the current milestone of its plan.
+//!
+//! Operations add an item, split a waiting item into several, cancel a
+//! waiting item, or add a dependency between items of the milestone. The
+//! whole amendment is checked against the plan graph (`WorkGraph`): no
+//! cycle, no two items that can run at the same time with overlapping
+//! owned_paths, owners with the tools their items need, budgets within the
+//! engine's, and the delegation depth and child limits. It is checked when
+//! proposed and again, against the plan as it then is, when applied.
+use super::*;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AmendArguments {
+    pub(super) operations: Vec<AmendOperation>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(super) enum AmendOperation {
+    Add(NewItem),
+    Split { item: String, into: Vec<NewItem> },
+    Cancel { item: String },
+    Depend { item: String, on: String },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct NewItem {
+    target_agent: String,
+    objective: String,
+    acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    owned_paths: Vec<std::path::PathBuf>,
+    /// Items of the same milestone this one waits for.
+    #[serde(default)]
+    depends_on: Vec<String>,
+}
+
+/// One validated item to create.
+struct Planned {
+    spec: ItemSpec,
+    objective: String,
+    criteria: Vec<String>,
+}
+
+/// A validated amendment, ready to apply.
+pub(super) struct ValidAmendment {
+    milestone: Milestone,
+    steps: Vec<(Amendment, Vec<Planned>)>,
+}
+
+fn invalid(message: impl Into<String>) -> EngineError {
+    EngineError::InvalidDelegationPlan(message.into())
+}
+
+fn item_id(text: &str) -> Result<TaskId, EngineError> {
+    text.trim()
+        .parse()
+        .map_err(|_| invalid(format!("{text} is not a work item ID")))
+}
+
+fn item_state(status: TaskStatus) -> ItemState {
+    match status {
+        TaskStatus::Queued | TaskStatus::Ready => ItemState::Waiting,
+        TaskStatus::Completed | TaskStatus::Cancelled => ItemState::Done,
+        _ => ItemState::Started,
+    }
+}
+
+impl<R: Repository + 'static> Engine<R> {
+    /// The milestone a plan amendment changes: the first unfinished one.
+    pub(super) async fn current_milestone(
+        &self,
+        root: TaskId,
+    ) -> Result<Option<Milestone>, EngineError> {
+        Ok(self
+            .repo
+            .milestones(root)
+            .await?
+            .into_iter()
+            .find(|m| !m.status.is_terminal()))
+    }
+
+    /// Check a plan.amend proposal of `task` against its plan as it is now.
+    pub(super) async fn validate_plan_amendment(
+        &self,
+        task: &Task,
+        agent: &AgentProfile,
+        json: &str,
+    ) -> Result<ValidAmendment, EngineError> {
+        if !agent.tools.iter().any(|tool| tool == "task.delegate") {
+            return Err(invalid(
+                "only a planner with task.delegate can amend a plan",
+            ));
+        }
+        let args: AmendArguments =
+            serde_json::from_str(json).map_err(EngineError::InvalidToolArguments)?;
+        if args.operations.is_empty() {
+            return Err(invalid("plan.amend needs at least one operation"));
+        }
+        let milestone = self.current_milestone(task.id).await?.ok_or_else(|| {
+            invalid("there is no unfinished milestone to amend; plan one with task.delegate")
+        })?;
+        let tasks = self.session_tasks().await?;
+        let items = tasks
+            .iter()
+            .filter(|t| t.parent == Some(task.id))
+            .filter(|t| t.milestone == Some(milestone.id))
+            .filter(|t| !tasks.iter().any(|retry| retry.retry_of == Some(t.id)))
+            .collect::<Vec<_>>();
+        let mut agent_tools = HashMap::new();
+        for item in &items {
+            if let Some(owner) = self.repo.agent(item.owner).await? {
+                agent_tools.insert(owner.id, owner.tools.iter().cloned().collect());
+            }
+        }
+        // Every operation's new items, resolved to their owners.
+        let mut resolved = Vec::new();
+        for operation in &args.operations {
+            let new_items = match operation {
+                AmendOperation::Add(item) => std::slice::from_ref(item),
+                AmendOperation::Split { into, .. } => into.as_slice(),
+                _ => &[],
+            };
+            let mut planned = Vec::new();
+            for item in new_items {
+                if item.acceptance_criteria.is_empty()
+                    || item.acceptance_criteria.iter().any(|c| c.trim().is_empty())
+                {
+                    return Err(invalid("every new item needs explicit acceptance criteria"));
+                }
+                let proposal = DelegationProposal {
+                    target_agent: item.target_agent.clone(),
+                    objective: item.objective.clone(),
+                    owned_paths: item.owned_paths.clone(),
+                    acceptance_criteria: item.acceptance_criteria.clone(),
+                };
+                self.validate_proposals(task, agent, std::slice::from_ref(&proposal), true)
+                    .await?;
+                let owner = self
+                    .delegation_target(&item.target_agent)
+                    .await?
+                    .ok_or(EngineError::TaskNotFound)?;
+                agent_tools.insert(owner.id, owner.tools.iter().cloned().collect());
+                planned.push(Planned {
+                    spec: ItemSpec {
+                        id: TaskId::new(),
+                        owner: owner.id,
+                        capabilities: Vec::new(),
+                        owned_paths: item.owned_paths.clone(),
+                        depends_on: item
+                            .depends_on
+                            .iter()
+                            .map(|id| item_id(id))
+                            .collect::<Result<_, _>>()?,
+                        budget: WorkBudget::default(),
+                    },
+                    objective: item.objective.clone(),
+                    criteria: item.acceptance_criteria.clone(),
+                });
+            }
+            resolved.push(planned);
+        }
+        let mut graph = WorkGraph::new(PlanRules {
+            max_items_per_milestone: usize::from(task.limits.max_children),
+            can_delegate: task.depth.saturating_add(1) <= task.limits.max_delegation_depth,
+            max_repairs: self.max_repairs,
+            max_turns: self.max_turns,
+            agent_tools,
+        });
+        graph.open_milestone(milestone.id);
+        let ids = items.iter().map(|t| t.id).collect::<HashSet<_>>();
+        for item in &items {
+            graph.insert_item(GraphItem {
+                id: item.id,
+                milestone: milestone.id,
+                owner: item.owner,
+                capabilities: item.capabilities.clone(),
+                owned_paths: item.owned_paths().to_vec(),
+                budget: item.budget,
+                state: item_state(item.status),
+            });
+        }
+        for dependency in self.session_dependencies().await? {
+            if ids.contains(&dependency.task_id) && ids.contains(&dependency.depends_on) {
+                graph.insert_dependency(dependency.task_id, dependency.depends_on);
+            }
+        }
+        let mut steps = Vec::new();
+        for (operation, planned) in args.operations.iter().zip(resolved) {
+            let amendment = match operation {
+                AmendOperation::Add(_) => Amendment::Add {
+                    milestone: milestone.id,
+                    item: planned[0].spec.clone(),
+                },
+                AmendOperation::Split { item, .. } => Amendment::Split {
+                    item: item_id(item)?,
+                    into: planned.iter().map(|p| p.spec.clone()).collect(),
+                },
+                AmendOperation::Cancel { item } => Amendment::Cancel {
+                    item: item_id(item)?,
+                },
+                AmendOperation::Depend { item, on } => Amendment::Depend {
+                    item: item_id(item)?,
+                    on: item_id(on)?,
+                },
+            };
+            graph
+                .amend(&amendment)
+                .map_err(|error| invalid(error.to_string()))?;
+            steps.push((amendment, planned));
+        }
+        Ok(ValidAmendment { milestone, steps })
+    }
+
+    /// Apply an approved plan.amend, checked again against the plan as it
+    /// is now.
+    pub(super) async fn apply_plan_amendment(
+        &self,
+        approval: &Approval,
+    ) -> Result<(), EngineError> {
+        let root = self
+            .repo
+            .task(approval.task_id)
+            .await?
+            .ok_or(EngineError::TaskNotFound)?;
+        let agent = self
+            .repo
+            .agent(root.owner)
+            .await?
+            .ok_or(EngineError::TaskNotFound)?;
+        let valid = self
+            .validate_plan_amendment(&root, &agent, &approval.reason)
+            .await?;
+        let contract = self
+            .session_tasks()
+            .await?
+            .into_iter()
+            .filter(|t| t.milestone == Some(valid.milestone.id))
+            .find_map(|t| t.work.map(|work| work.contract))
+            .unwrap_or_else(|| valid.milestone.title.clone());
+        let mut summary = Vec::new();
+        for (amendment, planned) in valid.steps {
+            match amendment {
+                Amendment::Add { .. } => {
+                    for item in planned {
+                        let id = Box::pin(self.create_amended_item(
+                            &root,
+                            valid.milestone.id,
+                            &contract,
+                            item,
+                            false,
+                        ))
+                        .await?;
+                        summary.push(format!("added {id}"));
+                    }
+                }
+                Amendment::Split { item, .. } => {
+                    // The parts of an integration item still integrate.
+                    let integration = self
+                        .repo
+                        .task(item)
+                        .await?
+                        .and_then(|original| original.work)
+                        .is_some_and(|work| work.integration);
+                    let dependencies = self.session_dependencies().await?;
+                    let prerequisites = dependencies
+                        .iter()
+                        .filter(|d| d.task_id == item)
+                        .map(|d| d.depends_on)
+                        .collect::<Vec<_>>();
+                    let dependents = dependencies
+                        .iter()
+                        .filter(|d| d.depends_on == item)
+                        .map(|d| d.task_id)
+                        .collect::<Vec<_>>();
+                    Box::pin(self.withdraw_item(item)).await?;
+                    for dependency in dependencies
+                        .iter()
+                        .filter(|d| d.task_id == item || d.depends_on == item)
+                    {
+                        self.repo.remove_dependency(dependency.clone()).await?;
+                        self.record(
+                            Some(dependency.task_id),
+                            CanonicalEventKind::DependencyRemoved {
+                                task: dependency.task_id,
+                                depends_on: dependency.depends_on,
+                            },
+                        )
+                        .await?;
+                    }
+                    let mut parts = Vec::new();
+                    for mut part in planned {
+                        part.spec.depends_on.extend(prerequisites.iter().copied());
+                        parts.push(
+                            Box::pin(self.create_amended_item(
+                                &root,
+                                valid.milestone.id,
+                                &contract,
+                                part,
+                                integration,
+                            ))
+                            .await?,
+                        );
+                    }
+                    for dependent in &dependents {
+                        for part in &parts {
+                            self.add_dependency(*dependent, *part).await?;
+                        }
+                    }
+                    summary.push(format!(
+                        "split {item} into {}",
+                        parts
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                Amendment::Cancel { item } => {
+                    Box::pin(self.withdraw_item(item)).await?;
+                    summary.push(format!("cancelled {item}"));
+                }
+                Amendment::Depend { item, on } => {
+                    self.add_dependency(item, on).await?;
+                    summary.push(format!("{item} waits for {on}"));
+                }
+            }
+        }
+        self.record(
+            Some(root.id),
+            CanonicalEventKind::PlanAmended {
+                milestone: valid.milestone.id,
+                summary: summary.join("; "),
+            },
+        )
+        .await
+    }
+
+    /// Cancel a waiting item and record that the plan no longer needs it.
+    /// It has not started, so no turn or approval of its own is open; this
+    /// runs under the approval lock, which `cancel_task` would take again.
+    async fn withdraw_item(&self, item: TaskId) -> Result<(), EngineError> {
+        self.transition(item, TaskStatus::Cancelled).await?;
+        self.record(Some(item), CanonicalEventKind::TaskCancelled)
+            .await?;
+        self.record(Some(item), CanonicalEventKind::ItemWithdrawn)
+            .await
+    }
+
+    async fn create_amended_item(
+        &self,
+        root: &Task,
+        milestone: MilestoneId,
+        contract: &str,
+        item: Planned,
+        integration: bool,
+    ) -> Result<TaskId, EngineError> {
+        let mut child = self
+            .delegate_task_in(
+                root.id,
+                Some(milestone),
+                item.spec.owner,
+                item.objective,
+                item.criteria,
+            )
+            .await?;
+        child.work = Some(WorkProgress {
+            contract: contract.to_owned(),
+            owned_paths: item.spec.owned_paths,
+            integration,
+            turns: 0,
+        });
+        self.repo.save_task(child.clone()).await?;
+        for on in item.spec.depends_on {
+            self.add_dependency(child.id, on).await?;
+        }
+        self.events
+            .send(EngineEvent::TaskUpdated(Box::new(child.clone())))
+            .await
+            .map_err(|_| EngineError::ChannelClosed)?;
+        Ok(child.id)
+    }
+}
+
+/// The plan.amend tool, offered to a planner whose plan has an unfinished
+/// milestone.
+pub(super) fn amend_tool(targets: &[String]) -> ToolDefinition {
+    let item = serde_json::json!({"type":"object","properties":{
+        "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
+        "owned_paths":{"type":"array","items":{"type":"string"}},
+        "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1},
+        "depends_on":{"type":"array","items":{"type":"string"}}
+    },"required":["target_agent","objective","acceptance_criteria"],"additionalProperties":false});
+    let mut add = item.clone();
+    add["properties"]["op"] = serde_json::json!({"const":"add"});
+    add["required"] = serde_json::json!(["op", "target_agent", "objective", "acceptance_criteria"]);
+    let operation = serde_json::json!({"oneOf":[
+        add,
+        {"type":"object","properties":{"op":{"const":"split"},"item":{"type":"string"},
+            "into":{"type":"array","minItems":2,"items":item}},
+         "required":["op","item","into"],"additionalProperties":false},
+        {"type":"object","properties":{"op":{"const":"cancel"},"item":{"type":"string"}},
+         "required":["op","item"],"additionalProperties":false},
+        {"type":"object","properties":{"op":{"const":"depend"},"item":{"type":"string"},"on":{"type":"string"}},
+         "required":["op","item","on"],"additionalProperties":false}
+    ]});
+    ToolDefinition {
+        name: "plan.amend".into(),
+        description: tool_descriptions::AMEND.into(),
+        input_schema: serde_json::json!({"type":"object","properties":{
+            "operations":{"type":"array","minItems":1,"items":operation}
+        },"required":["operations"],"additionalProperties":false})
+        .to_string(),
+    }
+}

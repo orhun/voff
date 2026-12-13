@@ -323,7 +323,7 @@ pub fn agents(options: &Options) -> Vec<AgentProfile> {
     let mut lead = profile("Lead", &["task.delegate", "file.patch", "process.test"]);
     lead.allowed_targets = vec!["Api".into(), "Ui".into(), "Integrator".into()];
     lead.delegation_limits = Some(TaskLimits {
-        max_children: 3,
+        max_children: options.max_children.unwrap_or(3),
         max_delegation_depth: options
             .max_delegation_depth
             .unwrap_or(TaskLimits::default().max_delegation_depth),
@@ -345,6 +345,8 @@ pub struct Options {
     pub heartbeat_period: Option<Duration>,
     pub max_repairs: Option<u32>,
     pub max_turns: Option<u32>,
+    /// The Lead's child limit (per milestone); None keeps 3.
+    pub max_children: Option<u16>,
 }
 
 impl Default for Options {
@@ -355,6 +357,7 @@ impl Default for Options {
             heartbeat_period: None,
             max_repairs: None,
             max_turns: None,
+            max_children: None,
         }
     }
 }

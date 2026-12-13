@@ -202,30 +202,15 @@ impl<R: Repository + 'static> Engine<R> {
         }))
     }
 
-    /// Why no task.delegate plan from this task can be accepted now, if so.
+    /// Why no task.delegate plan from this task can be accepted, if so.
+    /// Delegated work still running is not a reason: a plan after a plan is
+    /// the next milestone.
     async fn replanning_blocked(&self, task: &Task) -> Result<Option<String>, EngineError> {
-        if task.depth.saturating_add(1) > task.limits.max_delegation_depth {
-            return Ok(Some(
-                "this task is at the delegation depth limit, so it cannot delegate at all".into(),
-            ));
-        }
-        let tasks = self.session_tasks().await?;
-        let active = tasks
-            .iter()
-            .filter(|child| child.parent == Some(task.id))
-            .filter(|child| !tasks.iter().any(|retry| retry.retry_of == Some(child.id)))
-            .any(|child| {
-                matches!(
-                    child.status,
-                    TaskStatus::Queued
-                        | TaskStatus::Ready
-                        | TaskStatus::Running
-                        | TaskStatus::WaitingApproval
-                )
-            });
-        Ok(active.then(|| {
-            "its delegated work is still active; it gets the results once that work settles".into()
-        }))
+        Ok(
+            (task.depth.saturating_add(1) > task.limits.max_delegation_depth).then(|| {
+                "this task is at the delegation depth limit, so it cannot delegate at all".into()
+            }),
+        )
     }
 
     /// Answer a task.delegate plan or task.complete proposal that Voff
@@ -265,7 +250,11 @@ impl<R: Repository + 'static> Engine<R> {
                 "Voff rejected this task.delegate plan again: {error}. It repeats a previously rejected plan, so Voff will not retry it automatically.{paused}\n{summary}"
             ),
             ("task.delegate", None, false) => format!(
-                "Voff rejected this task.delegate plan: {error}. No tasks were dispatched. Revise the plan to match the tool schema and workflow requirements, then submit a complete valid plan.\n{summary}"
+                "Voff rejected this task.delegate plan: {error}. No tasks were dispatched. Fix this plan and submit it again: a task.delegate plan becomes the next milestone, after the milestones already planned. To change the current milestone instead, use plan.amend (add, split or cancel items, or add dependencies).\n{summary}"
+            ),
+            ("plan.amend", _, repeated) => format!(
+                "Voff rejected this plan.amend{again}: {error}. Nothing in the plan changed.{paused} Fix the amendment and send it again, or plan the next milestone with task.delegate.\n{summary}",
+                again = if repeated { " again" } else { "" }
             ),
             (_, _, true) => format!(
                 "Voff rejected this {action} proposal again: {error}. It repeats a previously rejected proposal, so Voff will not automatically retry it.{paused} Revise the evidence or task plan before submitting it again.\n{summary}"
