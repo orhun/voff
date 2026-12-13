@@ -326,23 +326,83 @@ fn write_project_policy_if_absent(
     Ok(Some(path))
 }
 
+/// Project files that configure the checks: a check's verdict depends on
+/// them as much as on the patched files.
+pub const CHECK_CONFIGURATION: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "clippy.toml",
+    ".clippy.toml",
+    "rustfmt.toml",
+    ".rustfmt.toml",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "tsconfig.json",
+    "jsconfig.json",
+    ".eslintrc",
+    ".eslintrc.json",
+    ".eslintrc.js",
+    "eslint.config.js",
+    "eslint.config.mjs",
+    ".prettierrc",
+    "pyproject.toml",
+    "ruff.toml",
+    ".ruff.toml",
+    "setup.cfg",
+    "setup.py",
+    "requirements.txt",
+    "mypy.ini",
+    "tox.ini",
+];
+
+/// Digest of the check configuration at the root of a working tree. A
+/// missing file is part of the digest too, so adding one counts as a
+/// change.
+pub(super) fn configuration_digest(root: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for name in CHECK_CONFIGURATION {
+        hasher.update(name.as_bytes());
+        match std::fs::read(root.join(name)) {
+            Ok(bytes) => {
+                hasher.update([1]);
+                hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+                hasher.update(bytes);
+            }
+            Err(_) => hasher.update([0]),
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
 /// Verdicts of project checks run before the approval lock, by the exact
-/// files they judged.
+/// files they judged and the configuration they ran under.
 #[derive(Default)]
 pub(super) struct EarlyChecks {
-    verdicts: Vec<(CheckedFiles, Option<String>)>,
+    verdicts: Vec<(CheckedFiles, String, Option<String>)>,
 }
 
 impl EarlyChecks {
     /// The early verdict for these proposals, if they are the ones it
-    /// judged: same paths, same proposed content, and the workspace files
-    /// still have the digests they had then. `None` means check again.
-    pub(super) fn verdict_for(&self, proposals: &[PatchProposal]) -> Option<Option<String>> {
+    /// judged: same paths, same proposed content, the workspace files still
+    /// have the digests they had then, and so does the check
+    /// configuration. `None` means check again.
+    pub(super) fn verdict_for(
+        &self,
+        proposals: &[PatchProposal],
+        configuration: &str,
+    ) -> Option<Option<String>> {
         let key = checked_key(proposals);
         self.verdicts
             .iter()
-            .find(|(judged, _)| *judged == key)
-            .map(|(_, verdict)| verdict.clone())
+            .find(|(judged, judged_configuration, _)| {
+                *judged == key && judged_configuration == configuration
+            })
+            .map(|(_, _, verdict)| verdict.clone())
     }
 }
 
@@ -710,8 +770,12 @@ impl<R: Repository + 'static> Engine<R> {
             let Ok((proposals, None)) = self.patch_proposals(&workspace, id, task, args) else {
                 continue;
             };
+            // Read before the check runs, so a change while it runs counts.
+            let configuration = configuration_digest(workspace.root());
             if let Ok(verdict) = Box::pin(self.precheck_patch(&workspace, &proposals)).await {
-                checks.verdicts.push((checked_key(&proposals), verdict));
+                checks
+                    .verdicts
+                    .push((checked_key(&proposals), configuration, verdict));
             }
         }
         checks
@@ -963,21 +1027,45 @@ mod tests {
     fn an_early_verdict_is_reused_only_for_unchanged_files() {
         let judged = vec![proposal("app.js", "d1", "new"), proposal("b.js", "d2", "b")];
         let checks = EarlyChecks {
-            verdicts: vec![(checked_key(&judged), Some("failed".into()))],
+            verdicts: vec![(checked_key(&judged), "c1".into(), Some("failed".into()))],
         };
         // Built again under the lock: new artifact IDs, same files.
         let again = vec![proposal("app.js", "d1", "new"), proposal("b.js", "d2", "b")];
-        assert_eq!(checks.verdict_for(&again), Some(Some("failed".into())));
+        assert_eq!(
+            checks.verdict_for(&again, "c1"),
+            Some(Some("failed".into()))
+        );
         // A workspace file changed since the early check: check again.
         let changed = vec![proposal("app.js", "d9", "new"), proposal("b.js", "d2", "b")];
-        assert_eq!(checks.verdict_for(&changed), None);
+        assert_eq!(checks.verdict_for(&changed, "c1"), None);
         // Different proposed content, or a different set of files.
         let other = vec![
             proposal("app.js", "d1", "newer"),
             proposal("b.js", "d2", "b"),
         ];
-        assert_eq!(checks.verdict_for(&other), None);
-        assert_eq!(checks.verdict_for(&judged[..1]), None);
+        assert_eq!(checks.verdict_for(&other, "c1"), None);
+        assert_eq!(checks.verdict_for(&judged[..1], "c1"), None);
+        // The check configuration changed since: check again.
+        assert_eq!(checks.verdict_for(&again, "c2"), None);
+    }
+
+    #[test]
+    fn the_configuration_digest_sees_every_configuration_file() {
+        let root = project(&[("app.js", "x")]);
+        let before = configuration_digest(root.path());
+        // Unrelated files do not count.
+        std::fs::write(root.path().join("other.js"), "y").unwrap();
+        assert_eq!(configuration_digest(root.path()), before);
+        for name in CHECK_CONFIGURATION {
+            let path = root.path().join(name);
+            std::fs::write(&path, "a").unwrap();
+            let added = configuration_digest(root.path());
+            assert_ne!(added, before, "{name}");
+            std::fs::write(&path, "b").unwrap();
+            assert_ne!(configuration_digest(root.path()), added, "{name}");
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(configuration_digest(root.path()), before, "{name}");
+        }
     }
 
     fn project(files: &[(&str, &str)]) -> tempfile::TempDir {

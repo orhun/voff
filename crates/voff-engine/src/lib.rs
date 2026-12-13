@@ -2114,10 +2114,13 @@ impl<R: Repository + 'static> Engine<R> {
                             // Deterministic checks run before any review: a
                             // failing patch never reaches a reviewer. They
                             // ran before the approval lock was taken; here
-                            // only the files they judged are compared. A
-                            // file changed since then is checked again.
+                            // only the files they judged and the check
+                            // configuration are compared. A change to
+                            // either since then is checked again.
                             if problem.is_none() {
-                                problem = match early_checks.verdict_for(&proposals) {
+                                let configuration = policy::configuration_digest(workspace.root());
+                                problem = match early_checks.verdict_for(&proposals, &configuration)
+                                {
                                     Some(verdict) => verdict,
                                     None => {
                                         Box::pin(self.precheck_patch(workspace, &proposals)).await?

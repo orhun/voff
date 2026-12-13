@@ -33,8 +33,10 @@ neither read nor change it, and nothing in it comes from a model.
 
 Checks run before the approval lock is taken, so a slow check does
 not hold up other agents' approvals. Under the lock Voff only compares
-the checked files with the workspace; if one changed meanwhile, the
-check runs again.
+the checked files and the project's check configuration (`Cargo.toml`,
+`Cargo.lock`, `package.json`, its lockfiles, `tsconfig.json`,
+`pyproject.toml`, `ruff.toml`, `setup.cfg` and the like) with what the
+check saw; if any of them changed meanwhile, the check runs again.
 
 No entry may be a shell. A malformed file stops Voff from starting, so
 it never runs without the checks you wrote.
