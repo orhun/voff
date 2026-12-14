@@ -1456,6 +1456,13 @@ impl<R: Repository + 'static> Engine<R> {
         }
         route(&facts)
     }
+
+    /// The rule that leaves `approval` to a person, if only a person may
+    /// approve it; None when a review or the policy decides it.
+    pub async fn person_rule(&self, approval: &Approval) -> Option<&'static str> {
+        let (route, rule) = self.approval_route(approval).await;
+        (route == Route::Person).then_some(rule)
+    }
 }
 
 #[cfg(test)]
