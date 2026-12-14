@@ -1,0 +1,8 @@
+# The team: a Team Lead that plans in milestones and delegates, a Backend
+# Agent, and any agent voff creates from its templates for a capability
+# the team lacks. Every agent uses the Claude CLI the user is signed in to.
+name = "team-claude"
+mode = "team"
+provider = "claude"
+model = "default"
+max_minutes = 60
