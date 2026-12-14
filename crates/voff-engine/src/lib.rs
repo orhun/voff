@@ -2779,23 +2779,7 @@ impl<R: Repository + 'static> Engine<R> {
 
     async fn reconcile_dependency_failures(&self) -> Result<(), EngineError> {
         let session_tasks = self.session_task_ids().await?;
-        let tasks = self
-            .repo
-            .tasks()
-            .await?
-            .into_iter()
-            .filter(|task| session_tasks.contains(&task.id))
-            .collect::<Vec<_>>();
-        let by_id = tasks
-            .iter()
-            .map(|task| {
-                (
-                    task.id,
-                    latest_attempt(&tasks, task.id).map_or(task.status, |latest| latest.status),
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        for dependency in self
+        let dependencies = self
             .repo
             .dependencies()
             .await?
@@ -2804,26 +2788,51 @@ impl<R: Repository + 'static> Engine<R> {
                 session_tasks.contains(&dependency.task_id)
                     && session_tasks.contains(&dependency.depends_on)
             })
-        {
-            if by_id.get(&dependency.task_id) == Some(&TaskStatus::Queued)
-                && matches!(
-                    by_id.get(&dependency.depends_on),
-                    Some(TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Blocked)
-                )
-            {
-                self.record(
-                    Some(dependency.task_id),
-                    CanonicalEventKind::ProviderFailed(format!(
-                        "dependency {} did not complete successfully",
-                        dependency.depends_on
-                    )),
-                )
-                .await?;
-                self.transition(dependency.task_id, TaskStatus::Failed)
+            .collect::<Vec<_>>();
+        if dependencies.is_empty() {
+            return Ok(());
+        }
+        loop {
+            let tasks = self
+                .repo
+                .tasks()
+                .await?
+                .into_iter()
+                .filter(|task| session_tasks.contains(&task.id))
+                .collect::<Vec<_>>();
+            let by_id = tasks
+                .iter()
+                .filter_map(|task| latest_attempt(&tasks, task.id).map(|latest| (task.id, latest)))
+                .collect::<HashMap<_, _>>();
+            let mut failed = HashSet::new();
+            for dependency in &dependencies {
+                let Some(dependent) = by_id.get(&dependency.task_id) else {
+                    continue;
+                };
+                if dependent.status == TaskStatus::Queued
+                    && by_id.get(&dependency.depends_on).is_some_and(|task| {
+                        matches!(
+                            task.status,
+                            TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Blocked
+                        )
+                    })
+                    && failed.insert(dependent.id)
+                {
+                    self.record(
+                        Some(dependent.id),
+                        CanonicalEventKind::ProviderFailed(format!(
+                            "dependency {} did not complete successfully",
+                            dependency.depends_on
+                        )),
+                    )
                     .await?;
+                    self.transition(dependent.id, TaskStatus::Failed).await?;
+                }
+            }
+            if failed.is_empty() {
+                return Ok(());
             }
         }
-        Ok(())
     }
 
     async fn finalize_parent_tasks(&self) -> Result<(), EngineError> {
@@ -2836,6 +2845,7 @@ impl<R: Repository + 'static> Engine<R> {
             .into_iter()
             .filter(|task| session_tasks.contains(&task.id))
             .collect::<Vec<_>>();
+        let dependencies = self.repo.dependencies().await?;
         let parents = tasks
             .iter()
             .filter(|task| task.status == TaskStatus::Running)
@@ -2858,6 +2868,12 @@ impl<R: Repository + 'static> Engine<R> {
                     TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Blocked
                 )
             }) {
+                if children
+                    .iter()
+                    .any(|child| coordination::child_is_pending(child, &tasks, &dependencies))
+                {
+                    continue;
+                }
                 let reason = format!(
                     "delegated tasks unsuccessful: {}",
                     children
@@ -6067,6 +6083,178 @@ mod tests {
         assert_eq!(
             repo.task(cloud_task.id).await.unwrap().unwrap().status,
             TaskStatus::Failed
+        );
+    }
+
+    async fn sibling_tasks() -> (Arc<Engine<InMemoryRepository>>, TaskId, TaskId, TaskId) {
+        let (tx, mut rx) = mpsc::channel(64);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let provider = MockProvider::new(vec![
+            MockStep::Event(ProviderEvent::ToolRequest(StructuredToolRequest {
+                id: ToolCallId::new(),
+                name: "task.complete".into(),
+                arguments_json: r#"{"summary":"done","evidence":[]}"#.into(),
+            })),
+            MockStep::Event(ProviderEvent::Completed),
+        ]);
+        let engine = Arc::new(
+            Engine::new(
+                Arc::new(InMemoryRepository::default()),
+                Arc::new(provider),
+                SessionId::new(),
+                tx,
+            )
+            .with_verified_workflow(),
+        );
+        let parent = engine
+            .create_task(AgentId::new(), "parent", vec![])
+            .await
+            .unwrap()
+            .id;
+        engine.mark_ready(parent).await.unwrap();
+        engine
+            .transition(parent, TaskStatus::Running)
+            .await
+            .unwrap();
+        let first = engine
+            .delegate_task(parent, AgentId::new(), "A".into(), vec![])
+            .await
+            .unwrap()
+            .id;
+        let second = engine
+            .delegate_task(parent, AgentId::new(), "B".into(), vec![])
+            .await
+            .unwrap()
+            .id;
+        engine.mark_ready(first).await.unwrap();
+        engine.transition(first, TaskStatus::Running).await.unwrap();
+        (engine, parent, first, second)
+    }
+
+    async fn recovery_count(engine: &Engine<InMemoryRepository>, parent: TaskId) -> usize {
+        engine
+            .repo
+            .events(engine.session)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                event.task_id == Some(parent)
+                    && matches!(event.kind, CanonicalEventKind::WorkRecoveryRequested { .. })
+            })
+            .count()
+    }
+
+    async fn status(engine: &Engine<InMemoryRepository>, id: TaskId) -> TaskStatus {
+        engine.repo.task(id).await.unwrap().unwrap().status
+    }
+
+    async fn approve_completion(engine: &Engine<InMemoryRepository>, id: TaskId) {
+        let approval = engine
+            .repo
+            .approvals(engine.session)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|approval| approval.task_id == id && approval.action == "task.complete")
+            .unwrap();
+        engine
+            .decide_approval(approval.id, ApprovalDecision::ApprovedOnce)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocked_child_does_not_strand_independent_sibling() {
+        let (engine, parent, first, second) = sibling_tasks().await;
+        engine.transition(first, TaskStatus::Blocked).await.unwrap();
+        engine.finalize_parent_tasks().await.unwrap();
+        assert_eq!(status(&engine, parent).await, TaskStatus::Running);
+        assert_eq!(recovery_count(&engine, parent).await, 0);
+
+        assert_eq!(engine.run_ready_bounded(1).await.unwrap(), vec![second]);
+        approve_completion(&engine, second).await;
+        engine.finalize_parent_tasks().await.unwrap();
+        assert_eq!(status(&engine, second).await, TaskStatus::Completed);
+        assert_eq!(status(&engine, parent).await, TaskStatus::Blocked);
+        assert_eq!(recovery_count(&engine, parent).await, 1);
+    }
+
+    #[tokio::test]
+    async fn dependency_failures_reach_the_entire_chain_in_one_pass() {
+        let (engine, parent, first, second) = sibling_tasks().await;
+        let third = engine
+            .delegate_task(parent, AgentId::new(), "C".into(), vec![])
+            .await
+            .unwrap()
+            .id;
+        engine.add_dependency(third, second).await.unwrap();
+        engine.add_dependency(second, first).await.unwrap();
+        engine.transition(first, TaskStatus::Blocked).await.unwrap();
+        engine.reconcile_dependency_failures().await.unwrap();
+        for id in [second, third] {
+            let task = engine.repo.task(id).await.unwrap().unwrap();
+            assert_eq!(task.status, TaskStatus::Failed);
+            assert_eq!(task.work.unwrap().turns, 0);
+        }
+        engine.finalize_parent_tasks().await.unwrap();
+        assert_eq!(status(&engine, parent).await, TaskStatus::Blocked);
+        assert_eq!(recovery_count(&engine, parent).await, 1);
+    }
+
+    #[tokio::test]
+    async fn parent_recovery_waits_for_sibling_approval() {
+        let (engine, parent, first, second) = sibling_tasks().await;
+        assert_eq!(engine.run_ready_bounded(1).await.unwrap(), vec![second]);
+        assert_eq!(status(&engine, second).await, TaskStatus::WaitingApproval);
+        engine.transition(first, TaskStatus::Blocked).await.unwrap();
+        engine.finalize_parent_tasks().await.unwrap();
+        assert_eq!(status(&engine, parent).await, TaskStatus::Running);
+        assert_eq!(recovery_count(&engine, parent).await, 0);
+        approve_completion(&engine, second).await;
+        assert_eq!(status(&engine, second).await, TaskStatus::Completed);
+        assert_eq!(status(&engine, parent).await, TaskStatus::Blocked);
+        assert_eq!(recovery_count(&engine, parent).await, 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_parent_prevents_sibling_dispatch_and_recovery() {
+        let (engine, parent, first, second) = sibling_tasks().await;
+        engine.mark_ready(second).await.unwrap();
+        engine.transition(first, TaskStatus::Blocked).await.unwrap();
+        engine.finalize_parent_tasks().await.unwrap();
+        engine.cancel_task(parent).await.unwrap();
+        engine.run_until_idle_bounded(2).await.unwrap();
+        assert_eq!(status(&engine, parent).await, TaskStatus::Cancelled);
+        assert_eq!(status(&engine, second).await, TaskStatus::Ready);
+        assert_eq!(recovery_count(&engine, parent).await, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_prerequisites_only_fail_the_latest_dependent_attempt_once() {
+        let (engine, parent, first, second) = sibling_tasks().await;
+        let third = engine
+            .delegate_task(parent, AgentId::new(), "C".into(), vec![])
+            .await
+            .unwrap()
+            .id;
+        engine.add_dependency(third, first).await.unwrap();
+        engine.add_dependency(third, second).await.unwrap();
+        engine.cancel_task(third).await.unwrap();
+        let retry = engine.retry_task(third).await.unwrap();
+        engine.transition(first, TaskStatus::Failed).await.unwrap();
+        engine.cancel_task(second).await.unwrap();
+        engine.reconcile_dependency_failures().await.unwrap();
+        assert_eq!(status(&engine, third).await, TaskStatus::Cancelled);
+        assert_eq!(status(&engine, retry.id).await, TaskStatus::Failed);
+        let events = engine.repo.events(engine.session).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.task_id == Some(retry.id)
+                    && matches!(event.kind, CanonicalEventKind::ProviderFailed(_)))
+                .count(),
+            1
         );
     }
 

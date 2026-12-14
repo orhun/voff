@@ -312,6 +312,7 @@ impl<R: Repository + 'static> Engine<R> {
 
         let events = self.repo.events(self.session).await?;
         let tasks = self.repo.tasks().await?;
+        let dependencies = self.repo.dependencies().await?;
         for task in tasks
             .iter()
             .filter(|t| matches!(t.status, TaskStatus::Failed | TaskStatus::Blocked))
@@ -360,7 +361,7 @@ impl<R: Repository + 'static> Engine<R> {
                 }
             });
             if let Some(feedback) = feedback {
-                if !children_have_settled_attempts(task.id, &tasks) {
+                if !children_have_settled_attempts(task.id, &tasks, &dependencies) {
                     continue;
                 }
                 let guidance = format!("{}{feedback}", prompts::REJECTED_PROPOSAL_RETRY_PREFIX);
@@ -370,7 +371,7 @@ impl<R: Repository + 'static> Engine<R> {
             let Some(failure) = failure else {
                 continue;
             };
-            if !children_have_settled_attempts(task.id, &tasks) {
+            if !children_have_settled_attempts(task.id, &tasks, &dependencies) {
                 continue;
             }
             let last_recovery_review = events
@@ -1151,21 +1152,49 @@ fn has_new_review_evidence(
         })
 }
 
-fn children_have_settled_attempts(task_id: TaskId, tasks: &[Task]) -> bool {
-    tasks
+pub(super) fn child_is_pending(child: &Task, tasks: &[Task], deps: &[TaskDependency]) -> bool {
+    let Some(child) = latest_attempt(tasks, child.id) else {
+        return false;
+    };
+    match child.status {
+        TaskStatus::Ready | TaskStatus::Running | TaskStatus::WaitingApproval => return true,
+        TaskStatus::Queued => {}
+        TaskStatus::Completed
+        | TaskStatus::Failed
+        | TaskStatus::Cancelled
+        | TaskStatus::Blocked => return false,
+    }
+    let mut stack = vec![child.id];
+    let mut visited = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        for dependency in deps.iter().filter(|dep| dep.task_id == id) {
+            let Some(prerequisite) = latest_attempt(tasks, dependency.depends_on) else {
+                continue;
+            };
+            if matches!(
+                prerequisite.status,
+                TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Blocked
+            ) {
+                return false;
+            }
+            stack.push(prerequisite.id);
+        }
+    }
+    true
+}
+
+fn children_have_settled_attempts(
+    task_id: TaskId,
+    tasks: &[Task],
+    deps: &[TaskDependency],
+) -> bool {
+    !tasks
         .iter()
         .filter(|task| task.parent == Some(task_id))
-        .all(|child| {
-            latest_attempt(tasks, child.id).is_some_and(|latest| {
-                !matches!(
-                    latest.status,
-                    TaskStatus::Queued
-                        | TaskStatus::Ready
-                        | TaskStatus::Running
-                        | TaskStatus::WaitingApproval
-                )
-            })
-        })
+        .any(|child| child_is_pending(child, tasks, deps))
 }
 
 fn next_work_retry_attempt(events: &[CanonicalEvent], task_id: TaskId) -> u32 {
@@ -1221,6 +1250,59 @@ fn validate_recovery_paths(paths: &[String]) -> Result<Vec<PathBuf>, String> {
 mod tests {
     use super::*;
     use voff_storage::InMemoryRepository;
+
+    #[tokio::test]
+    async fn queued_child_tracks_the_latest_transitive_prerequisite() {
+        let repo = Arc::new(InMemoryRepository::default());
+        let (tx, _rx) = mpsc::channel(32);
+        let engine = Engine::new(
+            repo.clone(),
+            Arc::new(MockProvider::success("unused")),
+            SessionId::new(),
+            tx,
+        );
+        let root = |name| engine.create_task(AgentId::new(), name, vec![]);
+        let parent = root("P").await.unwrap().id;
+        let first = root("A").await.unwrap().id;
+        let second = root("B").await.unwrap().id;
+        let third = engine
+            .delegate_task(parent, AgentId::new(), "C".into(), vec![])
+            .await
+            .unwrap()
+            .id;
+        engine.add_dependency(third, second).await.unwrap();
+        engine.add_dependency(second, first).await.unwrap();
+        engine.transition(first, TaskStatus::Failed).await.unwrap();
+        engine.transition(second, TaskStatus::Failed).await.unwrap();
+
+        let retry = engine.retry_task(second).await.unwrap();
+        assert_eq!(retry.status, TaskStatus::Queued);
+        let deps = repo.dependencies().await.unwrap();
+        assert!(deps.contains(&TaskDependency {
+            task_id: retry.id,
+            depends_on: first,
+        }));
+        let settled = || async {
+            let tasks = repo.tasks().await.unwrap();
+            let deps = repo.dependencies().await.unwrap();
+            children_have_settled_attempts(parent, &tasks, &deps)
+        };
+        assert!(settled().await);
+
+        let retry = engine.retry_task(first).await.unwrap();
+        assert!(!settled().await);
+        engine.mark_ready(retry.id).await.unwrap();
+        engine
+            .transition(retry.id, TaskStatus::Running)
+            .await
+            .unwrap();
+        engine
+            .transition(retry.id, TaskStatus::Blocked)
+            .await
+            .unwrap();
+        assert!(settled().await);
+    }
+
     #[test]
     fn review_policy_allows_app_config_but_not_security_changes() {
         assert!(REVIEW_POLICY.contains("Vite proxies"));
