@@ -31,19 +31,15 @@ fn recheck_plan() -> serde_json::Value {
     })
 }
 
-/// Dispatch the plan, then give the Lead a turn while every item of the
-/// milestone still waits (the engine gives a planner turns at milestone
-/// boundaries; an amendment of a running milestone needs one inside it).
+/// Dispatch the plan and run it: the api item's blocking question gives the
+/// Lead its turn while the integration still waits for api.
 async fn amend_while_waiting(f: &Fixture, root: TaskId) {
-    f.engine.run_task(root).await.unwrap();
-    f.engine.coordinate_pending().await.unwrap();
-    assert_eq!(f.children(root).await.len(), 3, "{}", f.dump().await);
-    f.repo
-        .update_task_status(root, TaskStatus::Ready)
-        .await
-        .unwrap();
-    f.engine.run_task(root).await.unwrap();
-    f.engine.coordinate_pending().await.unwrap();
+    f.drive(root).await;
+    assert!(
+        f.team.calls("Lead", &Kind::Work).await >= 2,
+        "{}",
+        f.dump().await
+    );
 }
 
 fn warnings(events: &[CanonicalEvent], task: TaskId) -> Vec<String> {
@@ -66,16 +62,20 @@ async fn withdrawing_a_hard_item_does_not_complete_the_root() {
     let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
         (Kind::Work, "Lead") => Some(match c.nth {
             0 => call("task.delegate", phase_one_plan()),
-            1 => call(
-                "plan.amend",
-                serde_json::json!({"operations":[
-                    {"op":"cancel","item":child_id(c, "integrate"),"reason":REASON}
-                ]}),
-            ),
+            1 => lead_answers_with(c, |c| {
+                (
+                    "plan.amend",
+                    serde_json::json!({"operations":[
+                        {"op":"cancel","item":child_id(c, "integrate"),"reason":REASON}
+                    ]}),
+                )
+            })
+            .unwrap(),
             2 => complete(c, &delegated_reports(c)),
             3 => call("task.delegate", recheck_plan()),
             _ => complete(c, &delegated_reports(c)),
         }),
+        _ if objective(c.task) == "api" => asks_planner(c, "Api"),
         _ => None,
     })
     .await;
@@ -152,36 +152,25 @@ async fn withdrawing_a_hard_item_does_not_complete_the_root() {
 
 #[tokio::test]
 async fn a_completed_item_cannot_be_withdrawn() {
+    // The integration starts once api and ui are done; its question gives
+    // the Lead a turn in which it tries to withdraw the completed api item.
     let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
-        (Kind::Work, "Lead") => Some(match c.nth {
-            0 => call("task.delegate", phase_one_plan()),
-            _ => call(
+        (Kind::Work, "Lead") if c.nth == 0 => Some(call("task.delegate", phase_one_plan())),
+        (Kind::Work, "Lead") => lead_answers_with(c, |c| {
+            (
                 "plan.amend",
                 serde_json::json!({"operations":[
                     {"op":"cancel","item":child_id(c, "api"),"reason":"no longer needed"}
                 ]}),
-            ),
+            )
         }),
-        _ => None,
+        _ => asks_planner(c, "Integrator"),
     })
     .await;
     let root = f.start("Build the app").await;
-    f.engine.run_task(root.id).await.unwrap();
-    f.engine.coordinate_pending().await.unwrap();
+    f.drive(root.id).await;
+    f.settle().await;
     let api = f.child(root.id, "api").await;
-    // The api item has finished its work.
-    for status in [
-        TaskStatus::Ready,
-        TaskStatus::Running,
-        TaskStatus::Completed,
-    ] {
-        f.repo.update_task_status(api.id, status).await.unwrap();
-    }
-    f.repo
-        .update_task_status(root.id, TaskStatus::Ready)
-        .await
-        .unwrap();
-    f.engine.run_task(root.id).await.unwrap();
     assert!(
         warnings(&f.events().await, root.id)
             .iter()
@@ -204,16 +193,16 @@ async fn a_completed_item_cannot_be_withdrawn() {
 #[tokio::test]
 async fn a_withdrawal_needs_a_reason() {
     let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
-        (Kind::Work, "Lead") => Some(match c.nth {
-            0 => call("task.delegate", phase_one_plan()),
-            _ => call(
+        (Kind::Work, "Lead") if c.nth == 0 => Some(call("task.delegate", phase_one_plan())),
+        (Kind::Work, "Lead") => lead_answers_with(c, |c| {
+            (
                 "plan.amend",
                 serde_json::json!({"operations":[
                     {"op":"cancel","item":child_id(c, "integrate"),"reason":"  "}
                 ]}),
-            ),
+            )
         }),
-        _ => None,
+        _ => asks_planner(c, "Api"),
     })
     .await;
     let root = f.start("Build the app").await;

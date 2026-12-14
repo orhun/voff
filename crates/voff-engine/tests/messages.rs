@@ -200,6 +200,114 @@ async fn a_message_that_breaks_the_rules_is_refused_as_feedback() {
     }
 }
 
+const BLOCKER: &str = "The contract does not say whether value=1 has a newline.";
+
+/// A2: a blocker gives the Planner a turn while its milestone still runs;
+/// its decision goes back to the item.
+#[tokio::test]
+async fn a_message_to_the_planner_opens_a_turn_mid_milestone() {
+    let seen = Seen::default();
+    let record = seen.clone();
+    let f = fixture(Options::default(), move |c| {
+        remember(&record, c);
+        match (&c.kind, c.agent) {
+            (Kind::Work, "Api") if c.nth == 0 => Some(send(serde_json::json!({
+                "kind": "blocker",
+                "body": BLOCKER
+            }))),
+            (Kind::Work, "Lead") if c.nth > 0 => unanswered(c).map(|id| {
+                calls(&[(
+                    "message.send",
+                    serde_json::json!({"kind": "decision", "body": "No newline.", "reply_to": id}),
+                )])
+            }),
+            _ => None,
+        }
+    })
+    .await;
+    let root = f.start("Build the app").await;
+    f.settle().await;
+    assert_eq!(
+        f.status(root.id).await,
+        TaskStatus::Completed,
+        "{}",
+        f.dump().await
+    );
+    // Plan, the blocker's turn, acceptance.
+    assert_eq!(f.team.calls("Lead", &Kind::Work).await, 3);
+    let lead_turns = seen_by(&seen, "Lead");
+    assert!(lead_turns[1].contains(BLOCKER), "{}", lead_turns[1]);
+
+    // The blocker's turn came before the milestone's items were all done.
+    let events = f.events().await;
+    let second_turn = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.task_id == Some(root.id) && matches!(e.kind, CanonicalEventKind::ProviderStarted)
+        })
+        .nth(1)
+        .map(|(at, _)| at)
+        .unwrap();
+    let gating = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e.kind,
+                CanonicalEventKind::MilestoneTransition {
+                    to: MilestoneStatus::Gating | MilestoneStatus::Passed,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(second_turn < gating, "{}", f.dump().await);
+
+    let api = f.child(root.id, "api").await;
+    let sent = messages(&events);
+    assert_eq!(sent[0].to_task, root.id);
+    assert_eq!(
+        (
+            sent[1].from_task,
+            sent[1].to_task,
+            sent[1].kind,
+            sent[1].reply_to
+        ),
+        (root.id, api.id, MessageKind::Decision, Some(sent[0].id))
+    );
+    assert!(
+        seen_by(&seen, "Api")
+            .iter()
+            .any(|text| text.contains("No newline.")),
+        "the decision never reached the api item"
+    );
+}
+
+/// A2: a status report is read at the Planner's next turn; it does not
+/// make one.
+#[tokio::test]
+async fn a_status_report_waits_for_the_planners_next_turn() {
+    let seen = Seen::default();
+    let record = seen.clone();
+    let f = fixture(Options::default(), move |c| {
+        remember(&record, c);
+        match (&c.kind, c.agent) {
+            (Kind::Work, "Ui") if c.nth == 0 => Some(send(serde_json::json!({
+                "kind": "status_report",
+                "body": "ui half done"
+            }))),
+            _ => None,
+        }
+    })
+    .await;
+    let root = f.start("Build the app").await;
+    f.settle().await;
+    assert_eq!(f.status(root.id).await, TaskStatus::Completed);
+    // Plan and acceptance only; the acceptance turn reads the report.
+    assert_eq!(f.team.calls("Lead", &Kind::Work).await, 2);
+    assert!(seen_by(&seen, "Lead")[1].contains("ui half done"));
+}
+
 /// A1: a message sent while its recipient's turn is in flight is read at
 /// the recipient's next turn, not lost behind it.
 #[tokio::test]
