@@ -605,10 +605,22 @@ async fn save_team(repository: &SqliteRepository, draft: &SetupDraft) -> Result<
 /// has none, and say what happened. An existing policy is left unchanged.
 fn default_policy_notice(workspace: &Path) -> String {
     match voff_engine::write_default_project_policy(workspace) {
-        Ok(Some(path)) => format!(
-            " Default project policy written to {}; edit it to change the checks and allowed commands.",
-            path.display()
-        ),
+        Ok(Some(path)) => {
+            let suggested = voff_engine::ProjectPolicy::load(workspace)
+                .map(|policy| policy.suggested_commands.len())
+                .unwrap_or(0);
+            if suggested > 0 {
+                format!(
+                    " Voff found {suggested} build or test commands for this project and listed them in {} as suggestions; none runs without review until you move it to allowed_commands.",
+                    path.display()
+                )
+            } else {
+                format!(
+                    " Default project policy written to {}; edit it to change the checks and allowed commands.",
+                    path.display()
+                )
+            }
+        }
         Ok(None) => String::new(),
         Err(error) => format!(" Default project policy was not written: {error}."),
     }
@@ -1638,6 +1650,18 @@ mod tests {
             model_routing(&models, &agents, "default")
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn suggested_commands_are_announced_as_waiting_for_a_person() {
+        let workspace = tempfile::tempdir().unwrap();
+        fs::write(workspace.path().join("Makefile"), "test:\n\t./run-tests\n").unwrap();
+        let notice = default_policy_notice(workspace.path());
+        assert!(
+            notice.contains("found 1 build or test commands")
+                && notice.contains("until you move it to allowed_commands"),
+            "{notice}"
         );
     }
 
