@@ -158,7 +158,7 @@ SQLite.
 
 ## Carried from Phase 3 to Phase 4
 
-### 1. Language support
+### 1. Language support — closed in Phase 4
 
 Default checks for common languages:
 
@@ -175,7 +175,14 @@ For languages Voff does not recognize, it should suggest build and test
 commands from the project's own files: Makefile, `package.json` scripts,
 CI configuration. The model cannot add commands to the allow-list itself.
 
-### 2. Critical questions are recognized by words
+**Closed (3c4511b):** onboarding writes default checks and allowed
+commands for each listed language, only when its program is installed;
+whole-project checks run offline in a private copy of the working tree.
+Other projects get `suggested_commands` read from the Makefile,
+`package.json` scripts and CI files; the policy never allows them until a
+person moves one to `allowed_commands`, and the model cannot write `.voff`.
+
+### 2. Critical questions are recognized by words — closed in Phase 4
 
 Which questions only a person may answer is decided by phrases in the
 question and in an assumption: deletion, network access, dependency
@@ -189,7 +196,15 @@ past a person's approval this way.
   message, check it against the action the item then proposes, and
   measure how often the phrases are wrong.
 
-### 3. A rejected assumption has no undo for finished work
+**Closed (796bb3f):** a question or an assumption names its `category`
+(one of the person-only kinds, or none) and may refer to the `action` it is
+about, as a tool and its arguments. Voff routes that action through the
+rule table; if a person must approve it, the question is a person's call
+whatever category was given, and an unreadable action counts as
+irreversible. The words of a message are no longer searched
+(`person_topic` is gone).
+
+### 3. A rejected assumption has no undo for finished work — closed in Phase 4
 
 The user can reject an assumption only while the plan runs; once the root
 has finished, the rejection is refused. Rejecting one rechecks the asker
@@ -200,7 +215,13 @@ work that relied on the decision without naming that contract.
   (a new milestone, or a new task), and whether a decision should name the
   items it affects.
 
-### 4. The three-milestone measurement uses estimated tokens
+**Closed (be01754):** rejecting an assumption after the root completed
+reopens the root with an "Assumption correction" milestone, gated by the
+checks of the affected items' milestones. Only the affected items are
+verified again; other completed work is left as it is, and the root is
+accepted again. A cancelled or failed plan is not reopened.
+
+### 4. The three-milestone measurement uses estimated tokens — partly closed in Phase 4
 
 The scripted provider reports no usage, so `bench/phase3-result.json`
 counts input characters and estimates tokens at 3.5 characters per token.
@@ -208,4 +229,48 @@ It also leaves out output tokens.
 
 - **Phase 4:** measure with the token counts a real provider reports,
   output included, when a recorded run is available.
+
+**Partly closed:** every call is now in the token ledger, output included,
+attributed to its run, milestone, item, role and category; the scripted
+provider reports synthetic usage, and the ledger matches it within 0%
+(`bench/phase4-result.json`). EXP-6 ran once against a real provider (the
+Claude CLI, its default model), by hand with
+`tests/real_provider.rs`: it completed in 4 calls, and the ledger matched
+the provider's reported usage exactly (28,992 input and 1,080 output
+tokens, `bench/phase4-real-provider.json`). The three-milestone project
+has not run against a real provider (Phase 5, item 2).
+
+## Carried from Phase 4 to Phase 5
+
+### 1. Measure billed cost, not raw characters
+
+The token limits compare raw input characters (and tokens estimated from
+them). The static prompt and tool schemas are a prefix providers can cache,
+so raw characters make them look more expensive than they are: Phase 4's
+B3 raised the three-milestone project 1.05% over Phase 3 only through the
+cached tool schema, and its limit was raised to 1.5% for it.
+
+- **Phase 5:** the token measure should be the billed cost, with cached
+  input priced separately, measured with a real provider's usage.
+
+### 2. A real provider for the three-milestone project
+
+Only EXP-6 has run against a real provider. The Claude CLI started a
+fresh process per call with no session persistence, so it reported no
+cached input: prompt caching was not exercised. Its 28,992 input tokens
+are almost three times the scripted estimate (10,491), because the CLI
+adds its own instructions to every call.
+
+- **Phase 5:** run the three-milestone project against a real provider
+  that caches prompts (an API provider), and compare billed cost per
+  milestone with the scripted estimate.
+
+### 3. The small tier has no caller yet
+
+Model routing sends condensing and status summaries to the small tier, but
+neither makes a model call today: condensing is mechanical and status
+summaries are written by Voff.
+
+- **Phase 5:** decide whether condensing should summarize with a model;
+  if it does, route it to the small tier and add it to the ledger.
 

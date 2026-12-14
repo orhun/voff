@@ -109,11 +109,26 @@ pub async fn start_in(
     setup: impl FnOnce(&std::path::Path),
     script: impl Fn(&Call<'_>) -> Option<Response> + Send + Sync + 'static,
 ) -> Run {
+    start_configured(setup, Options::default(), script).await
+}
+
+/// Like `start`, with engine `options`.
+pub async fn start_with(
+    options: Options,
+    script: impl Fn(&Call<'_>) -> Option<Response> + Send + Sync + 'static,
+) -> Run {
+    start_configured(|_| {}, options, script).await
+}
+
+async fn start_configured(
+    setup: impl FnOnce(&std::path::Path),
+    options: Options,
+    script: impl Fn(&Call<'_>) -> Option<Response> + Send + Sync + 'static,
+) -> Run {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("app.js"), ORIGINAL).unwrap();
     std::fs::write(dir.path().join("other.js"), "// not owned\n").unwrap();
     setup(dir.path());
-    let options = Options::default();
     let agents = agents(&options);
     let repo = Arc::new(InMemoryRepository::default());
     for agent in &agents {

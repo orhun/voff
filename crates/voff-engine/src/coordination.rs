@@ -594,7 +594,16 @@ impl<R: Repository + 'static> Engine<R> {
         }
         let mut reviewed = stream::iter(review_jobs.into_iter().map(
             |(approval, task, reviewer, context)| async move {
-                let verdict = self.review_verdict_as(&task, &context, reviewer).await?;
+                // Actions on security-sensitive paths go to the strong tier.
+                let purpose = if policy::touches_sensitive_paths(&approval.action, &approval.reason)
+                {
+                    routing::CallPurpose::SensitiveReview
+                } else {
+                    routing::CallPurpose::Review
+                };
+                let verdict = self
+                    .review_verdict_as(&task, &context, reviewer, purpose)
+                    .await?;
                 Ok::<_, EngineError>((approval, task, reviewer, verdict))
             },
         ))
@@ -703,6 +712,12 @@ impl<R: Repository + 'static> Engine<R> {
                 .any(|candidate| candidate.retry_of == Some(task.id))
                 || budget::escalated(task.id, &events)
             {
+                continue;
+            }
+            // Handed to its Planner to re-plan: no repair, no review; a
+            // person decides if the plan does not change.
+            if ladder::awaiting_replan(&events, task.id) {
+                Box::pin(self.settle_replan(task)).await?;
                 continue;
             }
             // A blocked task whose turns are spent can never run again: it
@@ -925,6 +940,7 @@ impl<R: Repository + 'static> Engine<R> {
                     task,
                     &prompts::recovery_review(recovery_note, &failure_context),
                     reviewer,
+                    routing::CallPurpose::Review,
                 )
                 .await?;
             let reassignment = match verdict.reassign_to.as_deref() {
@@ -1050,7 +1066,7 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(())
     }
 
-    async fn schedule_repair(
+    pub(super) async fn schedule_repair(
         &self,
         task: &Task,
         guidance: &str,
@@ -1221,8 +1237,12 @@ impl<R: Repository + 'static> Engine<R> {
         task: &Task,
         context: &str,
         reviewer: AgentId,
+        purpose: routing::CallPurpose,
     ) -> Result<Verdict, EngineError> {
-        match self.request_review_verdict(task, context, reviewer).await {
+        match self
+            .request_review_verdict(task, context, reviewer, purpose)
+            .await
+        {
             Ok(verdict) => Ok(verdict),
             Err(error @ (EngineError::Repository(_) | EngineError::ChannelClosed)) => Err(error),
             Err(error) => {
@@ -1251,6 +1271,7 @@ impl<R: Repository + 'static> Engine<R> {
         task: &Task,
         context: &str,
         reviewer: AgentId,
+        purpose: routing::CallPurpose,
     ) -> Result<Verdict, EngineError> {
         let lead_id = reviewer;
         let lead = self
@@ -1263,10 +1284,11 @@ impl<R: Repository + 'static> Engine<R> {
             .iter()
             .map(|owner| owner.id.to_string())
             .collect::<Vec<_>>();
+        let (provider_route, model) = self.call_route(purpose, &lead, false);
         let provider = self
             .providers
-            .get(&lead.provider)
-            .ok_or_else(|| EngineError::ProviderRouteNotFound(lead.provider.clone()))?;
+            .get(&provider_route)
+            .ok_or_else(|| EngineError::ProviderRouteNotFound(provider_route.clone()))?;
         let tasks = self.session_tasks().await?;
         let mut billing_task = Some(task);
         for _ in 0..tasks.len() {
@@ -1288,9 +1310,10 @@ impl<R: Repository + 'static> Engine<R> {
             .lock()
             .await
             .insert(task.id, cancel.clone());
+        let request_model = model.clone();
         let request = CanonicalRequest {
             task_id: task.id,
-            model: lead.model,
+            model,
             max_output_tokens: Some(lead.max_output_tokens.min(4096)),
             messages: vec![
                 CanonicalMessage { id: MessageId::new(), role: MessageRole::System, content: REVIEW_POLICY.into() },
@@ -1299,6 +1322,7 @@ impl<R: Repository + 'static> Engine<R> {
             tools: vec![ToolDefinition { name: "workflow.decide".into(), description: tool_descriptions::WORKFLOW_DECIDE.into(), input_schema: serde_json::json!({"type":"object","properties":{"approve":{"type":"boolean"},"reason":{"type":"string"},"reassign_to":{"type":"string","enum":recovery_owner_ids},"owned_paths":{"type":"array","items":{"type":"string"}}},"required":["approve","reason"],"additionalProperties":false}).to_string() }],
             tool_choice: ToolChoice::Specific(vec!["workflow.decide".into()]),
         };
+        let request_chars = ledger::request_chars(&request);
         let response = collect_response_with_preview(
             provider.as_ref(),
             request,
@@ -1340,6 +1364,20 @@ impl<R: Repository + 'static> Engine<R> {
                 transient: false,
             });
         }
+        if let Ok(events) = &response {
+            Box::pin(self.record_model_call(
+                ledger::ModelCall {
+                    item: task,
+                    role: &lead.role,
+                    category: TokenCategory::Review,
+                    model: &request_model,
+                    request_chars,
+                    usage_task: billing_task,
+                },
+                events,
+            ))
+            .await?;
+        }
         let response = match response {
             Ok(response) if !cancel.is_cancelled() => response,
             outcome => {
@@ -1379,18 +1417,6 @@ impl<R: Repository + 'static> Engine<R> {
                     }
                 }
                 ProviderEvent::ToolRequest(_) => return Ok(invalid_verdict()),
-                ProviderEvent::Usage(usage) => {
-                    self.record(
-                        billing_task,
-                        CanonicalEventKind::Usage {
-                            input_tokens: usage.input_tokens,
-                            cached_input_tokens: usage.cached_input_tokens,
-                            output_tokens: usage.output_tokens,
-                            model: usage.model,
-                        },
-                    )
-                    .await?
-                }
                 _ => {}
             }
         }

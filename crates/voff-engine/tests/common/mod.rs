@@ -51,6 +51,8 @@ pub struct Team {
     counts: Mutex<HashMap<(TaskId, Kind), usize>>,
     /// A pause before an agent's work responses, to order concurrent turns.
     delays: std::sync::Mutex<HashMap<String, Duration>>,
+    /// Every usage report sent: input, cached input and output tokens.
+    pub reported: std::sync::Mutex<TokenCount>,
 }
 
 impl Team {
@@ -64,6 +66,7 @@ impl Team {
             log: Mutex::new(vec![]),
             counts: Mutex::new(HashMap::new()),
             delays: std::sync::Mutex::new(HashMap::new()),
+            reported: std::sync::Mutex::new(TokenCount::default()),
         }
     }
 
@@ -158,10 +161,58 @@ impl ModelProvider for Team {
             tokio::time::sleep(pause).await;
         }
         let response = (self.script)(&call).unwrap_or_else(|| default_response(&call));
-        for event in response? {
+        let mut events = response?;
+        // Synthetic usage, as a real provider reports it: a quarter of the
+        // characters sent and received, a quarter of the input cached.
+        if !events.iter().any(|e| matches!(e, ProviderEvent::Usage(_))) {
+            let usage = synthetic_usage(&request, &events);
+            {
+                let mut reported = self.reported.lock().unwrap();
+                reported.add(TokenCount {
+                    input: usage.input_tokens,
+                    cached_input: usage.cached_input_tokens,
+                    output: usage.output_tokens,
+                });
+            }
+            let at = events
+                .iter()
+                .position(|e| matches!(e, ProviderEvent::Completed))
+                .unwrap_or(events.len());
+            events.insert(at, ProviderEvent::Usage(usage));
+        }
+        for event in events {
             sink.send(event).await.unwrap();
         }
         Ok(ProviderCompletion { usage: None })
+    }
+}
+
+/// What the scripted team reports for one call.
+pub fn synthetic_usage(request: &CanonicalRequest, events: &[ProviderEvent]) -> Usage {
+    let sent = request
+        .messages
+        .iter()
+        .map(|m| m.content.chars().count())
+        .sum::<usize>()
+        + request
+            .tools
+            .iter()
+            .map(|t| t.name.len() + t.description.chars().count() + t.input_schema.len())
+            .sum::<usize>();
+    let received = events
+        .iter()
+        .map(|e| match e {
+            ProviderEvent::TextDelta(text) => text.chars().count(),
+            ProviderEvent::ToolRequest(call) => call.name.len() + call.arguments_json.len(),
+            _ => 0,
+        })
+        .sum::<usize>();
+    let input = sent.div_ceil(4) as u64;
+    Usage {
+        input_tokens: input,
+        cached_input_tokens: input / 4,
+        output_tokens: received.div_ceil(4) as u64 + 1,
+        model: Some(request.model.clone()),
     }
 }
 
@@ -451,6 +502,12 @@ pub struct Options {
     pub heartbeat_period: Option<Duration>,
     pub max_repairs: Option<u32>,
     pub max_turns: Option<u32>,
+    /// Tokens one item may spend; None keeps the default.
+    pub max_tokens: Option<u64>,
+    /// Agents that may work at once; None keeps the default.
+    pub max_agents: Option<usize>,
+    /// Model tiers and pinned roles; empty routes nothing.
+    pub model_routing: voff_engine::ModelRouting,
     /// The Lead's child limit (per milestone); None keeps 3.
     pub max_children: Option<u16>,
     /// Run every delegated item in its own git worktree.
@@ -478,6 +535,9 @@ impl Default for Options {
             heartbeat_period: None,
             max_repairs: None,
             max_turns: None,
+            max_tokens: None,
+            max_agents: None,
+            model_routing: voff_engine::ModelRouting::default(),
             max_children: None,
             worktrees: false,
             context_limits: HashMap::new(),
@@ -524,6 +584,12 @@ pub fn engine<R: Repository + 'static>(
     if let Some(turns) = options.max_turns {
         engine = engine.with_max_turns(turns);
     }
+    if let Some(agents) = options.max_agents {
+        engine = engine.with_max_agents(agents);
+    }
+    if let Some(tokens) = options.max_tokens {
+        engine = engine.with_max_tokens(tokens);
+    }
     if let Some((per_task, exchanges)) = options.message_limits {
         engine = engine.with_message_limits(per_task, exchanges);
     }
@@ -532,6 +598,8 @@ pub fn engine<R: Repository + 'static>(
     }
     let engine = engine
         .with_context_limits(options.context_limits.clone())
+        .with_model_routing(options.model_routing.clone())
+        .unwrap()
         .with_safe_workflow(workspace)
         .unwrap();
     Arc::new(if options.worktrees {

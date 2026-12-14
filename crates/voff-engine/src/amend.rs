@@ -58,6 +58,10 @@ pub(super) struct NewItem {
     /// Ids of the planner's acceptance criteria the item delivers.
     #[serde(default)]
     covers: Vec<String>,
+    /// Capabilities the item needs; with the target `auto` they choose its
+    /// agent.
+    #[serde(default)]
+    capabilities: Vec<String>,
 }
 
 /// One validated item to create.
@@ -149,9 +153,15 @@ impl<R: Repository + 'static> Engine<R> {
         let mut agent_tools = HashMap::new();
         for item in &items {
             if let Some(owner) = self.repo.agent(item.owner).await? {
-                agent_tools.insert(owner.id, owner.tools.iter().cloned().collect());
+                agent_tools.insert(owner.id, owner_capabilities(&owner));
             }
         }
+        // An item without an agent yet may count on whatever an agent or a
+        // template could bring.
+        agent_tools.insert(
+            AgentId::UNASSIGNED,
+            Box::pin(self.assignable_capabilities()).await?,
+        );
         // Every operation's new items, resolved to their owners.
         let mut resolved = Vec::new();
         for operation in &args.operations {
@@ -175,6 +185,7 @@ impl<R: Repository + 'static> Engine<R> {
                     checks: item.checks.clone(),
                     contract_refs: item.contract_refs.clone(),
                     covers: item.covers.clone(),
+                    capabilities: item.capabilities.clone(),
                 };
                 let checks = item
                     .checks
@@ -185,16 +196,21 @@ impl<R: Repository + 'static> Engine<R> {
                     .await?;
                 Box::pin(self.validate_contracts(task, &[], &[&item.contract_refs])).await?;
                 integrated::covers_problem(task, &item.covers)?;
-                let owner = self
-                    .delegation_target(&item.target_agent)
-                    .await?
-                    .ok_or(EngineError::TaskNotFound)?;
-                agent_tools.insert(owner.id, owner.tools.iter().cloned().collect());
+                let owner = if item.target_agent == crate::org::AUTO_TARGET {
+                    AgentId::UNASSIGNED
+                } else {
+                    let owner = self
+                        .delegation_target(&item.target_agent)
+                        .await?
+                        .ok_or(EngineError::TaskNotFound)?;
+                    agent_tools.insert(owner.id, owner_capabilities(&owner));
+                    owner.id
+                };
                 planned.push(Planned {
                     spec: ItemSpec {
                         id: TaskId::new(),
-                        owner: owner.id,
-                        capabilities: Vec::new(),
+                        owner,
+                        capabilities: item.capabilities.clone(),
                         owned_paths: item.owned_paths.clone(),
                         depends_on: item
                             .depends_on
@@ -217,9 +233,11 @@ impl<R: Repository + 'static> Engine<R> {
             can_delegate: task.depth.saturating_add(1) <= task.limits.max_delegation_depth,
             max_repairs: self.max_repairs,
             max_turns: self.max_turns,
+            max_tokens: self.max_tokens,
             agent_tools,
         });
         graph.open_milestone(milestone.id);
+        let escalations = self.session_log().await?;
         let ids = items.iter().map(|t| t.id).collect::<HashSet<_>>();
         for item in &items {
             graph.insert_item(GraphItem {
@@ -229,7 +247,15 @@ impl<R: Repository + 'static> Engine<R> {
                 capabilities: item.capabilities.clone(),
                 owned_paths: item.owned_paths().to_vec(),
                 budget: item.budget,
-                state: item_state(item.status),
+                // An item handed back for re-planning has stopped: it can
+                // be split or cancelled like one that has not started.
+                state: if ladder::awaiting_replan(&escalations, item.id)
+                    && !item.status.is_terminal()
+                {
+                    ItemState::Waiting
+                } else {
+                    item_state(item.status)
+                },
             });
         }
         for dependency in self.session_dependencies().await? {
@@ -533,6 +559,7 @@ impl<R: Repository + 'static> Engine<R> {
         Box::pin(self.publish_plan_contracts(root, Vec::new(), &item.contract_refs)).await?;
         child.contract_refs = item.contract_refs;
         child.covers = item.covers;
+        child.capabilities = item.spec.capabilities;
         self.repo.save_task(child.clone()).await?;
         for on in item.spec.depends_on {
             self.add_dependency(child.id, on).await?;
@@ -548,6 +575,8 @@ impl<R: Repository + 'static> Engine<R> {
 /// The plan.amend tool, offered to a planner whose plan has an unfinished
 /// milestone.
 pub(super) fn amend_tool(targets: &[String]) -> ToolDefinition {
+    let mut targets = targets.to_vec();
+    targets.push(crate::org::AUTO_TARGET.into());
     let item = serde_json::json!({"type":"object","properties":{
         "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
         "owned_paths":{"type":"array","items":{"type":"string"}},
@@ -555,7 +584,8 @@ pub(super) fn amend_tool(targets: &[String]) -> ToolDefinition {
         "depends_on":{"type":"array","items":{"type":"string"}},
         "checks":{"type":"array","items":{"type":"array","items":{"type":"string"},"minItems":1}},
         "contract_refs":{"type":"array","items":{"type":"string"}},
-        "covers":{"type":"array","items":{"type":"string"}}
+        "covers":{"type":"array","items":{"type":"string"}},
+        "capabilities":{"type":"array","items":{"type":"string"}}
     },"required":["target_agent","objective","acceptance_criteria"],"additionalProperties":false});
     let mut add = item.clone();
     add["properties"]["op"] = serde_json::json!({"const":"add"});
@@ -592,4 +622,22 @@ fn gate_lines(checks: &[CheckCommand]) -> String {
         .map(|check| format!("`{}`", integrated::check_line(check)))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// What an agent brings to the plan graph: its tools and the words of its
+/// role and name, so an item may name either.
+fn owner_capabilities(agent: &AgentProfile) -> HashSet<String> {
+    let words = |text: &str| {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+    };
+    agent
+        .tools
+        .iter()
+        .cloned()
+        .chain(words(&agent.role))
+        .chain(words(&agent.name))
+        .collect()
 }

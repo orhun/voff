@@ -1,0 +1,28 @@
+{
+  "app_js_changed": true,
+  "calls_without_reported_usage": 0,
+  "difference_percent": {
+    "cached_input": 0.0,
+    "input": 0.0,
+    "ledger_against_usage_events": 0.0,
+    "output": 0.0
+  },
+  "engine_errors": [],
+  "ledger": {
+    "cached_input": 0,
+    "calls": 4,
+    "input": 28992,
+    "output": 1080
+  },
+  "model_calls": 4,
+  "provider": "Claude CLI, its default model",
+  "provider_failures": [],
+  "reported_by_provider": {
+    "cached_input": 0,
+    "input": 28992,
+    "output": 1080
+  },
+  "root_status": "Completed",
+  "scenario": "EXP-6 with a real provider",
+  "settled_in_time": true
+}
