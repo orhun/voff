@@ -63,6 +63,89 @@ struct FileConfig {
     setup_prompts: onboarding::SetupPrompts,
     #[serde(default)]
     agent: Vec<FileAgent>,
+    /// Read on its own by `load_workspace_models`; declared here so the
+    /// file may carry it.
+    #[serde(default)]
+    #[allow(dead_code)]
+    models: FileModels,
+}
+
+/// `[models]`: model tiers and pinned roles. Each names an agent whose
+/// provider and model serve it, so tiers map onto the providers and models
+/// already configured.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct FileModels {
+    #[serde(default)]
+    strong: Option<String>,
+    #[serde(default)]
+    mid: Option<String>,
+    #[serde(default)]
+    small: Option<String>,
+    /// Agent name or role → the agent whose model it always uses.
+    #[serde(default)]
+    pin: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ModelsConfig {
+    #[serde(default)]
+    models: FileModels,
+}
+
+/// The `[models]` table of the workspace's configuration, if it has one.
+fn load_workspace_models(workspace: &Path) -> Result<FileModels> {
+    let current = workspace.join(".voff/config.toml");
+    let legacy = workspace.join("voff.toml");
+    let path = if current.is_file() {
+        current
+    } else if legacy.is_file() {
+        legacy
+    } else {
+        return Ok(FileModels::default());
+    };
+    let source = fs::read_to_string(&path)
+        .with_context(|| format!("could not read config {}", path.display()))?;
+    let parsed: ModelsConfig = toml::from_str(&source)
+        .with_context(|| format!("invalid models in config {}", path.display()))?;
+    Ok(parsed.models)
+}
+
+/// Resolve `[models]` against the team: each tier and pin takes the named
+/// agent's provider route and model.
+fn model_routing(
+    models: &FileModels,
+    agents: &[voff_core::AgentProfile],
+    default_provider: &str,
+) -> Result<voff_engine::ModelRouting> {
+    let route = |name: &str| -> Result<voff_engine::ModelRoute> {
+        let agent = agents
+            .iter()
+            .find(|agent| agent.name == name)
+            .with_context(|| format!("[models] names unknown agent {name:?}"))?;
+        Ok(voff_engine::ModelRoute {
+            provider: if agent.provider.trim().is_empty() {
+                default_provider.to_owned()
+            } else {
+                agent.provider.clone()
+            },
+            model: agent.model.clone(),
+        })
+    };
+    let mut routing = voff_engine::ModelRouting::default();
+    for (tier, name) in [
+        (voff_engine::ModelTier::Strong, &models.strong),
+        (voff_engine::ModelTier::Mid, &models.mid),
+        (voff_engine::ModelTier::Small, &models.small),
+    ] {
+        if let Some(name) = name {
+            routing.tiers.insert(tier, route(name)?);
+        }
+    }
+    for (role, name) in &models.pin {
+        routing.pins.insert(role.clone(), route(name)?);
+    }
+    Ok(routing)
 }
 
 #[derive(Deserialize, Default)]
@@ -1135,6 +1218,11 @@ async fn run_session(
         .find(|a| a.id == owner)
         .map(|a| a.model.clone())
         .unwrap_or_else(|| model_name(&config.provider));
+    let routing = model_routing(
+        &load_workspace_models(&config.workspace.root)?,
+        &agent_profiles,
+        &default_provider,
+    )?;
     let workspace_root = std::fs::canonicalize(&config.workspace.root).with_context(|| {
         format!(
             "working directory is unavailable: {}",
@@ -1162,6 +1250,7 @@ async fn run_session(
         owner,
         model_name: owner_model,
         context_limits: config.context_limits.clone(),
+        model_routing: routing,
         system_prompt: config.agent.system_prompt,
         agent_profiles,
         known_agents,
@@ -1412,6 +1501,71 @@ mod tests {
                 "missing {required}"
             );
         }
+    }
+
+    /// The profiles a run builds for the configured agents, as far as
+    /// routing reads them: name, provider route and model.
+    fn agent_profiles_for_test(config: &RuntimeTeam) -> Vec<voff_core::AgentProfile> {
+        config
+            .agents
+            .iter()
+            .map(|configured| voff_core::AgentProfile {
+                id: voff_core::AgentId::new(),
+                name: configured.name.clone(),
+                role: configured.role.clone(),
+                provider: configured.provider.clone().unwrap_or_default(),
+                model: configured.model.clone().unwrap_or_default(),
+                system_prompt: String::new(),
+                tools: configured.tools.clone(),
+                max_output_tokens: configured.max_output_tokens,
+                enabled: true,
+                allowed_targets: vec![],
+                delegation_limits: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn model_tiers_map_onto_the_configured_agents() {
+        let file: FileConfig = toml::from_str(
+            "[[agent]]\nname = 'Lead'\nprovider = 'anthropic'\nmodel = 'big'\n\
+             [[agent]]\nname = 'Api'\nprovider = 'openai'\nmodel = 'medium'\n\
+             [models]\nstrong = 'Lead'\nmid = 'Api'\n[models.pin]\nreviewer = 'Api'\n",
+        )
+        .unwrap();
+        let models = file.models.clone();
+        let setup = setup_from_file(file).unwrap().unwrap();
+        let config = config_from_setup(&setup).unwrap();
+        let agents = agent_profiles_for_test(&config);
+        let routing = model_routing(&models, &agents, "default").unwrap();
+        let lead = agents.iter().find(|a| a.name == "Lead").unwrap();
+        let api = agents.iter().find(|a| a.name == "Api").unwrap();
+        assert_eq!(
+            routing.tiers[&voff_engine::ModelTier::Strong],
+            voff_engine::ModelRoute {
+                provider: lead.provider.clone(),
+                model: "big".into()
+            }
+        );
+        assert_eq!(routing.tiers[&voff_engine::ModelTier::Mid].model, "medium");
+        assert_eq!(
+            routing.tiers[&voff_engine::ModelTier::Mid].provider,
+            api.provider
+        );
+        assert!(!routing.tiers.contains_key(&voff_engine::ModelTier::Small));
+        assert_eq!(routing.pins["reviewer"].model, "medium");
+        // An unknown agent is a configuration error, not a silent default.
+        let unknown = FileModels {
+            small: Some("Nobody".into()),
+            ..FileModels::default()
+        };
+        assert!(model_routing(&unknown, &agents, "default").is_err());
+        // Without [models], nothing is routed.
+        assert!(
+            model_routing(&FileModels::default(), &agents, "default")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

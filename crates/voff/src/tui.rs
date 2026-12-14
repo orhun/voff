@@ -2751,6 +2751,8 @@ pub(crate) struct ConfiguredRun {
     pub automatic_review: bool,
     /// Context limits in tokens set in the configuration, by model.
     pub context_limits: HashMap<String, u64>,
+    /// Model tiers and pinned roles from the configuration.
+    pub model_routing: voff_engine::ModelRouting,
     pub repo: Arc<SqliteRepository>,
     pub provider: Arc<dyn voff_provider::ModelProvider>,
     pub providers: std::collections::HashMap<String, Arc<dyn voff_provider::ModelProvider>>,
@@ -2811,7 +2813,8 @@ pub(crate) async fn run_configured(config: ConfiguredRun) -> Result<Option<TuiEx
             .with_runtime(config.model_name, config.system_prompt)
             .with_context_limits(config.context_limits)
             .with_workspace_context(config.workspace_context)
-            .with_safe_workflow(&config.workspace_root)
+            .with_model_routing(config.model_routing)
+            .and_then(|engine| engine.with_safe_workflow(&config.workspace_root))
             // Every delegated item works in its own git worktree.
             .and_then(Engine::with_worktrees)
             .map_err(|e| TuiError::Io(io::Error::other(e)))?,
