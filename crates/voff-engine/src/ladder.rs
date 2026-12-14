@@ -12,9 +12,16 @@
 //! Each step is taken once, in order; a step that cannot apply (no
 //! stronger tier configured, no other capable agent) is recorded as
 //! skipped. Each step starts with fresh repair and progress counts; the
-//! turn and token budgets stay whole-item safety nets. Root tasks have no
-//! Planner above them and go straight to a person.
+//! turn and token budgets stay whole-item safety nets.
+//! Root tasks have no Planner above them and go straight to a person.
+//!
+//! Another agent is chosen by capability and load (see `org`); when the
+//! team has none, one is created from a capability template, and the step
+//! is skipped only when the limit of agents at work is reached.
 use super::*;
+
+/// Starts the recovery request of an escalation step.
+pub const ESCALATION_STEP_PREFIX: &str = "ESCALATION_STEP";
 
 /// Steps this task's ladder has recorded, taken or skipped, in order.
 pub(super) fn ladder_steps(events: &[CanonicalEvent], task: TaskId) -> Vec<(EscalationStep, bool)> {
@@ -139,13 +146,12 @@ impl<R: Repository + 'static> Engine<R> {
             },
         ))
         .await?;
-        Box::pin(self.schedule_repair(
+        Box::pin(self.request_step_review(
             task,
             &format!(
-                "Voff moved this item to a stronger model ({}) after it kept failing: {reason}",
+                "Voff moved this task to a stronger model ({}) after it kept failing: {reason}",
                 stronger.model
             ),
-            None,
             None,
         ))
         .await?;
@@ -173,36 +179,33 @@ impl<R: Repository + 'static> Engine<R> {
             .collect::<HashSet<_>>();
         tried.insert(task.owner);
         tried.insert(planner_agent.id);
-        let needed = task
-            .capabilities
-            .iter()
-            .map(String::as_str)
-            .chain(
-                owner
-                    .tools
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|tool| WORK_TOOLS.contains(tool)),
-            )
-            .collect::<HashSet<_>>();
-        let mut candidates = self
-            .enabled_delegation_targets(&planner_agent.allowed_targets)
-            .await?
-            .into_iter()
-            .filter(|agent| !tried.contains(&agent.id))
-            .filter(|agent| {
-                needed
-                    .iter()
-                    .all(|tool| agent.tools.iter().any(|t| t == tool))
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_by(|a, b| a.name.cmp(&b.name));
-        let Some(next) = candidates.into_iter().next() else {
-            return Ok(Outcome::Skipped(
-                "no other enabled agent of the Planner has the tools this item needs".into(),
-            ));
+        // Capabilities the item names, the work tools its owner used, and
+        // what its paths need.
+        let mut needed = org::needs_of(task);
+        needed.extend(
+            owner
+                .tools
+                .iter()
+                .filter(|tool| WORK_TOOLS.contains(&tool.as_str()))
+                .cloned(),
+        );
+        needed.sort();
+        needed.dedup();
+        let next = match Box::pin(self.pick_agent(&needed, &tried)).await? {
+            org::Pick::Agent(agent, _) => agent,
+            org::Pick::Spawn(template) => Box::pin(self.spawn_agent(&template, task)).await?,
+            org::Pick::Full(why) => return Ok(Outcome::Skipped(why)),
+            org::Pick::Nobody(why) => return Ok(Outcome::Skipped(why)),
         };
-        let handoff = Box::pin(self.handoff_summary(task, &owner, &next, reason)).await?;
+        let handoff = Box::pin(self.handoff_summary(
+            task,
+            &format!(
+                "this item moved from {} to {} after it kept failing",
+                owner.name, next.name
+            ),
+            reason,
+        ))
+        .await?;
         Box::pin(self.record(
             Some(task.id),
             CanonicalEventKind::LadderStep {
@@ -215,7 +218,7 @@ impl<R: Repository + 'static> Engine<R> {
         // A new session: the next turn starts from the objective and the
         // handoff, not from the previous owner's transcript.
         self.repo.replace_transcript(task.id, Vec::new()).await?;
-        Box::pin(self.schedule_repair(task, &handoff, Some(next.id), None)).await?;
+        Box::pin(self.request_step_review(task, &handoff, Some(next.id))).await?;
         Ok(Outcome::Taken)
     }
 
@@ -223,8 +226,7 @@ impl<R: Repository + 'static> Engine<R> {
     async fn handoff_summary(
         &self,
         task: &Task,
-        from: &AgentProfile,
-        to: &AgentProfile,
+        what: &str,
         reason: &str,
     ) -> Result<String, EngineError> {
         let approvals = self.session_approvals().await?;
@@ -259,9 +261,7 @@ impl<R: Repository + 'static> Engine<R> {
         });
         let reason = reason.chars().take(600).collect::<String>();
         Ok(format!(
-            "Handoff: this item moved from {} to {} after it kept failing: {reason}\nThis is a new session; the earlier transcript is not carried over.\nAccepted patches so far: {}.\nLatest check: {}.\nContinue the original acceptance criteria from the workspace as it is now.",
-            from.name,
-            to.name,
+            "Handoff: {what}: {reason}\nThis is a new session; the earlier transcript is not carried over.\nAccepted patches so far: {}.\nLatest check: {}.\nContinue the original acceptance criteria from the workspace as it is now.",
             if patched.is_empty() {
                 "none".to_owned()
             } else {
@@ -269,6 +269,46 @@ impl<R: Repository + 'static> Engine<R> {
             },
             check.unwrap_or_else(|| "none".into())
         ))
+    }
+
+    /// A step changes how the task runs (its model, owner or session); its
+    /// repair still waits for a recovery review of its own, as every
+    /// repair does. The guidance reaches the next turn as host feedback.
+    async fn request_step_review(
+        &self,
+        task: &Task,
+        guidance: &str,
+        new_owner: Option<AgentId>,
+    ) -> Result<(), EngineError> {
+        if let Some(owner) = new_owner
+            && let Some(mut current) = self.repo.task(task.id).await?
+        {
+            current.owner = owner;
+            self.repo.save_task(current.clone()).await?;
+            self.events
+                .send(EngineEvent::TaskUpdated(Box::new(current)))
+                .await
+                .map_err(|_| EngineError::ChannelClosed)?;
+        }
+        self.publish_artifact(Artifact {
+            id: ArtifactId::new(),
+            producer: task.id,
+            kind: "workflow_feedback".into(),
+            location: "escalation-ladder".into(),
+            digest: String::new(),
+            preview: guidance.chars().take(4_000).collect(),
+        })
+        .await?;
+        Box::pin(self.record(
+            Some(task.id),
+            CanonicalEventKind::WorkRecoveryRequested {
+                reason: format!(
+                    "{ESCALATION_STEP_PREFIX}: {}",
+                    guidance.chars().take(1_200).collect::<String>()
+                ),
+            },
+        ))
+        .await
     }
 
     async fn to_planner(&self, task: &Task, reason: &str) -> Result<Outcome, EngineError> {

@@ -10,6 +10,7 @@ mod ledger;
 mod loops;
 mod messages;
 mod milestones;
+mod org;
 mod policy;
 mod projection;
 mod roles;
@@ -33,6 +34,7 @@ pub use messages::{
     DEADLOCK_PREFIX, DEFAULT_MAX_EXCHANGES, DEFAULT_MAX_MESSAGES, DEFAULT_MESSAGE_TIMEOUT,
     DEFAULT_QUESTION_HANDOFFS, PERSON_MESSAGE_NOTE, PING_PONG_PREFIX, UNTRUSTED_MESSAGE_NOTE,
 };
+pub use org::{AUTO_TARGET, CapabilityTemplate, DEFAULT_MAX_AGENTS, default_templates};
 pub use policy::{
     MAX_QUESTION_HANDOFFS, MAX_QUESTION_TIMEOUT_SECONDS, PROJECT_POLICY_PATH, PatchCheck,
     ProjectPolicy, QuestionEscalation, default_project_policy, person_topic, sensitive_path,
@@ -165,6 +167,10 @@ pub struct Engine<R: Repository> {
     max_tokens: u64,
     /// Model tiers and pinned roles.
     model_routing: routing::ModelRouting,
+    /// What agents Voff creates for missing capabilities are made of.
+    agent_templates: Vec<org::CapabilityTemplate>,
+    /// Agents that may work at once.
+    max_agents: usize,
     /// Consecutive attempts without new evidence before a task escalates.
     max_stalled_attempts: u32,
     /// Messages one task may send.
@@ -500,6 +506,10 @@ pub struct DelegationProposal {
     /// Ids of the planner's acceptance criteria the item delivers.
     #[serde(default)]
     pub covers: Vec<String>,
+    /// Capabilities the item needs of its agent. With the target `auto`
+    /// they choose the agent when the item becomes ready.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -569,6 +579,8 @@ impl<R: Repository + 'static> Engine<R> {
             max_turns: budget::DEFAULT_MAX_TURNS,
             max_tokens: ledger::DEFAULT_MAX_TOKENS,
             model_routing: routing::ModelRouting::default(),
+            agent_templates: org::default_templates(),
+            max_agents: org::DEFAULT_MAX_AGENTS,
             max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
             max_messages: messages::DEFAULT_MAX_MESSAGES,
             max_exchanges: messages::DEFAULT_MAX_EXCHANGES,
@@ -1056,6 +1068,13 @@ impl<R: Repository + 'static> Engine<R> {
         self.transition(id, TaskStatus::Ready).await
     }
     pub async fn run_task(&self, id: TaskId) -> Result<(), EngineError> {
+        // An item waiting for an agent runs once the supervisor gives it one.
+        if let Some(task) = self.repo.task(id).await?
+            && task.owner == AgentId::UNASSIGNED
+            && !Box::pin(self.assign_item(&task)).await?
+        {
+            return Ok(());
+        }
         let approved_continuation = self
             .session_approvals()
             .await?
@@ -3577,6 +3596,19 @@ impl<R: Repository + 'static> Engine<R> {
                     "child objective cannot be empty".into(),
                 ));
             }
+            if proposal.target_agent == org::AUTO_TARGET {
+                let mut needs = proposal.capabilities.clone();
+                if !proposal.owned_paths.is_empty() {
+                    needs.push("file.patch".into());
+                }
+                if !Box::pin(self.capabilities_available(&needs)).await? {
+                    return Err(EngineError::InvalidDelegationPlan(format!(
+                        "no agent of the team and no capability template has {}; name the capabilities an agent or template provides",
+                        needs.join(", ")
+                    )));
+                }
+                continue;
+            }
             let target = self
                 .delegation_target(&proposal.target_agent)
                 .await?
@@ -3605,6 +3637,13 @@ impl<R: Repository + 'static> Engine<R> {
                 return Err(EngineError::InvalidDelegationPlan(format!(
                     "{} is not an allowed target for this task",
                     proposal.target_agent
+                )));
+            }
+            if !org::covers(&target, None, &proposal.capabilities) {
+                return Err(EngineError::InvalidDelegationPlan(format!(
+                    "{} lacks the capabilities {}; name an agent that has them, or use the target auto",
+                    proposal.target_agent,
+                    proposal.capabilities.join(", ")
                 )));
             }
         }
@@ -3677,6 +3716,7 @@ impl<R: Repository + 'static> Engine<R> {
                 ready.truncate(1);
             }
         }
+        let ready = Box::pin(self.staff_wave(ready)).await?;
         let ids = ready.iter().map(|t| t.id).collect::<Vec<_>>();
         let mut set = tokio::task::JoinSet::new();
         for task in ready {
@@ -3738,6 +3778,9 @@ impl<R: Repository + 'static> Engine<R> {
         Box::pin(self.wake_blocked_parents()).await?;
         Box::pin(self.advance_messages()).await?;
         self.coordinate_pending().await?;
+        // Ready work no agent can take yet (too many at work) leaves waves
+        // empty: two in a row end the pass.
+        let mut empty_waves = 0;
         loop {
             let wave = self.run_ready_bounded(max_parallel).await?;
             Box::pin(self.wake_blocked_parents()).await?;
@@ -3745,11 +3788,15 @@ impl<R: Repository + 'static> Engine<R> {
             self.coordinate_pending().await?;
             self.reconcile_dependency_failures().await?;
             self.finalize_parent_tasks().await?;
-            if wave.is_empty() && self.refresh_ready(max_parallel).await?.is_empty() {
+            empty_waves = if wave.is_empty() { empty_waves + 1 } else { 0 };
+            if wave.is_empty()
+                && (empty_waves > 1 || self.refresh_ready(max_parallel).await?.is_empty())
+            {
                 break;
             }
             all.extend(wave);
         }
+        Box::pin(self.retire_idle_agents()).await?;
         Box::pin(self.announce_human_waits()).await?;
         Ok(all)
     }
@@ -4892,6 +4939,7 @@ mod tests {
                     checks: Vec::new(),
                     contract_refs: Vec::new(),
                     covers: Vec::new(),
+                    capabilities: Vec::new(),
                 }],
             )
             .await
@@ -6247,6 +6295,7 @@ mod tests {
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
                 covers: Vec::new(),
+                capabilities: Vec::new(),
             },
             DelegationProposal {
                 target_agent: frontend.name.clone(),
@@ -6256,6 +6305,7 @@ mod tests {
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
                 covers: Vec::new(),
+                capabilities: Vec::new(),
             },
         ];
 

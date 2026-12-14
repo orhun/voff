@@ -882,6 +882,10 @@ struct CriterionEvidence {
 }
 
 pub(super) fn configure_tools(tools: &mut Vec<ToolDefinition>, targets: &[String], limit: u16) {
+    // Plan items may leave their agent to voff; a single handoff or a
+    // verification names one.
+    let mut plan_targets = targets.to_vec();
+    plan_targets.push(crate::org::AUTO_TARGET.into());
     tools.retain(|tool| {
         tool.name != "review.request" && !(tool.name == "task.delegate" && limit == 0)
     });
@@ -891,21 +895,24 @@ pub(super) fn configure_tools(tools: &mut Vec<ToolDefinition>, targets: &[String
             serde_json::json!({"type":"array","items":{"type":"array","items":{"type":"string"}}});
         let refs = serde_json::json!({"type":"array","items":{"type":"string"}});
         let covers = serde_json::json!({"type":"array","items":{"type":"string"},"description":"ids of your acceptance criteria it delivers; c0 is the first"});
+        let capabilities = serde_json::json!({"type":"array","items":{"type":"string"},"description":"what its agent must be able to do, e.g. database; with target_agent auto, voff picks or creates that agent"});
         let item = serde_json::json!({"type":"object","properties":{
-            "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
+            "target_agent":{"type":"string","enum":plan_targets},"objective":{"type":"string"},
             "owned_paths":{"type":"array","items":{"type":"string"},"minItems":1},
             "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1},
             "contract_refs":refs,
             "checks":argv,
-            "covers":covers
+            "covers":covers,
+            "capabilities":capabilities
         },"required":["target_agent","objective","acceptance_criteria"],"additionalProperties":false});
         let plan_item = serde_json::json!({"type":"object","properties":{
-            "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
+            "target_agent":{"type":"string","enum":plan_targets},"objective":{"type":"string"},
             "owned_paths":{"type":"array","items":{"type":"string"},"minItems":1},
             "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1},
             "contract_refs":refs,
             "checks":argv,
-            "covers":covers
+            "covers":covers,
+            "capabilities":capabilities
         },"required":["target_agent","objective","owned_paths","acceptance_criteria"],"additionalProperties":false});
         let verification = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets}
@@ -913,11 +920,12 @@ pub(super) fn configure_tools(tools: &mut Vec<ToolDefinition>, targets: &[String
         // A single delegation is one bounded handoff, not a plan item: it
         // has no checks, contracts or covered criteria.
         let mut single = item.clone();
-        for field in ["contract_refs", "checks", "covers"] {
+        for field in ["contract_refs", "checks", "covers", "capabilities"] {
             single["properties"]
                 .as_object_mut()
                 .map(|properties| properties.remove(field));
         }
+        single["properties"]["target_agent"]["enum"] = serde_json::json!(targets);
         let mut alternatives = vec![verification, single];
         if limit >= 2 {
             let plan = serde_json::json!({"type":"object","properties":{
@@ -1107,6 +1115,7 @@ impl<R: Repository + 'static> Engine<R> {
                     checks: Vec::new(),
                     contract_refs: Vec::new(),
                     covers: Vec::new(),
+                    capabilities: Vec::new(),
                 };
                 self.validate_delegation_proposals(task, agent, std::slice::from_ref(&proposal))
                     .await?;
@@ -1134,9 +1143,15 @@ impl<R: Repository + 'static> Engine<R> {
                 }
                 self.validate_delegation_proposals(task, agent, std::slice::from_ref(&proposal))
                     .await?;
+                if proposal.target_agent == crate::org::AUTO_TARGET {
+                    return Err(invalid(
+                        "a single delegation names its agent; only plan items may use the target auto",
+                    ));
+                }
                 if !proposal.checks.is_empty()
                     || !proposal.contract_refs.is_empty()
                     || !proposal.covers.is_empty()
+                    || !proposal.capabilities.is_empty()
                 {
                     return Err(invalid(
                         "checks, contract_refs and covers belong to the items of a plan; a single delegation has none",
@@ -1213,6 +1228,18 @@ impl<R: Repository + 'static> Engine<R> {
                 return Err(invalid(
                     "implementation and integration tasks require explicit acceptance criteria",
                 ));
+            }
+            if proposal.target_agent == crate::org::AUTO_TARGET {
+                if index + 1 == proposals.len() {
+                    let mut needs = proposal.capabilities.clone();
+                    needs.extend(["file.patch".to_owned(), "process.test".to_owned()]);
+                    if !Box::pin(self.capabilities_available(&needs)).await? {
+                        return Err(invalid(
+                            "no agent or template can integrate: integration needs file.patch and process.test",
+                        ));
+                    }
+                }
+                continue;
             }
             let target = self
                 .delegation_target(&proposal.target_agent)
@@ -1364,15 +1391,21 @@ impl<R: Repository + 'static> Engine<R> {
                 .iter()
                 .map(|argv| self.allowed_check(argv))
                 .collect::<Result<Vec<_>, _>>()?;
-            let owner = self
-                .delegation_target(&proposal.target_agent)
-                .await?
-                .ok_or(EngineError::TaskNotFound)?;
+            let capabilities = proposal.capabilities.clone();
+            // An `auto` item gets its agent when it becomes ready.
+            let owner = if proposal.target_agent == crate::org::AUTO_TARGET {
+                AgentId::UNASSIGNED
+            } else {
+                self.delegation_target(&proposal.target_agent)
+                    .await?
+                    .ok_or(EngineError::TaskNotFound)?
+                    .id
+            };
             let mut child = self
                 .delegate_task_in(
                     parent.id,
                     Some(milestone),
-                    owner.id,
+                    owner,
                     proposal.objective,
                     proposal.acceptance_criteria,
                 )
@@ -1390,6 +1423,7 @@ impl<R: Repository + 'static> Engine<R> {
             child.checks = checks;
             child.contract_refs = contract_refs;
             child.covers = covers;
+            child.capabilities = capabilities;
             self.repo.save_task(child.clone()).await?;
             if index == count {
                 for implementation in &implementations {

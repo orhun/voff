@@ -334,3 +334,73 @@ async fn steps_that_cannot_apply_are_skipped_in_order() {
             .all(|r| r.model == "mock-v1")
     );
 }
+
+/// Phase 4 (B1 with A4): the other agent is chosen by capability and load.
+/// When no agent of the team has what the item needs, one is created from a
+/// capability template and the item is handed to it.
+#[tokio::test]
+async fn the_other_agent_step_creates_an_agent_when_the_team_has_none() {
+    let plan = serde_json::json!({
+        "shared_contract":"api/value.txt and ui/value.txt both contain value=1.",
+        "proposals":[
+            {"target_agent":"Api","objective":"api","owned_paths":["api"],"acceptance_criteria":["api value written"],"capabilities":["backend"]},
+            {"target_agent":"Ui","objective":"ui","owned_paths":["ui"],"acceptance_criteria":["ui value written"]}
+        ],
+        "integration":{"target_agent":"Integrator","objective":"integrate","acceptance_criteria":["values match"]}
+    });
+    let f = fixture(
+        Options {
+            max_repairs: Some(1),
+            ..Options::default()
+        },
+        move |c| {
+            api_always_blocked(c).or_else(|| match (&c.kind, c.agent) {
+                (Kind::Work, "Lead") if c.nth == 0 => Some(call("task.delegate", plan.clone())),
+                (Kind::Work, "Lead") if escalated_item(c).is_some() => Some(Ok(vec![
+                    ProviderEvent::TextDelta("No change.".into()),
+                    ProviderEvent::Completed,
+                ])),
+                _ => None,
+            })
+        },
+    )
+    .await;
+    // Only Api is a backend developer; Ui could take the work by its tools,
+    // not by its capability.
+    let mut api_agent = f.agents.iter().find(|a| a.name == "Api").unwrap().clone();
+    api_agent.role = "Backend developer".into();
+    f.repo.save_agent(api_agent.clone()).await.unwrap();
+    let root = f.start("Build the app").await;
+    f.settle().await;
+    let api = f.child(root.id, "api").await;
+    let dump = f.dump().await;
+    let events = f.events().await;
+    let created = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            CanonicalEventKind::AgentSpawned {
+                agent_id,
+                name,
+                capability,
+            } if e.task_id == Some(api.id) => Some((*agent_id, name.clone(), capability.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no agent was created\n{dump}"));
+    assert_eq!(created.1, "Backend developer 1");
+    assert_eq!(created.2, "backend");
+    assert!(events.iter().any(|e| e.task_id == Some(api.id)
+        && matches!(&e.kind, CanonicalEventKind::LadderStep { step: EscalationStep::OtherAgent, taken: true, detail }
+            if detail == "Api → Backend developer 1")), "{dump}");
+    assert_eq!(api.owner, created.0, "{dump}");
+    // The created agent worked the item in its turn.
+    assert!(
+        f.team
+            .log
+            .lock()
+            .await
+            .iter()
+            .any(|(task, agent, kind)| *task == api.id
+                && agent == "Backend developer 1"
+                && *kind == Kind::Work)
+    );
+}

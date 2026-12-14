@@ -68,6 +68,47 @@ struct FileConfig {
     #[serde(default)]
     #[allow(dead_code)]
     models: FileModels,
+    /// Read on its own by `load_workspace_organization`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    organization: FileOrganization,
+}
+
+/// `[organization]`: how the team grows with the project.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct FileOrganization {
+    /// Agents that may work at once, the team's and those voff creates.
+    #[serde(default)]
+    max_agents: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+struct OrganizationConfig {
+    #[serde(default)]
+    organization: FileOrganization,
+}
+
+/// The `[organization]` table of the workspace's configuration, if any.
+fn load_workspace_organization(workspace: &Path) -> Result<FileOrganization> {
+    let current = workspace.join(".voff/config.toml");
+    let legacy = workspace.join("voff.toml");
+    let path = if current.is_file() {
+        current
+    } else if legacy.is_file() {
+        legacy
+    } else {
+        return Ok(FileOrganization::default());
+    };
+    let source = fs::read_to_string(&path)
+        .with_context(|| format!("could not read config {}", path.display()))?;
+    let parsed: OrganizationConfig = toml::from_str(&source)
+        .with_context(|| format!("invalid organization in config {}", path.display()))?;
+    anyhow::ensure!(
+        parsed.organization.max_agents != Some(0),
+        "[organization] max_agents must be at least 1"
+    );
+    Ok(parsed.organization)
 }
 
 /// `[models]`: model tiers and pinned roles. Each names an agent whose
@@ -1223,6 +1264,7 @@ async fn run_session(
         &agent_profiles,
         &default_provider,
     )?;
+    let organization = load_workspace_organization(&config.workspace.root)?;
     let workspace_root = std::fs::canonicalize(&config.workspace.root).with_context(|| {
         format!(
             "working directory is unavailable: {}",
@@ -1251,6 +1293,9 @@ async fn run_session(
         model_name: owner_model,
         context_limits: config.context_limits.clone(),
         model_routing: routing,
+        max_agents: organization
+            .max_agents
+            .unwrap_or(voff_engine::DEFAULT_MAX_AGENTS),
         system_prompt: config.agent.system_prompt,
         agent_profiles,
         known_agents,
@@ -1523,6 +1568,80 @@ mod tests {
                 delegation_limits: None,
             })
             .collect()
+    }
+
+    /// Phase 4 (B1): a team the Phase 3 onboarding wrote (generated with
+    /// the phase-3-done code) still loads as the same team: the same
+    /// names, roles, tools and reporting lines.
+    #[test]
+    fn a_phase3_team_configuration_loads_unchanged() {
+        let file: FileConfig =
+            toml::from_str(include_str!("../tests/fixtures/phase3-team.toml")).unwrap();
+        let setup = setup_from_file(file).unwrap().unwrap();
+        let config = config_from_setup(&setup).unwrap();
+        let agents = agent_profiles_for_test(&config);
+        let summary = agents
+            .iter()
+            .map(|agent| {
+                format!(
+                    "{} | {} | {}",
+                    agent.name,
+                    agent.role,
+                    agent.tools.join(",")
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summary,
+            [
+                "Team Lead | team_lead | file.read,search.text,task.delegate,review.request,file.patch,process.test",
+                "Backend Agent | custom_agent | file.read,search.text,file.patch,process.test",
+                "Frontend Agent | custom_agent | file.read,search.text,file.patch,process.test",
+            ]
+        );
+        let lead = config.agents.first().unwrap();
+        assert_eq!(lead.delegation.allowed_targets.len(), 2);
+        assert_eq!(lead.delegation.max_children, 2);
+        // Nothing in it routes models; every agent keeps its own.
+        let workspace = tempfile::tempdir().unwrap();
+        fs::create_dir_all(workspace.path().join(".voff")).unwrap();
+        fs::write(
+            workspace.path().join(".voff/config.toml"),
+            include_str!("../tests/fixtures/phase3-team.toml"),
+        )
+        .unwrap();
+        let models = load_workspace_models(workspace.path()).unwrap();
+        assert!(
+            model_routing(&models, &agents, "default")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_limit_of_agents_at_work_is_configured() {
+        let workspace = tempfile::tempdir().unwrap();
+        assert_eq!(
+            load_workspace_organization(workspace.path()).unwrap(),
+            FileOrganization::default()
+        );
+        fs::create_dir_all(workspace.path().join(".voff")).unwrap();
+        let config = workspace.path().join(".voff/config.toml");
+        fs::write(
+            &config,
+            "[[agent]]\nname = 'Lead'\n[organization]\nmax_agents = 3\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_workspace_organization(workspace.path())
+                .unwrap()
+                .max_agents,
+            Some(3)
+        );
+        // The whole file still loads as a team configuration.
+        assert!(toml::from_str::<FileConfig>(&fs::read_to_string(&config).unwrap()).is_ok());
+        fs::write(&config, "[organization]\nmax_agents = 0\n").unwrap();
+        assert!(load_workspace_organization(workspace.path()).is_err());
     }
 
     #[test]

@@ -504,6 +504,8 @@ pub struct Options {
     pub max_turns: Option<u32>,
     /// Tokens one item may spend; None keeps the default.
     pub max_tokens: Option<u64>,
+    /// Agents that may work at once; None keeps the default.
+    pub max_agents: Option<usize>,
     /// Model tiers and pinned roles; empty routes nothing.
     pub model_routing: voff_engine::ModelRouting,
     /// The Lead's child limit (per milestone); None keeps 3.
@@ -534,6 +536,7 @@ impl Default for Options {
             max_repairs: None,
             max_turns: None,
             max_tokens: None,
+            max_agents: None,
             model_routing: voff_engine::ModelRouting::default(),
             max_children: None,
             worktrees: false,
@@ -580,6 +583,9 @@ pub fn engine<R: Repository + 'static>(
     }
     if let Some(turns) = options.max_turns {
         engine = engine.with_max_turns(turns);
+    }
+    if let Some(agents) = options.max_agents {
+        engine = engine.with_max_agents(agents);
     }
     if let Some(tokens) = options.max_tokens {
         engine = engine.with_max_tokens(tokens);
