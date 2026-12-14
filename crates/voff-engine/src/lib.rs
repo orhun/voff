@@ -20,7 +20,10 @@ pub use coordination::{
     CHILD_COMPLETED_PREFIX, DEPENDENCY_FAILED_PREFIX, INTERRUPTED_REVIEW_PREFIX,
 };
 pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
-pub use messages::{DEFAULT_MESSAGE_TIMEOUT, UNTRUSTED_MESSAGE_NOTE};
+pub use messages::{
+    DEFAULT_MAX_EXCHANGES, DEFAULT_MAX_MESSAGES, DEFAULT_MESSAGE_TIMEOUT, PING_PONG_PREFIX,
+    UNTRUSTED_MESSAGE_NOTE,
+};
 pub use policy::{
     PROJECT_POLICY_PATH, PatchCheck, ProjectPolicy, default_project_policy,
     write_default_project_policy,
@@ -147,6 +150,10 @@ pub struct Engine<R: Repository> {
     max_turns: u32,
     /// Consecutive attempts without new evidence before a task escalates.
     max_stalled_attempts: u32,
+    /// Messages one task may send.
+    max_messages: u32,
+    /// Messages two tasks may exchange without new evidence.
+    max_exchanges: u32,
     /// How long a blocking question waits before it is handed on.
     message_timeout: std::time::Duration,
     /// A fixed context window, in characters, instead of the model's own.
@@ -535,6 +542,8 @@ impl<R: Repository + 'static> Engine<R> {
             max_repairs: budget::DEFAULT_MAX_REPAIRS,
             max_turns: budget::DEFAULT_MAX_TURNS,
             max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
+            max_messages: messages::DEFAULT_MAX_MESSAGES,
+            max_exchanges: messages::DEFAULT_MAX_EXCHANGES,
             message_timeout: messages::DEFAULT_MESSAGE_TIMEOUT,
             context_window_override: None,
             context_windows: std::sync::Mutex::new(HashMap::new()),
@@ -1875,6 +1884,7 @@ impl<R: Repository + 'static> Engine<R> {
                                 self.protocol_feedback(id, &[note]).await?;
                                 inspected_workspace = true;
                             }
+                            messages::Sent::SenderEscalated => return Ok(()),
                         }
                         continue;
                     }
