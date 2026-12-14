@@ -114,3 +114,42 @@ Team Lead reviews it.
 
 Without a policy file there are no checks, so the Team Lead reviews every
 patch, as before policies existed.
+
+## Unanswered questions
+
+A work item can ask a blocking question and wait for the answer. If no
+one answers it in time, Voff hands it on instead of leaving the item
+waiting:
+
+1. To the Planner of whoever holds it. The Planner answers from its
+   brief, the plan's contracts and earlier decisions. If it cannot answer
+   for certain, it makes a reversible assumption with its reason. The
+   root's acceptance lists every assumption, and you can reject one from
+   the task (`p`). Rejecting it makes the work that relied on it verify
+   again.
+2. If the top Planner does not answer either, it is asked again, once per
+   hand-on.
+3. Only after the hand-ons are used up is a person asked, as a last
+   resort.
+
+Two things skip the wait:
+
+- **Questions only a person may answer.** These are questions about
+  deletion, network access, dependency changes, secrets, deploys, writes
+  outside the workspace or irreversible changes. They go to a person at
+  once, and no agent may answer or assume them. You answer from the task
+  (`m`).
+- **Deadlocks.** A question that closes a cycle of items waiting on each
+  other goes to the Planner at once.
+
+`questions` sets the wait before each hand-on and the number of hand-ons:
+
+```json
+{
+  "questions": { "timeout_seconds": 600, "handoffs": 2 }
+}
+```
+
+The defaults are 600 seconds and 2 hand-ons; either key may be left out.
+`timeout_seconds` is at most 86400 (one day). `handoffs` is at most 10;
+with 0, a person is asked at the first timeout.

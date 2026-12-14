@@ -108,6 +108,36 @@ pub struct ProjectPolicy {
     /// argv. A final `"*"` allows any further arguments.
     #[serde(default)]
     pub allowed_commands: Vec<Vec<String>>,
+    /// How unanswered blocking questions are escalated; the engine's
+    /// defaults without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<QuestionEscalation>,
+}
+
+/// Most seconds a blocking question may be set to wait: one day.
+pub const MAX_QUESTION_TIMEOUT_SECONDS: u64 = 86_400;
+/// Most hand-ons between agents before a person is asked.
+pub const MAX_QUESTION_HANDOFFS: u32 = 10;
+
+/// The escalation of an unanswered blocking question: how long it waits
+/// before each hand-on, and how many hand-ons between agents (up to the
+/// Planner, then the top Planner again) come before a person is asked as a
+/// last resort.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionEscalation {
+    #[serde(default = "default_question_timeout_seconds")]
+    pub timeout_seconds: u64,
+    #[serde(default = "default_question_handoffs")]
+    pub handoffs: u32,
+}
+
+fn default_question_timeout_seconds() -> u64 {
+    messages::DEFAULT_MESSAGE_TIMEOUT.as_secs()
+}
+
+fn default_question_handoffs() -> u32 {
+    messages::DEFAULT_QUESTION_HANDOFFS
 }
 
 impl Default for ProjectPolicy {
@@ -116,6 +146,7 @@ impl Default for ProjectPolicy {
             max_patch_lines: DEFAULT_MAX_PATCH_LINES,
             checks: Vec::new(),
             allowed_commands: Vec::new(),
+            questions: None,
         }
     }
 }
@@ -146,6 +177,18 @@ impl ProjectPolicy {
                 return Err(EngineError::InvalidProjectPolicy(format!(
                     "{PROJECT_POLICY_PATH}: check {} names no extensions",
                     check.program
+                )));
+            }
+        }
+        if let Some(questions) = policy.questions {
+            if questions.timeout_seconds > MAX_QUESTION_TIMEOUT_SECONDS {
+                return Err(EngineError::InvalidProjectPolicy(format!(
+                    "{PROJECT_POLICY_PATH}: questions.timeout_seconds is at most {MAX_QUESTION_TIMEOUT_SECONDS}"
+                )));
+            }
+            if questions.handoffs > MAX_QUESTION_HANDOFFS {
+                return Err(EngineError::InvalidProjectPolicy(format!(
+                    "{PROJECT_POLICY_PATH}: questions.handoffs is at most {MAX_QUESTION_HANDOFFS}"
                 )));
             }
         }
@@ -1422,6 +1465,48 @@ mod tests {
     }
 
     /// One row per rule: the facts, the route and the rule that decides.
+    /// `questions` sets the escalation of unanswered questions, within
+    /// bounds; a policy without it is written and read as before.
+    #[test]
+    fn question_escalation_is_read_from_the_policy_within_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".voff")).unwrap();
+        let write =
+            |json: &str| std::fs::write(dir.path().join(PROJECT_POLICY_PATH), json).unwrap();
+        write(r#"{"questions":{"timeout_seconds":120,"handoffs":4}}"#);
+        assert_eq!(
+            ProjectPolicy::load(dir.path()).unwrap().questions,
+            Some(QuestionEscalation {
+                timeout_seconds: 120,
+                handoffs: 4
+            })
+        );
+        write(r#"{"questions":{"handoffs":1}}"#);
+        assert_eq!(
+            ProjectPolicy::load(dir.path()).unwrap().questions,
+            Some(QuestionEscalation {
+                timeout_seconds: 600,
+                handoffs: 1
+            })
+        );
+        for bad in [
+            r#"{"questions":{"timeout_seconds":86401}}"#,
+            r#"{"questions":{"handoffs":11}}"#,
+            r#"{"questions":{"steps":2}}"#,
+        ] {
+            write(bad);
+            assert!(
+                matches!(
+                    ProjectPolicy::load(dir.path()),
+                    Err(EngineError::InvalidProjectPolicy(_))
+                ),
+                "{bad}"
+            );
+        }
+        let plain = serde_json::to_string(&ProjectPolicy::default()).unwrap();
+        assert!(!plain.contains("questions"), "{plain}");
+    }
+
     #[test]
     fn person_topics_are_named_in_questions_and_assumptions() {
         for (text, topic) in [

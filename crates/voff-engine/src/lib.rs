@@ -26,7 +26,8 @@ pub use messages::{
     DEFAULT_QUESTION_HANDOFFS, PERSON_MESSAGE_NOTE, PING_PONG_PREFIX, UNTRUSTED_MESSAGE_NOTE,
 };
 pub use policy::{
-    PROJECT_POLICY_PATH, PatchCheck, ProjectPolicy, default_project_policy, person_topic,
+    MAX_QUESTION_HANDOFFS, MAX_QUESTION_TIMEOUT_SECONDS, PROJECT_POLICY_PATH, PatchCheck,
+    ProjectPolicy, QuestionEscalation, default_project_policy, person_topic,
     write_default_project_policy,
 };
 use serde::{Deserialize, Serialize};
@@ -581,6 +582,10 @@ impl<R: Repository + 'static> Engine<R> {
         self.workspace = Some(ScopedWorkspace::new(root, 1024 * 1024)?);
         self.executor = Some(ControlledExecutor::new(root)?);
         self.project_policy = ProjectPolicy::load(root)?;
+        if let Some(questions) = self.project_policy.questions {
+            self.message_timeout = std::time::Duration::from_secs(questions.timeout_seconds);
+            self.question_handoffs = questions.handoffs;
+        }
         Ok(self.worktrees_by_default(root))
     }
     /// Route routine approvals and recoverable failures through the configured

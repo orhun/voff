@@ -798,11 +798,23 @@ impl<R: Repository + 'static> Engine<R> {
         self
     }
 
-    /// How long a blocking question waits before it is handed one level
-    /// up (default ten minutes).
+    /// How long a blocking question waits before it is handed on (default
+    /// ten minutes).
     #[must_use]
     pub fn with_message_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.message_timeout = timeout;
+        self
+    }
+
+    /// How an unanswered blocking question is escalated: the wait before
+    /// each hand-on (default ten minutes) and the hand-ons between agents
+    /// before a person is asked (default 2, at most
+    /// [`policy::MAX_QUESTION_HANDOFFS`]). The workspace's
+    /// `.voff/policy.json` sets the same under `questions`.
+    #[must_use]
+    pub fn with_question_escalation(mut self, timeout: std::time::Duration, handoffs: u32) -> Self {
+        self.message_timeout = timeout;
+        self.question_handoffs = handoffs.min(policy::MAX_QUESTION_HANDOFFS);
         self
     }
 

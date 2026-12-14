@@ -790,3 +790,52 @@ async fn a_deadlock_between_blocking_questions_wakes_the_planner_at_once() {
     );
     assert_eq!(f.team.calls("Lead", &Kind::RecoveryReview).await, 0);
 }
+
+/// The escalation of an unanswered question is configured in the
+/// workspace's `.voff/policy.json`: with no wait and one hand-on, the
+/// Planner is asked once and then a person; with three, the top Planner
+/// is asked three times first.
+#[tokio::test]
+async fn the_question_escalation_comes_from_the_project_policy() {
+    for (handoffs, lead_turns) in [(1_u32, 2_usize), (3, 4)] {
+        let f = fixture(
+            Options {
+                question_policy: Some((0, handoffs)),
+                ..Options::default()
+            },
+            |c| match (&c.kind, c.agent) {
+                (Kind::Work, "Api") if c.nth == 0 => Some(send(serde_json::json!({
+                    "kind": "question",
+                    "body": "Which file do you write?",
+                    "to": sibling(c, "ui"),
+                    "blocking": true
+                }))),
+                // The Planner reads it and does not answer.
+                (Kind::Work, "Lead") if c.nth > 0 && unanswered(c).is_some() => {
+                    Some(prose("I cannot decide this."))
+                }
+                _ => None,
+            },
+        )
+        .await;
+        let root = f.start("Build the app").await;
+        f.settle().await;
+        f.settle().await;
+
+        let api = f.child(root.id, "api").await;
+        let handed = f
+            .events()
+            .await
+            .iter()
+            .filter(|e| e.task_id == Some(api.id))
+            .filter_map(|e| match &e.kind {
+                CanonicalEventKind::MessageEscalated { to_task, .. } => Some(*to_task),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut expected = vec![Some(root.id); handoffs as usize];
+        expected.push(None);
+        assert_eq!(handed, expected, "{handoffs} hand-ons\n{}", f.dump().await);
+        assert_eq!(f.team.calls("Lead", &Kind::Work).await, lead_turns);
+    }
+}
