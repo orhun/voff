@@ -70,6 +70,39 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(id)
     }
 
+    /// Add a milestone after every milestone of `root`'s plan: it runs
+    /// once they have all finished.
+    pub(super) async fn append_milestone(
+        &self,
+        root: TaskId,
+        title: &str,
+        gate_checks: Vec<CheckCommand>,
+    ) -> Result<MilestoneId, EngineError> {
+        let order = self
+            .repo
+            .milestones(root)
+            .await?
+            .iter()
+            .map(|milestone| milestone.order)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let title = title.chars().take(TITLE_LENGTH).collect::<String>();
+        let milestone = Milestone::new(root, order, title.clone(), gate_checks);
+        let id = milestone.id;
+        self.repo.save_milestone(milestone).await?;
+        self.record(
+            Some(root),
+            CanonicalEventKind::MilestonePlanned {
+                milestone: id,
+                order,
+                title,
+            },
+        )
+        .await?;
+        Ok(id)
+    }
+
     async fn transition_milestone(
         &self,
         milestone: &Milestone,

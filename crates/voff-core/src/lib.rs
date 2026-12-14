@@ -328,6 +328,12 @@ impl WorkItem {
                 // once that prerequisite can complete.
                 TaskStatus::Failed,
                 TaskStatus::Queued
+            ) | (
+                // A completed root reopens when the user rejects one of its
+                // assumptions: it waits for the corrected work, then is
+                // accepted again.
+                TaskStatus::Completed,
+                TaskStatus::Running
             )
         );
         if !valid {
@@ -1194,12 +1200,15 @@ mod tests {
             .is_ok()
         );
         assert_eq!(
-            t.transition(TaskStatus::Running),
+            t.transition(TaskStatus::Ready),
             Err(DomainError::InvalidTransition {
                 from: TaskStatus::Completed,
-                to: TaskStatus::Running
+                to: TaskStatus::Ready
             })
         );
+        // A completed root reopens only to wait for corrected work, when
+        // the user rejects one of its assumptions.
+        assert!(t.transition(TaskStatus::Running).is_ok());
     }
     /// A task asking a blocking question waits, then continues, is
     /// cancelled, or fails when its budget is spent; it never finishes or
@@ -1418,6 +1427,10 @@ mod tests {
                         candidate,
                         TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Queued
                     );
+                // Completed -> Running: a completed root reopens for a
+                // rejected assumption.
+                let may_retry = may_retry
+                    || final_status == TaskStatus::Completed && candidate == TaskStatus::Running;
                 let mut attempt = task.clone();
                 assert_eq!(
                     attempt.transition(candidate).is_ok(),

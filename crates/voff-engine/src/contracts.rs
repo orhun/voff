@@ -535,6 +535,16 @@ impl<R: Repository + 'static> Engine<R> {
         recheck.created_at = now;
         recheck.updated_at = now;
         recheck.milestone = milestone;
+        // An agent Voff created and retired since cannot take it: the item
+        // is staffed again by its capabilities.
+        if self
+            .repo
+            .agent(item.owner)
+            .await?
+            .is_some_and(|agent| !agent.enabled)
+        {
+            recheck.owner = AgentId::UNASSIGNED;
+        }
         recheck.objective = format!(
             "Re-verify task {}: {reason}.\nCheck its completed work against the change, adapt it if needed, run its checks, and complete.\n\nIts objective was:\n{}",
             item.id, item.objective
