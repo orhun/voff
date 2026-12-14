@@ -202,7 +202,7 @@ async fn a_message_that_breaks_the_rules_is_refused_as_feedback() {
     for reason in [
         "message.send was not sent: the body is longer than 2000 characters",
         "does not exist",
-        "only a question can be blocking",
+        "only a question or an interface change proposal can be blocking",
     ] {
         assert!(said.contains(reason), "missing {reason:?}: {said}");
     }

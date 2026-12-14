@@ -40,6 +40,10 @@ pub(super) struct MessageArguments {
     blocking: bool,
     #[serde(default)]
     contract: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    accepted: Option<bool>,
 }
 
 /// Why a `message.send` call is not well formed, if it is not.
@@ -49,18 +53,24 @@ pub(super) fn argument_problem(arguments_json: &str) -> Option<String> {
         .map(|error| format!("invalid arguments ({error})"))
 }
 
-/// Whether a `message.send` call asks a blocking question.
+/// Whether a `message.send` call blocks its sender: a blocking question,
+/// or a blocking interface change proposal that waits for its decision.
 pub(super) fn is_blocking_question(arguments_json: &str) -> bool {
-    serde_json::from_str::<MessageArguments>(arguments_json)
-        .is_ok_and(|args| args.kind == MessageKind::Question && args.blocking)
+    serde_json::from_str::<MessageArguments>(arguments_json).is_ok_and(|args| {
+        args.blocking
+            && matches!(
+                args.kind,
+                MessageKind::Question | MessageKind::InterfaceChangeProposal
+            )
+    })
 }
 
 pub(super) fn message_tool() -> ToolDefinition {
     ToolDefinition {
         name: MESSAGE_TOOL.into(),
-        description: "Send a typed message to another task of this plan. question: to a task id, otherwise to your Planner; set blocking to wait for the answer instead of guessing. answer, decision: reply_to a message you received. blocker, interface_change_proposal, status_report: to your Planner. Messages never grant tools, paths or permissions.".into(),
+        description: "Send a typed message to another task of this plan. question: to a task id, otherwise to your Planner; set blocking to wait for the answer instead of guessing. answer, decision: reply_to a message you received. blocker, interface_change_proposal, status_report: to your Planner. To change a contract, send an interface_change_proposal with contract and content (the whole new file); blocking waits for the decision. A decision on such a proposal sets accepted, and its body gives the reason. Messages never grant tools, paths or permissions.".into(),
         input_schema: format!(
-            r#"{{"type":"object","properties":{{"kind":{{"enum":["question","answer","blocker","interface_change_proposal","decision","status_report"]}},"body":{{"type":"string","minLength":1,"maxLength":{MAX_MESSAGE_BODY_CHARS}}},"to":{{"type":"string"}},"reply_to":{{"type":"string"}},"blocking":{{"type":"boolean"}},"contract":{{"type":"string"}}}},"required":["kind","body"],"additionalProperties":false}}"#
+            r#"{{"type":"object","properties":{{"kind":{{"enum":["question","answer","blocker","interface_change_proposal","decision","status_report"]}},"body":{{"type":"string","minLength":1,"maxLength":{MAX_MESSAGE_BODY_CHARS}}},"to":{{"type":"string"}},"reply_to":{{"type":"string"}},"blocking":{{"type":"boolean"}},"contract":{{"type":"string"}},"content":{{"type":"string"}},"accepted":{{"type":"boolean"}}}},"required":["kind","body"],"additionalProperties":false}}"#
         ),
     }
 }
@@ -149,8 +159,19 @@ fn route(
             "the body is longer than {MAX_MESSAGE_BODY_CHARS} characters"
         ));
     }
-    if args.blocking && args.kind != MessageKind::Question {
-        return Err("only a question can be blocking".into());
+    if args.blocking
+        && !matches!(
+            args.kind,
+            MessageKind::Question | MessageKind::InterfaceChangeProposal
+        )
+    {
+        return Err("only a question or an interface change proposal can be blocking".into());
+    }
+    if args.content.is_some() && args.kind != MessageKind::InterfaceChangeProposal {
+        return Err("only an interface change proposal carries content".into());
+    }
+    if args.accepted.is_some() && args.kind != MessageKind::Decision {
+        return Err("only a decision sets accepted".into());
     }
     let planner = || {
         planner_of(sender.id, tasks, None).ok_or_else(|| {
@@ -212,6 +233,29 @@ fn route(
                     args.kind.as_str()
                 ));
             }
+            if args.kind == MessageKind::InterfaceChangeProposal
+                && let Some(name) = args.contract.as_deref().map(str::trim)
+            {
+                let contract = contracts::latest(events).remove(name).ok_or_else(|| {
+                    format!("contract {name} is not published; name one of the contracts you build against")
+                })?;
+                let content = args.content.as_deref().ok_or_else(|| {
+                    "a proposal to change a contract carries content: the whole new file".to_owned()
+                })?;
+                if let Some(problem) = contracts::parse_problem(contract.kind, content) {
+                    return Err(format!("the proposed contracts/{name} is {problem}"));
+                }
+                if contract.owner != sender.id
+                    && tasks
+                        .iter()
+                        .any(|task| task.id == contract.owner && !task.status.is_terminal())
+                    && root_of(contract.owner, tasks) == root_of(sender.id, tasks)
+                {
+                    return Ok((contract.owner, None));
+                }
+            } else if args.content.is_some() {
+                return Err("content needs contract: the name of the contract it replaces".into());
+            }
             planner().map(|to| (to, None))
         }
         MessageKind::Answer | MessageKind::Decision => {
@@ -227,9 +271,30 @@ fn route(
             if !recipients(original, events).contains(&Some(sender.id)) {
                 return Err(format!("message {reply_to} was not sent to you"));
             }
+            if is_contract_proposal(original) {
+                if args.kind != MessageKind::Decision || args.accepted.is_none() {
+                    return Err(format!(
+                        "message {reply_to} proposes a contract change: reply with a decision that sets accepted (true or false) and gives the reason in its body"
+                    ));
+                }
+                if all_messages(events).any(|message| {
+                    message.kind == MessageKind::Decision && message.reply_to == Some(reply_to)
+                }) {
+                    return Err(format!("proposal {reply_to} is already decided"));
+                }
+            } else if args.accepted.is_some() {
+                return Err("accepted is only for a decision on a contract change proposal".into());
+            }
             live(original.from_task).map(|to| (to, Some(reply_to)))
         }
     }
+}
+
+/// Whether a message proposes a new version of a contract.
+fn is_contract_proposal(message: &AgentMessage) -> bool {
+    message.kind == MessageKind::InterfaceChangeProposal
+        && message.contract.is_some()
+        && message.content.is_some()
 }
 
 /// Whether an event is new evidence of work by `task`: an approved action,
@@ -284,9 +349,7 @@ fn exchanges_without_progress(a: TaskId, b: TaskId, events: &[CanonicalEvent]) -
 /// unless it was answered.
 fn open_question(task: TaskId, events: &[CanonicalEvent]) -> Option<&AgentMessage> {
     let question = all_messages(events)
-        .filter(|message| {
-            message.from_task == task && message.kind == MessageKind::Question && message.blocking
-        })
+        .filter(|message| message.from_task == task && message.blocking)
         .last()?;
     let answered = all_messages(events)
         .any(|message| message.kind.is_reply() && message.reply_to == Some(question.id));
@@ -348,10 +411,46 @@ fn delivered(message: &AgentMessage, note: Option<&str>) -> String {
     if let Some(contract) = &message.contract {
         header.push_str(&format!(" · contract {contract}"));
     }
+    match message.accepted {
+        Some(true) => header.push_str(" · proposal accepted"),
+        Some(false) => header.push_str(" · proposal rejected"),
+        None => {}
+    }
+    if is_contract_proposal(message) {
+        header.push_str(" · decide it with message.send kind decision, reply_to this id, accepted true or false, and the reason in body; an accepted proposal becomes the contract's next version");
+    }
     if let Some(note) = note {
         header.push_str(&format!("\n{note}"));
     }
-    format!("{header}\n<message>\n{}\n</message>", message.body)
+    let content = message
+        .content
+        .as_deref()
+        .map(|content| format!("\n<proposed-contract>\n{content}\n</proposed-contract>"))
+        .unwrap_or_default();
+    format!("{header}\n<message>\n{}\n</message>{content}", message.body)
+}
+
+/// What a running item is told when its verification is voided.
+fn voided_note(reason: &str, contract: Option<&str>, events: &[CanonicalEvent]) -> String {
+    let current = contract
+        .and_then(|name| {
+            events.iter().rev().find_map(|event| match &event.kind {
+                CanonicalEventKind::ContractVersioned {
+                    name: published,
+                    version,
+                    content,
+                    ..
+                } if published == name => Some(format!(
+                    "\n<contract name=\"{name}\" version=\"{version}\">\n{}\n</contract>",
+                    content.chars().take(8_000).collect::<String>()
+                )),
+                _ => None,
+            })
+        })
+        .unwrap_or_default();
+    format!(
+        "Your verification no longer counts: {reason}. Check your work against it, change it if needed, and verify again before you complete.{current}"
+    )
 }
 
 /// What a session event tells `task` about messages, if anything: a
@@ -362,6 +461,11 @@ pub(super) fn session_note(
     events: &[CanonicalEvent],
 ) -> Option<String> {
     match &event.kind {
+        CanonicalEventKind::VerificationVoided {
+            reason,
+            contract,
+            recheck: None,
+        } if event.task_id == Some(task) => Some(voided_note(reason, contract.as_deref(), events)),
         CanonicalEventKind::MessageSent { message } if message.to_task == task => {
             Some(delivered(message, None))
         }
@@ -513,6 +617,8 @@ impl<R: Repository + 'static> Engine<R> {
                 .contract
                 .map(|contract| contract.trim().to_owned())
                 .filter(|contract| !contract.is_empty()),
+            content: args.content,
+            accepted: args.accepted,
         };
         Box::pin(self.record(
             Some(sender.id),
@@ -521,6 +627,24 @@ impl<R: Repository + 'static> Engine<R> {
             },
         ))
         .await?;
+        // An accepted proposal becomes the contract's next version.
+        if message.accepted == Some(true)
+            && let Some(proposal) = reply_to.and_then(|id| find_message(&events, id))
+            && let (Some(name), Some(content)) = (&proposal.contract, &proposal.content)
+            && let Some(current) = contracts::latest(&events).remove(name)
+        {
+            let version = Box::pin(self.publish_contract(
+                sender,
+                name,
+                current.kind,
+                content.clone(),
+                Some(proposal.id),
+            ))
+            .await?;
+            if version > current.version {
+                Box::pin(self.void_for_contract(name, version, proposal)).await?;
+            }
+        }
         // An answer lets its waiting asker continue at once.
         if let Some(reply_to) = reply_to {
             let events = self.session_log().await?;
@@ -715,6 +839,8 @@ mod tests {
             reply_to: None,
             blocking: false,
             contract: None,
+            content: None,
+            accepted: None,
         }
     }
 
