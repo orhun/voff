@@ -21,9 +21,9 @@ use super::*;
 /// The prefix of a milestone's title; the rest is its plan's contract.
 const TITLE_LENGTH: usize = 80;
 /// A gate check builds or tests the integrated work.
-const GATE_TIMEOUT_SECONDS: u64 = 600;
+pub(super) const GATE_TIMEOUT_SECONDS: u64 = 600;
 /// Output of a gate check kept in its report and shown to a repair item.
-const GATE_OUTPUT_CHARS: usize = 4_000;
+pub(super) const GATE_OUTPUT_CHARS: usize = 4_000;
 
 impl<R: Repository + 'static> Engine<R> {
     /// Create the milestone an approved plan dispatches into. Its order is

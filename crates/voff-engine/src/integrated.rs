@@ -79,6 +79,85 @@ impl<R: Repository + 'static> Engine<R> {
     }
 }
 
+impl<R: Repository + 'static> Engine<R> {
+    /// Run an item's own checks where it works (its worktree, or the
+    /// shared workspace) before its completion is recorded. Each run is a
+    /// verification with a test report. Returns why the item is not done,
+    /// if a check fails. A check that is also its milestone's gate check
+    /// is left to the gate: it checks the integrated work, and the gate
+    /// owns its repair budget.
+    pub(super) async fn failed_item_check(
+        &self,
+        task: &Task,
+    ) -> Result<Option<String>, EngineError> {
+        if task.checks.is_empty() {
+            return Ok(None);
+        }
+        let gates = match task.milestone {
+            Some(milestone) => {
+                let root = self.first_root(task).await?;
+                self.repo
+                    .milestones(root)
+                    .await?
+                    .into_iter()
+                    .find(|m| m.id == milestone)
+                    .map(|m| m.gate_checks)
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+        let executor = self.executor_of(task.id).await?;
+        let cwd = self.work_root(task).await?;
+        for check in task.checks.iter().filter(|check| !gates.contains(check)) {
+            let command = check_line(check);
+            let spec = CommandSpec {
+                program: check.program.clone(),
+                args: check.args.clone(),
+                cwd: cwd.clone(),
+                timeout_seconds: milestones::GATE_TIMEOUT_SECONDS,
+                output_limit: 64 * 1024,
+            };
+            let (exit_code, output, truncated) = match executor
+                .execute(&spec, ExecutionGrant::project_check())
+                .await
+            {
+                Ok(result) => (result.exit_code, result.output, result.truncated),
+                Err(error) => (None, format!("could not run: {error}"), false),
+            };
+            Box::pin(self.record(
+                Some(task.id),
+                CanonicalEventKind::ProcessFinished {
+                    program: format!("item check: {command}"),
+                    verification: true,
+                    exit_code,
+                    truncated,
+                },
+            ))
+            .await?;
+            let output = output
+                .chars()
+                .take(milestones::GATE_OUTPUT_CHARS)
+                .collect::<String>();
+            Box::pin(self.publish_artifact(Artifact {
+                id: ArtifactId::new(),
+                producer: task.id,
+                kind: "test_report".into(),
+                location: format!("item check: {command}"),
+                digest: String::new(),
+                preview: format!("exit code {exit_code:?}\n{output}"),
+            }))
+            .await?;
+            if exit_code != Some(0) {
+                return Ok(Some(format!(
+                    "the item check `{command}` failed (exit code {}); change the work so it passes, then complete again. Its output:\n{output}",
+                    exit_code.map_or_else(|| "none".to_owned(), |code| code.to_string())
+                )));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// A check as one line, for messages and records.
 pub(super) fn check_line(check: &CheckCommand) -> String {
     std::iter::once(check.program.as_str())
@@ -268,6 +347,24 @@ mod tests {
         let mut tools = Vec::new();
         configure_tools(&mut tools, &[], 0);
         assert!(tools.iter().any(|tool| tool.name == "task.blocked"));
+    }
+
+    /// Plan items advertise their checks and contract references again.
+    #[test]
+    fn plan_items_advertise_checks_and_contracts() {
+        let mut tools = vec![ToolDefinition {
+            name: "task.delegate".into(),
+            description: String::new(),
+            input_schema: "{}".into(),
+        }];
+        configure_tools(&mut tools, &["Api".into()], 3);
+        let schema: serde_json::Value = serde_json::from_str(&tools[0].input_schema).unwrap();
+        let plan = &schema["oneOf"][0]["properties"];
+        for item in [&plan["proposals"]["items"], &plan["integration"]] {
+            assert!(item["properties"]["checks"].is_object(), "{item}");
+            assert!(item["properties"]["contract_refs"].is_object(), "{item}");
+        }
+        assert!(plan["contracts"].is_object());
     }
 
     #[tokio::test]
@@ -791,13 +888,15 @@ pub(super) fn configure_tools(tools: &mut Vec<ToolDefinition>, targets: &[String
             "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
             "owned_paths":{"type":"array","items":{"type":"string"},"minItems":1},
             "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1},
-            "contract_refs":refs
+            "contract_refs":refs,
+            "checks":argv
         },"required":["target_agent","objective","acceptance_criteria"],"additionalProperties":false});
         let plan_item = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
             "owned_paths":{"type":"array","items":{"type":"string"},"minItems":1},
             "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1},
-            "contract_refs":refs
+            "contract_refs":refs,
+            "checks":argv
         },"required":["target_agent","objective","owned_paths","acceptance_criteria"],"additionalProperties":false});
         let verification = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets}

@@ -571,7 +571,7 @@ impl<R: Repository + 'static> Engine<R> {
     }
 
     /// The root of `task`'s plan.
-    async fn first_root(&self, task: &Task) -> Result<TaskId, EngineError> {
+    pub(super) async fn first_root(&self, task: &Task) -> Result<TaskId, EngineError> {
         let tasks = self.session_tasks().await?;
         let mut current = task.clone();
         for _ in 0..tasks.len() {

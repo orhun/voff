@@ -2143,6 +2143,18 @@ impl<R: Repository + 'static> Engine<R> {
                         "task.complete" if task.work.is_some() => {
                             self.validate_completion(task, &request.arguments_json)
                                 .await?;
+                            // The item's own checks run where it works,
+                            // before its completion is recorded.
+                            if let Some(failure) = Box::pin(self.failed_item_check(task)).await? {
+                                Box::pin(self.reject_work_action(
+                                    task,
+                                    "task.complete",
+                                    &request.arguments_json,
+                                    &EngineError::InvalidDelegationPlan(failure),
+                                ))
+                                .await?;
+                                return Ok(());
+                            }
                         }
                         "file.patch" => {
                             let args: PatchArguments =
