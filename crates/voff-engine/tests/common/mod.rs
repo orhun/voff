@@ -465,6 +465,9 @@ pub struct Options {
     pub message_limits: Option<(u32, u32)>,
     /// How long a blocking question waits; None keeps the default.
     pub message_timeout: Option<Duration>,
+    /// `questions` in `.voff/policy.json`: timeout in seconds and
+    /// hand-ons; None writes none.
+    pub question_policy: Option<(u64, u32)>,
 }
 
 impl Default for Options {
@@ -481,6 +484,7 @@ impl Default for Options {
             allowed_commands: Vec::new(),
             message_limits: None,
             message_timeout: None,
+            question_policy: None,
         }
     }
 }
@@ -494,13 +498,14 @@ pub fn engine<R: Repository + 'static>(
     workspace: &std::path::Path,
     options: &Options,
 ) -> Arc<Engine<R>> {
-    if !options.allowed_commands.is_empty() {
+    if !options.allowed_commands.is_empty() || options.question_policy.is_some() {
+        let mut policy = serde_json::json!({ "allowed_commands": options.allowed_commands });
+        if let Some((timeout_seconds, handoffs)) = options.question_policy {
+            policy["questions"] =
+                serde_json::json!({"timeout_seconds": timeout_seconds, "handoffs": handoffs});
+        }
         std::fs::create_dir_all(workspace.join(".voff")).unwrap();
-        std::fs::write(
-            workspace.join(".voff/policy.json"),
-            serde_json::json!({ "allowed_commands": options.allowed_commands }).to_string(),
-        )
-        .unwrap();
+        std::fs::write(workspace.join(".voff/policy.json"), policy.to_string()).unwrap();
     }
     let (tx, mut rx) = mpsc::channel::<EngineEvent>(1024);
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
