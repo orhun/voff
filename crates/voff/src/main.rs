@@ -1,3 +1,4 @@
+mod bench;
 mod credential;
 mod logging;
 mod model_catalog;
@@ -35,7 +36,16 @@ use voff_storage::{Repository, SqliteRepository};
 use voff_tools::ScopedWorkspace;
 
 fn main() -> Result<()> {
-    tokio::runtime::Runtime::new()?.block_on(application(Cli::parse()))
+    let runtime = tokio::runtime::Runtime::new()?;
+    // `voff bench` is its own command; anything else is a workspace.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|first| first == "bench")
+    {
+        let cli = bench::BenchCli::parse_from(std::env::args_os().skip(1));
+        return runtime.block_on(bench::main(cli));
+    }
+    runtime.block_on(application(Cli::parse()))
 }
 
 #[derive(Debug, Parser)]

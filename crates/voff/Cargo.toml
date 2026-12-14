@@ -38,6 +38,8 @@ unicode-width = "0.2.2"
 tokio-util.workspace = true
 tui-piechart = "1.1.0"
 voff-prompts = { version = "0.1.1", path = "../voff-prompts" }
+async-trait.workspace = true
+tempfile = "3"
 [lints]
 workspace = true
 [dev-dependencies]
