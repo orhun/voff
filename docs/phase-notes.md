@@ -71,7 +71,7 @@ characters.
 
 ## Carried from Phase 2 to Phase 3
 
-### 1. Item checks are recorded but not run
+### 1. Item checks are recorded but not run — closed in Phase 3
 
 Plan items may carry checks. They are validated against the allow-list and
 stored on the item, but only milestone gate checks run. A repair item
@@ -81,7 +81,12 @@ longer advertises item checks, because nothing runs them.
 - **Phase 3:** run an item's checks before its completion is accepted, and
   advertise them again.
 
-### 2. EXP-6 is at the edge of its character budget
+**Closed (4d2de1f):** an item's checks run in its own worktree (or the
+shared tree) when it completes, and a failure goes back to the worker as a
+tool result; checks that are also gates of its milestone are left to the
+gate. Plan items advertise `checks` again. Proven by `tests/item_checks.rs`.
+
+### 2. EXP-6 is at the edge of its character budget — closed in Phase 3
 
 EXP-6 uses 4 model calls and 33,165 input characters. The Phase 2 limit is
 33,167, 10% over Phase 1's 30,152. The root's acceptance turn is a fifth of
@@ -93,7 +98,14 @@ or tool schemas breaks the limit.
   prompt cache, or give a turn only the tools it can use without breaking
   the shared prefix.
 
-### 3. The planner has no turn inside a milestone
+**Closed (18d183b):** Phase 3 set a new target: at most 5 calls and at most
+15% over Phase 2. EXP-6 uses 4 calls and 37,816 characters (+14.0%, limit
+38,139). The growth comes from the `message.send` tool and its fields. A
+single delegation no longer carries the plan-item fields it never used
+(b42e9f7). No text was cut. The new reference point is
+`bench/phase3-result.json`.
+
+### 3. The planner has no turn inside a milestone — closed in Phase 3
 
 The supervisor gives the Lead a turn at milestone boundaries: after a gate
 passes, or in recovery. `plan.amend` changes the current milestone, but in
@@ -104,7 +116,11 @@ of amendments give it one by hand.
   example when an item is blocked or a gate fails, so amendments can follow
   what is learned.
 
-### 4. Withdrawn criteria are matched by text
+**Closed (1f8267c):** a message to a Planner (other than a status report)
+gives it a turn inside the milestone. The amendment and gate-protection
+tests are now driven by an item's question rather than by hand.
+
+### 4. Withdrawn criteria are matched by text — closed in Phase 3
 
 A withdrawn item's criteria count as met only when a completed item of the
 root carries the same criterion text. A reworded criterion does not count,
@@ -113,7 +129,11 @@ and the root stays refused until the Lead copies the text.
 - **Phase 3:** map the root's criteria to the items that meet them in the
   plan itself, if the schema cost can be paid (see 2).
 
-### 5. Sibling patches void verification in the shared working tree
+**Closed (b42e9f7):** criteria are tracked by id (`c0`, `c1`, …). Items
+name the root criteria they deliver (`covers`). Withdrawal and root
+acceptance work by id. Old `ItemWithdrawn` events still read back.
+
+### 5. Sibling patches void verification in the shared working tree — closed in Phase 3
 
 Without worktrees, any patch in the session voids every earlier
 verification, a parallel sibling's patch included, so items check again.
@@ -122,8 +142,70 @@ In worktree mode each item has its own tree, so this does not happen.
 - **Phase 3:** consider worktrees as the default wherever the workspace is
   a git repository.
 
-### 6. A changed event shape
+**Closed (43888a0):** worktree mode is the default in a git repository.
+There, only patches in the same tree void a verification. The shared tree
+is the fallback outside git.
+
+### 6. A changed event shape — closed in Phase 3
 
 `ItemWithdrawn` now carries a reason; it had no fields before. Events
 written by earlier, unreleased Phase 2 builds do not read back. The
 `phase-1-done` fixture is not affected, because it has no such events.
+
+**Closed (b42e9f7):** the old shape (`"ItemWithdrawn"` with no fields)
+reads back with the reason "no reason was recorded", from memory and from
+SQLite.
+
+## Carried from Phase 3 to Phase 4
+
+### 1. Language support
+
+Default checks for common languages:
+
+- Go: `go vet` / `go build`
+- Java and Kotlin: Maven / Gradle
+- Dart and Flutter: `dart analyze` / `flutter analyze`
+- C#: `dotnet build`
+- Swift: `swift build`
+- PHP: `php -l`
+- Ruby: `ruby -c`
+- C/C++: CMake
+
+For languages Voff does not recognize, it should suggest build and test
+commands from the project's own files: Makefile, `package.json` scripts,
+CI configuration. The model cannot add commands to the allow-list itself.
+
+### 2. Critical questions are recognized by words
+
+Which questions only a person may answer is decided by phrases in the
+question and in an assumption: deletion, network access, dependency
+changes, secrets, deploys, writes outside the workspace and irreversible
+changes (`policy::person_topic`). A question phrased without those words
+still reaches the Planner. One that only mentions them goes to a person.
+The actions themselves still go through the rule table, so nothing gets
+past a person's approval this way.
+
+- **Phase 4:** let the asker or the Planner name the category in the
+  message, check it against the action the item then proposes, and
+  measure how often the phrases are wrong.
+
+### 3. A rejected assumption has no undo for finished work
+
+The user can reject an assumption only while the plan runs; once the root
+has finished, the rejection is refused. Rejecting one rechecks the asker
+and the items built against the question's contract. It cannot find other
+work that relied on the decision without naming that contract.
+
+- **Phase 4:** decide what rejecting an assumption after acceptance means
+  (a new milestone, or a new task), and whether a decision should name the
+  items it affects.
+
+### 4. The three-milestone measurement uses estimated tokens
+
+The scripted provider reports no usage, so `bench/phase3-result.json`
+counts input characters and estimates tokens at 3.5 characters per token.
+It also leaves out output tokens.
+
+- **Phase 4:** measure with the token counts a real provider reports,
+  output included, when a recorded run is available.
+
