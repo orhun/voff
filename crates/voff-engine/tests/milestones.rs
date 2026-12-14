@@ -334,14 +334,14 @@ async fn an_invalid_amendment_is_rejected_with_its_reason() {
             }),
             "cycle",
         ),
-        // The api item asked the question and carries on, so it is either
-        // still waiting for its next turn (and has a live dependent) or has
-        // started it; both are refused.
+        // The api item asked the question, so it has started: a started
+        // item cannot be cancelled. (A waiting item with live dependents is
+        // refused too; WorkGraph's each_rule_names_its_reason covers that.)
         (
             Arc::new(
                 |c: &Call<'_>| serde_json::json!({"operations":[{"op":"cancel","item":child_id(c, "api"),"reason":"the ui covers it"}]}),
             ),
-            "still has live dependents|has started or finished",
+            "has started or finished",
         ),
     ] {
         let options = Options {

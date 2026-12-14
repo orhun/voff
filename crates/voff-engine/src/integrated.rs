@@ -1529,7 +1529,9 @@ impl<R: Repository + 'static> Engine<R> {
                 {
                     if matches!(
                         descendant.status,
-                        TaskStatus::Running | TaskStatus::WaitingApproval
+                        TaskStatus::Running
+                            | TaskStatus::WaitingApproval
+                            | TaskStatus::WaitingMessage
                     ) {
                         return Err(invalid(format!(
                             "cannot supersede delegated task {} while descendant {} is active",

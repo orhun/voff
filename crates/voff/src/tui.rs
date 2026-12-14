@@ -2076,6 +2076,7 @@ fn has_unsettled_tasks(tasks: &[Task]) -> bool {
                 | TaskStatus::Ready
                 | TaskStatus::Running
                 | TaskStatus::WaitingApproval
+                | TaskStatus::WaitingMessage
         )
     })
 }
@@ -2232,6 +2233,10 @@ fn activity_headline(kind: &CanonicalEventKind) -> Option<&'static str> {
             to: TaskStatus::Blocked | TaskStatus::Failed,
             ..
         } => Some("! Stopped"),
+        CanonicalEventKind::TaskTransition {
+            to: TaskStatus::WaitingMessage,
+            ..
+        } => Some("? Awaiting answer"),
         CanonicalEventKind::TaskCancelled => Some("× Cancelled"),
         CanonicalEventKind::AwaitingHumanDecision { .. } => Some("? Awaiting decision"),
         _ => None,
@@ -2360,6 +2365,19 @@ fn format_event(kind: &CanonicalEventKind) -> String {
             if message.blocking { " (blocking)" } else { "" },
             truncate_text(&sanitize(&message.body), 160)
         ),
+        CanonicalEventKind::MessageEscalated {
+            to_task, reason, ..
+        } => match to_task {
+            Some(task) => format!(
+                "question handed to {}: {}",
+                short_task_id(*task),
+                truncate_text(&sanitize(reason), 160)
+            ),
+            None => format!(
+                "question handed to you: {}",
+                truncate_text(&sanitize(reason), 160)
+            ),
+        },
         CanonicalEventKind::ItemWithdrawn { reason, .. } => {
             format!("removed from the plan: {}", truncate_text(reason, 160))
         }
@@ -3230,6 +3248,7 @@ async fn terminal_loop<R: Repository + 'static>(
                                                     | TaskStatus::Ready
                                                     | TaskStatus::Running
                                                     | TaskStatus::WaitingApproval
+                                                    | TaskStatus::WaitingMessage
                                             ) || model.lead_reviews.contains_key(&task.id)
                                         })
                                         .map(|task| task.id)
@@ -5336,6 +5355,7 @@ fn task_status_visual(status: TaskStatus) -> (&'static str, &'static str, Color)
         TaskStatus::Ready => ("◇", "ready", theme::BLUE),
         TaskStatus::Running => ("▶", "running", theme::AQUA),
         TaskStatus::WaitingApproval => ("◆", "approval", theme::YELLOW),
+        TaskStatus::WaitingMessage => ("?", "awaiting answer", theme::YELLOW),
         TaskStatus::Blocked => ("↻", "blocked", theme::YELLOW),
         TaskStatus::Completed => ("✓", "completed", theme::GREEN),
         TaskStatus::Failed => ("×", "failed", theme::RED),
@@ -7880,6 +7900,26 @@ mod tests {
         assert!(text.starts_with("interface change proposal "), "{text}");
         assert!(text.contains("(blocking): rename the field"), "{text}");
         assert!(!text.contains('\u{1b}'), "{text}");
+    }
+
+    /// Waiting for an answer is said in words, not only by color.
+    #[test]
+    fn a_task_awaiting_an_answer_says_so_in_words() {
+        let (symbol, label, _) = task_status_visual(TaskStatus::WaitingMessage);
+        assert_eq!((symbol, label), ("?", "awaiting answer"));
+        assert_eq!(
+            activity_headline(&CanonicalEventKind::TaskTransition {
+                from: TaskStatus::Running,
+                to: TaskStatus::WaitingMessage,
+            }),
+            Some("? Awaiting answer")
+        );
+        let text = format_event(&CanonicalEventKind::MessageEscalated {
+            message: voff_core::AgentMessageId::new(),
+            to_task: None,
+            reason: "unanswered for 600 seconds".into(),
+        });
+        assert_eq!(text, "question handed to you: unanswered for 600 seconds");
     }
 
     #[test]
