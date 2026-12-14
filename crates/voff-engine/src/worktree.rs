@@ -91,6 +91,28 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(self)
     }
 
+    /// Use worktrees when the workspace is a git repository: the default.
+    /// Elsewhere the shared working tree is the fallback.
+    pub(super) fn worktrees_by_default(mut self, root: &Path) -> Self {
+        if self.worktrees.is_none() && GitWorkspace::open(root).is_some() {
+            self.worktrees = Some(Worktrees::new(root));
+        }
+        self
+    }
+
+    /// The working tree a task's changes land in: its item's worktree,
+    /// its run's integration worktree, or (without worktrees) the one
+    /// shared tree, which has no key.
+    pub(super) async fn tree_key(&self, task: &Task) -> Result<Option<TaskId>, EngineError> {
+        if self.worktrees.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(match self.placement(task).await? {
+            Placement::Item { item, .. } => item,
+            Placement::Integration { run } => run,
+        }))
+    }
+
     /// The first attempt of a task's retry lineage.
     async fn first_attempt(&self, task: &Task) -> Result<Task, EngineError> {
         let mut current = task.clone();
