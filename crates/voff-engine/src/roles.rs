@@ -1,15 +1,20 @@
 //! Role tool sets (Phase 4). A request offers only the tools its role and
 //! item can use this turn. Agents get only the tools in their profile, a
 //! worker never gets the planning tools, plan.amend goes only to a Planner
-//! whose plan has an unfinished milestone, and a Planner whose work is
+//! whose plan has an unfinished milestone, a Planner whose work is
 //! delegated does not patch or answer directly itself (it may still run a
-//! check to verify the delegated work). A call
+//! check to verify the delegated work), and a root without a plan, which
+//! has no one to write to, is not offered message.send. A call
 //! to a tool the turn did not offer is refused, whatever tools the agent
 //! has.
 use super::*;
 
 /// Why a Planner with a plan is not offered workspace tools.
 const PLANNER_WITH_PLAN: &str = "your work is delegated, so you do not patch the workspace or answer directly yourself; amend the plan, plan the next milestone, or complete from the delegated results";
+
+/// Why a root without a plan is not offered message.send.
+const ROOT_WITHOUT_PLAN: &str =
+    "you have no plan yet, so no task can receive a message: delegate first, or decide it yourself";
 
 impl<R: Repository + 'static> Engine<R> {
     /// Tools the agent has that this turn does not offer, with the reason
@@ -25,16 +30,20 @@ impl<R: Repository + 'static> Engine<R> {
             return Ok(withheld);
         }
         let planner = agent.tools.iter().any(|tool| tool == "task.delegate");
-        if planner
-            && self
-                .session_tasks()
-                .await?
-                .iter()
-                .any(|child| child.parent == Some(task.id))
-        {
+        let has_plan = self
+            .session_tasks()
+            .await?
+            .iter()
+            .any(|child| child.parent == Some(task.id));
+        if planner && has_plan {
             for tool in ["file.patch", "task.answer"] {
                 withheld.insert(tool, PLANNER_WITH_PLAN);
             }
+        }
+        // A root without a plan has no Planner and no task to write to:
+        // every message it sent would be refused.
+        if task.parent.is_none() && !has_plan {
+            withheld.insert(messages::MESSAGE_TOOL, ROOT_WITHOUT_PLAN);
         }
         Ok(withheld)
     }
