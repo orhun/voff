@@ -20,7 +20,7 @@ pub use coordination::{
     CHILD_COMPLETED_PREFIX, DEPENDENCY_FAILED_PREFIX, INTERRUPTED_REVIEW_PREFIX,
 };
 pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
-pub use messages::UNTRUSTED_MESSAGE_NOTE;
+pub use messages::{DEFAULT_MESSAGE_TIMEOUT, UNTRUSTED_MESSAGE_NOTE};
 pub use policy::{
     PROJECT_POLICY_PATH, PatchCheck, ProjectPolicy, default_project_policy,
     write_default_project_policy,
@@ -147,6 +147,8 @@ pub struct Engine<R: Repository> {
     max_turns: u32,
     /// Consecutive attempts without new evidence before a task escalates.
     max_stalled_attempts: u32,
+    /// How long a blocking question waits before it is handed on.
+    message_timeout: std::time::Duration,
     /// A fixed context window, in characters, instead of the model's own.
     context_window_override: Option<usize>,
     /// Context windows, in characters, learned from each provider's model
@@ -533,6 +535,7 @@ impl<R: Repository + 'static> Engine<R> {
             max_repairs: budget::DEFAULT_MAX_REPAIRS,
             max_turns: budget::DEFAULT_MAX_TURNS,
             max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
+            message_timeout: messages::DEFAULT_MESSAGE_TIMEOUT,
             context_window_override: None,
             context_windows: std::sync::Mutex::new(HashMap::new()),
             configured_context_limits: HashMap::new(),
@@ -1560,6 +1563,7 @@ impl<R: Repository + 'static> Engine<R> {
         let mut waiting_approval = false;
         let mut inspected_workspace = false;
         let mut messages_sent = false;
+        let mut blocking_question = false;
         let mut response_text = String::new();
         // Slow project checks run before the approval lock, so other tasks'
         // approvals are not held up while they run.
@@ -1863,7 +1867,10 @@ impl<R: Repository + 'static> Engine<R> {
                     }
                     if request.name == messages::MESSAGE_TOOL {
                         match Box::pin(self.send_message(task, &request.arguments_json)).await? {
-                            messages::Sent::Delivered => messages_sent = true,
+                            messages::Sent::Delivered { blocking } => {
+                                messages_sent = true;
+                                blocking_question |= blocking;
+                            }
                             messages::Sent::Refused(note) => {
                                 self.protocol_feedback(id, &[note]).await?;
                                 inspected_workspace = true;
@@ -2281,6 +2288,12 @@ impl<R: Repository + 'static> Engine<R> {
             }
         }
         if !waiting_approval {
+            // A blocking question is not a failure: the task waits for
+            // its answer.
+            if blocking_question {
+                self.transition(id, TaskStatus::WaitingMessage).await?;
+                return Ok(());
+            }
             if inspected_workspace || !notes.is_empty() {
                 self.transition(id, TaskStatus::Ready).await?;
                 return Ok(());
@@ -3062,7 +3075,9 @@ impl<R: Repository + 'static> Engine<R> {
                 task.id == **id
                     && matches!(
                         task.status,
-                        TaskStatus::Running | TaskStatus::WaitingApproval
+                        TaskStatus::Running
+                            | TaskStatus::WaitingApproval
+                            | TaskStatus::WaitingMessage
                     )
             })
         }) {

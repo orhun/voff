@@ -141,6 +141,9 @@ pub enum TaskStatus {
     Ready,
     Running,
     WaitingApproval,
+    /// The task asked a blocking question and waits for its answer. This
+    /// is not a failure: no recovery review is spent on it.
+    WaitingMessage,
     Blocked,
     Completed,
     Failed,
@@ -292,6 +295,14 @@ impl WorkItem {
                     | TaskStatus::Cancelled
                     | TaskStatus::Blocked
                     | TaskStatus::Failed
+            ) | (
+                TaskStatus::Running,
+                // A blocking question was sent.
+                TaskStatus::WaitingMessage
+            ) | (
+                // Answered, cancelled, or its budget was spent.
+                TaskStatus::WaitingMessage,
+                TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Failed
             ) | (
                 TaskStatus::Blocked | TaskStatus::Failed,
                 TaskStatus::Ready | TaskStatus::Cancelled
@@ -515,6 +526,13 @@ pub enum CanonicalEventKind {
     /// never changes anyone's tools, paths or permissions.
     MessageSent {
         message: AgentMessage,
+    },
+    /// An unanswered blocking question was handed one level up: to the
+    /// Planner of its current recipient, or to a person (`to_task` None).
+    MessageEscalated {
+        message: AgentMessageId,
+        to_task: Option<TaskId>,
+        reason: String,
     },
     /// Tool calls of one response that wait behind a pending approval; they
     /// run in order once it is decided, without another model call. An
@@ -797,6 +815,28 @@ mod tests {
                 to: TaskStatus::Running
             })
         );
+    }
+    /// A task asking a blocking question waits, then continues, is
+    /// cancelled, or fails when its budget is spent; it never finishes or
+    /// runs while waiting.
+    #[test]
+    fn waiting_for_a_message_resumes_through_ready() {
+        let mut t = Task::root(AgentId::new(), "x", vec![], TaskLimits::default());
+        t.transition(TaskStatus::Ready).unwrap();
+        t.transition(TaskStatus::Running).unwrap();
+        t.transition(TaskStatus::WaitingMessage).unwrap();
+        for to in [
+            TaskStatus::Running,
+            TaskStatus::Completed,
+            TaskStatus::Blocked,
+        ] {
+            assert!(t.clone().transition(to).is_err(), "{to:?}");
+        }
+        for to in [TaskStatus::Ready, TaskStatus::Cancelled, TaskStatus::Failed] {
+            assert!(t.clone().transition(to).is_ok(), "{to:?}");
+        }
+        assert!(!TaskStatus::WaitingMessage.is_terminal());
+        assert!(!TaskStatus::WaitingMessage.can_retry());
     }
     #[test]
     fn cancelled_cannot_complete() {

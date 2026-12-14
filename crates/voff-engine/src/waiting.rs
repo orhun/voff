@@ -50,7 +50,10 @@ pub(super) fn human_wait_reason(
                 .filter_map(|child| latest_attempt(tasks, child.id))
                 .all(|child| match child.status {
                     TaskStatus::Queued => stopped_prerequisite(child).is_some(),
-                    TaskStatus::Ready | TaskStatus::Running | TaskStatus::WaitingApproval => false,
+                    TaskStatus::Ready
+                    | TaskStatus::Running
+                    | TaskStatus::WaitingApproval
+                    | TaskStatus::WaitingMessage => false,
                     _ => true,
                 });
             children_stopped.then(|| stop_reason(task.id, events))

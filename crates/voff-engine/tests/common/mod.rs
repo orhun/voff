@@ -457,6 +457,8 @@ pub struct Options {
     /// The project's allow-list, written to `.voff/policy.json` before the
     /// engine starts; empty writes no policy file.
     pub allowed_commands: Vec<Vec<String>>,
+    /// How long a blocking question waits; None keeps the default.
+    pub message_timeout: Option<Duration>,
 }
 
 impl Default for Options {
@@ -471,6 +473,7 @@ impl Default for Options {
             worktrees: false,
             context_limits: HashMap::new(),
             allowed_commands: Vec::new(),
+            message_timeout: None,
         }
     }
 }
@@ -508,6 +511,9 @@ pub fn engine<R: Repository + 'static>(
     }
     if let Some(turns) = options.max_turns {
         engine = engine.with_max_turns(turns);
+    }
+    if let Some(timeout) = options.message_timeout {
+        engine = engine.with_message_timeout(timeout);
     }
     let engine = engine
         .with_context_limits(options.context_limits.clone())

@@ -16,6 +16,7 @@ use std::{
 };
 use voff_core::*;
 use voff_engine::UNTRUSTED_MESSAGE_NOTE;
+use voff_provider::ProviderEvent;
 use voff_storage::Repository;
 
 /// Every work request each agent was shown, in order.
@@ -66,6 +67,13 @@ async fn feedback(f: &Fixture, task: TaskId) -> String {
         .map(|a| a.preview)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn prose(text: &str) -> Response {
+    Ok(vec![
+        ProviderEvent::TextDelta(text.into()),
+        ProviderEvent::Completed,
+    ])
 }
 
 const QUESTION: &str = "Which file does the ui read the value from?";
@@ -306,6 +314,235 @@ async fn a_status_report_waits_for_the_planners_next_turn() {
     // Plan and acceptance only; the acceptance turn reads the report.
     assert_eq!(f.team.calls("Lead", &Kind::Work).await, 2);
     assert!(seen_by(&seen, "Lead")[1].contains("ui half done"));
+}
+
+const ANSWER: &str = "Write value=1 without a newline.";
+
+/// A3: a blocking question holds its sender in WaitingMessage, not in
+/// recovery; the answer lets it continue where it was. Heartbeat only.
+#[tokio::test]
+async fn a_blocking_question_waits_for_its_answer_without_a_recovery_review() {
+    let seen = Seen::default();
+    let record = seen.clone();
+    let f = fixture(Options::default(), move |c| {
+        remember(&record, c);
+        match (&c.kind, c.agent) {
+            (Kind::Work, "Api") if c.nth == 0 => Some(calls(&[
+                (
+                    "message.send",
+                    serde_json::json!({"kind": "question", "body": "Newline or not?", "blocking": true}),
+                ),
+                // Held: a blocking question runs alone.
+                ("file.patch", serde_json::json!({"path": "api/early.txt", "replacement": "x"})),
+            ])),
+            (Kind::Work, "Lead") if c.nth > 0 => {
+                unanswered(c).map(|id| calls(&[answer(&id, ANSWER)]))
+            }
+            _ => None,
+        }
+    })
+    .await;
+    let root = f.start("Build the app").await;
+    f.settle().await;
+    assert_eq!(
+        f.status(root.id).await,
+        TaskStatus::Completed,
+        "{}",
+        f.dump().await
+    );
+    let api = f.child(root.id, "api").await;
+    let events = f.events().await;
+    let api_statuses = events
+        .iter()
+        .filter(|e| e.task_id == Some(api.id))
+        .filter_map(|e| match e.kind {
+            CanonicalEventKind::TaskTransition { from, to } => Some((from, to)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(api_statuses.contains(&(TaskStatus::Running, TaskStatus::WaitingMessage)));
+    assert!(api_statuses.contains(&(TaskStatus::WaitingMessage, TaskStatus::Ready)));
+    // No recovery was asked for or reviewed.
+    assert_eq!(f.team.calls("Lead", &Kind::RecoveryReview).await, 0);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.kind, CanonicalEventKind::WorkRecoveryRequested { .. }))
+    );
+    // The held patch did not run; the answer reached the asker's session.
+    assert!(!f.dir.path().join("api/early.txt").exists());
+    assert!(
+        feedback(&f, api.id)
+            .await
+            .contains("you asked a blocking question")
+    );
+    let after = seen_by(&seen, "Api");
+    assert!(after[1].contains(ANSWER), "{}", after[1]);
+}
+
+/// A3: a blocking question survives a restart. The first process dies
+/// once the api item waits for its answer; a fresh engine over the same
+/// SQLite database gives the Planner its turn and finishes the work, with
+/// the heartbeat only.
+#[tokio::test]
+async fn a_blocking_question_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("voff.sqlite");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let options = Options::default();
+    let agents = agents(&options);
+    let session = SessionId::new();
+    // Decided from what each session shows, since call counts start over
+    // in the second process.
+    let script = |c: &Call<'_>| match (&c.kind, c.agent) {
+        (Kind::Work, "Api") if !c.transcript.contains("Sent message") => {
+            Some(send(serde_json::json!({
+                "kind": "question",
+                "body": "Newline or not?",
+                "blocking": true
+            })))
+        }
+        (Kind::Work, "Lead") => unanswered(c).map(|id| calls(&[answer(&id, ANSWER)])),
+        _ => None,
+    };
+
+    // First process: the plan is dispatched and the api item asks; then
+    // the process ends.
+    let (root, api) = {
+        let repo = Arc::new(voff_storage::SqliteRepository::open(&db).await.unwrap());
+        for agent in &agents {
+            repo.save_agent(agent.clone()).await.unwrap();
+        }
+        let team = Arc::new(Team::new(repo.clone(), script));
+        let engine = engine(repo.clone(), team, session, &agents, &workspace, &options);
+        let root = engine
+            .create_task(agents[0].id, "Build the app", vec!["The app works".into()])
+            .await
+            .unwrap();
+        engine.mark_ready(root.id).await.unwrap();
+        engine.run_task(root.id).await.unwrap();
+        engine.coordinate_pending().await.unwrap();
+        engine.refresh_ready(3).await.unwrap();
+        let api = repo
+            .tasks()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.parent == Some(root.id) && objective(t) == "api")
+            .unwrap();
+        engine.run_task(api.id).await.unwrap();
+        assert_eq!(
+            repo.task(api.id).await.unwrap().unwrap().status,
+            TaskStatus::WaitingMessage
+        );
+        (root, api)
+    };
+
+    // Second process: same database, fresh engine, heartbeat only.
+    let repo = Arc::new(voff_storage::SqliteRepository::open(&db).await.unwrap());
+    let team = Arc::new(Team::new(repo.clone(), script));
+    let engine = engine(
+        repo.clone(),
+        team.clone(),
+        session,
+        &agents,
+        &workspace,
+        &options,
+    );
+    for _ in 0..30 {
+        if !engine.heartbeat_tick(3).await.unwrap() {
+            break;
+        }
+    }
+    assert_eq!(
+        repo.task(root.id).await.unwrap().unwrap().status,
+        TaskStatus::Completed,
+        "{}",
+        dump(repo.as_ref(), session).await
+    );
+    let answers = repo
+        .events(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            CanonicalEventKind::MessageSent { message } if message.to_task == api.id => {
+                Some(message.body)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(answers, [ANSWER]);
+    assert_eq!(team.calls("Lead", &Kind::RecoveryReview).await, 0);
+}
+
+/// A3: unanswered past the timeout, a blocking question is handed to the
+/// Planner, then to a person; the asker keeps waiting, announced once.
+#[tokio::test]
+async fn an_unanswered_question_is_handed_up_then_awaits_a_person() {
+    let f = fixture(
+        Options {
+            message_timeout: Some(Duration::ZERO),
+            ..Options::default()
+        },
+        |c| match (&c.kind, c.agent) {
+            (Kind::Work, "Api") if c.nth == 0 => Some(send(serde_json::json!({
+                "kind": "question",
+                "body": "Which file do you write?",
+                "to": sibling(c, "ui"),
+                "blocking": true
+            }))),
+            // The Planner reads it and does not answer.
+            (Kind::Work, "Lead") if c.nth > 0 && unanswered(c).is_some() => {
+                Some(prose("I cannot decide this."))
+            }
+            _ => None,
+        },
+    )
+    .await;
+    let root = f.start("Build the app").await;
+    f.settle().await;
+    f.settle().await;
+
+    let api = f.child(root.id, "api").await;
+    let ui = f.child(root.id, "ui").await;
+    assert_eq!(
+        f.status(api.id).await,
+        TaskStatus::WaitingMessage,
+        "{}",
+        f.dump().await
+    );
+    assert_eq!(f.status(ui.id).await, TaskStatus::Completed);
+    let events = f.events().await;
+    let handed = events
+        .iter()
+        .filter(|e| e.task_id == Some(api.id))
+        .filter_map(|e| match &e.kind {
+            CanonicalEventKind::MessageEscalated { to_task, .. } => Some(*to_task),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(handed, [Some(root.id), None], "{}", f.dump().await);
+    // The Planner was given the question.
+    assert_eq!(f.team.calls("Lead", &Kind::Work).await, 2);
+    let waits = events
+        .iter()
+        .filter(|e| e.task_id == Some(api.id))
+        .filter_map(|e| match &e.kind {
+            CanonicalEventKind::AwaitingHumanDecision { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    assert!(
+        waits[0].contains("blocking question unanswered"),
+        "{}",
+        waits[0]
+    );
+    assert!(waits[0].contains("Which file do you write?"));
+    assert_eq!(f.team.calls("Lead", &Kind::RecoveryReview).await, 0);
+    assert_ne!(f.status(root.id).await, TaskStatus::Completed);
 }
 
 /// A1: a message sent while its recipient's turn is in flight is read at
