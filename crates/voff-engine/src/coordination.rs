@@ -714,6 +714,12 @@ impl<R: Repository + 'static> Engine<R> {
             {
                 continue;
             }
+            // Handed to its Planner to re-plan: no repair, no review; a
+            // person decides if the plan does not change.
+            if ladder::awaiting_replan(&events, task.id) {
+                Box::pin(self.settle_replan(task)).await?;
+                continue;
+            }
             // A blocked task whose turns are spent can never run again: it
             // fails and escalates like one that hits the cap when it starts.
             if task.status == TaskStatus::Blocked
@@ -1060,7 +1066,7 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(())
     }
 
-    async fn schedule_repair(
+    pub(super) async fn schedule_repair(
         &self,
         task: &Task,
         guidance: &str,

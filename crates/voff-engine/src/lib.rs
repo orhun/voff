@@ -5,6 +5,7 @@ mod budget;
 mod contracts;
 mod coordination;
 mod integrated;
+mod ladder;
 mod ledger;
 mod loops;
 mod messages;
@@ -1249,7 +1250,9 @@ impl<R: Repository + 'static> Engine<R> {
         } else {
             routing::CallPurpose::Implementation
         };
-        let (routed_provider, routed_model) = self.call_route(purpose, &agent, false);
+        // An item escalated to the stronger model keeps it.
+        let stronger = ladder::on_stronger_model(&self.session_log().await?, id);
+        let (routed_provider, routed_model) = self.call_route(purpose, &agent, stronger);
         let provider_route = &routed_provider;
         let provider = Arc::clone(
             self.providers

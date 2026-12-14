@@ -71,8 +71,9 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(())
     }
 
-    /// Fail and escalate the task if its repairs are spent; true if so. Called
-    /// before any review is spent on a repair that could not be scheduled.
+    /// Climb the escalation ladder if the repairs of the task's current step
+    /// (`events` start at that step) are spent; true if so. Called before any
+    /// review is spent on a repair that could not be scheduled.
     pub(super) async fn exhaust_spent_repairs(
         &self,
         task: &Task,
@@ -82,13 +83,14 @@ impl<R: Repository + 'static> Engine<R> {
         if used < self.max_repairs {
             return Ok(false);
         }
-        self.fail_and_escalate(
-            task.id,
+        // The next escalation step, or a person once they are spent.
+        Box::pin(self.climb_ladder(
+            task,
             format!(
                 "{REPAIR_BUDGET_PREFIX}: {used} of {} automatic repairs used; the task failed and is escalated to the reporting lead",
                 self.max_repairs
             ),
-        )
+        ))
         .await?;
         Ok(true)
     }
