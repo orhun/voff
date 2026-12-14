@@ -127,12 +127,98 @@ fn completion_context_task_ids(task: &Task, tasks: &[Task]) -> HashSet<TaskId> {
     ids
 }
 
-pub(super) fn completion_proposal_digest(json: &str) -> String {
+fn is_evidence_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "file_read" | "search_result" | "test_report" | "task_checkpoint"
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+pub(super) enum CompletionIssue {
+    InvalidArguments = 1,
+    UnverifiedTask = 2,
+    EmptySummary = 3,
+    InvalidChildId = 4,
+    DuplicateChild = 5,
+    UnfinishedChildren = 6,
+    ActiveChild = 7,
+    ActiveDescendant = 8,
+    InvalidCriterion = 9,
+    DuplicateCriterion = 10,
+    MissingArtifactIds = 11,
+    EmptyExplanation = 12,
+    InvalidArtifactId = 13,
+    UnknownArtifact = 14,
+    OutOfScopeArtifact = 15,
+    MissingCriteria = 16,
+    VerificationRequired = 17,
+}
+
+impl CompletionIssue {
+    fn reject(self, message: impl Into<String>) -> CompletionError {
+        CompletionError::Rejected(self, invalid(message))
+    }
+}
+
+#[derive(Debug, Error)]
+pub(super) enum CompletionError {
+    #[error("{1}")]
+    Rejected(CompletionIssue, EngineError),
+    #[error(transparent)]
+    Repository(#[from] RepositoryError),
+}
+
+impl From<CompletionError> for EngineError {
+    fn from(error: CompletionError) -> Self {
+        match error {
+            CompletionError::Rejected(_, error) => error,
+            CompletionError::Repository(error) => error.into(),
+        }
+    }
+}
+
+pub(super) fn completion_proposal_digest(
+    json: &str,
+    issue: CompletionIssue,
+    task_id: TaskId,
+    artifacts: &[Artifact],
+) -> String {
+    fn normalize_text(field: Option<&mut serde_json::Value>) {
+        if let Some(serde_json::Value::String(text)) = field {
+            *text = if text.trim().is_empty() {
+                String::new()
+            } else {
+                "_".into()
+            };
+        }
+    }
+
     let normalized = serde_json::from_str::<serde_json::Value>(json)
-        .and_then(|value| serde_json::to_string(&value))
+        .and_then(|mut value| {
+            normalize_text(value.get_mut("summary"));
+            if let Some(serde_json::Value::Array(entries)) = value.get_mut("evidence") {
+                for entry in entries {
+                    normalize_text(entry.get_mut("explanation"));
+                }
+            }
+            serde_json::to_string(&value)
+        })
         .unwrap_or_else(|_| json.trim().to_owned());
-    let digest = Sha256::digest(normalized.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut evidence = artifacts
+        .iter()
+        .filter(|artifact| artifact.producer == task_id && is_evidence_kind(&artifact.kind))
+        .map(|artifact| artifact.id.to_string())
+        .collect::<Vec<_>>();
+    evidence.sort_unstable();
+    let mut digest = Sha256::new();
+    digest.update([issue as u8]);
+    for part in std::iter::once(normalized).chain(evidence) {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part);
+    }
+    format!("{:x}", digest.finalize())
 }
 
 pub(super) fn verification_kind(task: &Task) -> Option<VerificationKind> {
@@ -438,6 +524,16 @@ mod tests {
 
     fn completion(id: ArtifactId) -> String {
         serde_json::json!({"summary":"done","evidence":[{"criterion":0,"artifact_ids":[id.to_string()],"explanation":"actual check"}]}).to_string()
+    }
+
+    #[tokio::test]
+    async fn malformed_completion_text_cannot_absorb_an_artifact_id() {
+        let (_, _, task, artifact) = fixture().await;
+        let digest = |text: &str, artifacts: &[Artifact]| {
+            completion_proposal_digest(text, CompletionIssue::InvalidArguments, task.id, artifacts)
+        };
+        let joined = format!("invalid{}", artifact.id);
+        assert_ne!(digest(&joined, &[]), digest("invalid", &[artifact]));
     }
 
     #[tokio::test]
@@ -1178,16 +1274,7 @@ impl<R: Repository + 'static> Engine<R> {
         artifact_records.sort_by_key(|artifact| artifact_times.get(&artifact.id).copied());
         let mut latest = HashMap::new();
         for artifact in &artifact_records {
-            if context_task_ids.contains(&artifact.producer)
-                && matches!(
-                    artifact.kind.as_str(),
-                    "file_read"
-                        | "search_result"
-                        | "test_report"
-                        | "workflow_feedback"
-                        | "task_checkpoint"
-                )
-            {
+            if is_evidence_kind(&artifact.kind) || artifact.kind == "workflow_feedback" {
                 latest.insert(artifact_context_key(artifact), artifact.id);
             }
         }
@@ -1204,16 +1291,8 @@ impl<R: Repository + 'static> Engine<R> {
                     .iter()
                     .find(|candidate| candidate.id == artifact.producer)
                     .map_or(task.attempt, |candidate| candidate.attempt);
-                let show_preview = context_task_ids.contains(&artifact.producer)
-                    && latest.get(&artifact_context_key(artifact)) == Some(&artifact.id)
-                    && matches!(
-                        artifact.kind.as_str(),
-                        "file_read"
-                            | "search_result"
-                            | "test_report"
-                            | "workflow_feedback"
-                            | "task_checkpoint"
-                    );
+                let show_preview =
+                    latest.get(&artifact_context_key(artifact)) == Some(&artifact.id);
                 let preview = if !show_preview {
                     String::new()
                 } else if artifact.kind == "test_report" {
@@ -1391,22 +1470,31 @@ impl<R: Repository + 'static> Engine<R> {
         &self,
         task: &Task,
         json: &str,
-    ) -> Result<(String, Vec<ArtifactId>), EngineError> {
+    ) -> Result<(String, Vec<ArtifactId>), CompletionError> {
         if task.work.is_none() {
-            return Err(invalid("task.complete requires verified work"));
+            return Err(
+                CompletionIssue::UnverifiedTask.reject("task.complete requires verified work")
+            );
         }
-        let completion: Completion = serde_json::from_str(json)?;
+        let completion: Completion = serde_json::from_str(json).map_err(|error| {
+            CompletionError::Rejected(
+                CompletionIssue::InvalidArguments,
+                EngineError::InvalidToolArguments(error),
+            )
+        })?;
         if completion.summary.trim().is_empty() {
-            return Err(invalid("completion summary cannot be empty"));
+            return Err(CompletionIssue::EmptySummary.reject("completion summary cannot be empty"));
         }
         let tasks = self.repo.tasks().await?;
         let mut requested_superseded = HashSet::new();
         for child in &completion.superseded_children {
-            let id = child
-                .parse::<TaskId>()
-                .map_err(|_| invalid("superseded_children must contain exact task IDs"))?;
+            let id = child.parse::<TaskId>().map_err(|_| {
+                CompletionIssue::InvalidChildId
+                    .reject("superseded_children must contain exact task IDs")
+            })?;
             if !requested_superseded.insert(id) {
-                return Err(invalid("superseded_children contains a duplicate task ID"));
+                return Err(CompletionIssue::DuplicateChild
+                    .reject("superseded_children contains a duplicate task ID"));
             }
         }
         let direct_children = tasks
@@ -1423,14 +1511,14 @@ impl<R: Repository + 'static> Engine<R> {
             .map(|child| child.id)
             .collect::<HashSet<_>>();
         if requested_superseded != required_superseded {
-            return Err(invalid(format!(
+            return Err(CompletionIssue::UnfinishedChildren.reject(format!(
                 "delegated tasks remain unfinished; complete them or list every unfinished direct child ID in superseded_children ({} required)",
                 required_superseded.len()
             )));
         }
         for child in &incomplete_children {
             if !matches!(child.status, TaskStatus::Blocked | TaskStatus::Failed) {
-                return Err(invalid(format!(
+                return Err(CompletionIssue::ActiveChild.reject(format!(
                     "cannot supersede active delegated task {} in {:?} state; let it finish or recover it first",
                     child.id, child.status
                 )));
@@ -1445,7 +1533,7 @@ impl<R: Repository + 'static> Engine<R> {
                         descendant.status,
                         TaskStatus::Running | TaskStatus::WaitingApproval
                     ) {
-                        return Err(invalid(format!(
+                        return Err(CompletionIssue::ActiveDescendant.reject(format!(
                             "cannot supersede delegated task {} while descendant {} is active",
                             child.id, descendant.id
                         )));
@@ -1465,26 +1553,26 @@ impl<R: Repository + 'static> Engine<R> {
         let mut evidence = Vec::new();
         for item in completion.evidence {
             if item.criterion >= task.acceptance_criteria.len() {
-                return Err(invalid(format!(
+                return Err(CompletionIssue::InvalidCriterion.reject(format!(
                     "evidence entry uses criterion index {}, but valid indices are 0 through {}",
                     item.criterion,
                     task.acceptance_criteria.len().saturating_sub(1)
                 )));
             }
             if !criteria.insert(item.criterion) {
-                return Err(invalid(format!(
+                return Err(CompletionIssue::DuplicateCriterion.reject(format!(
                     "criterion {} has more than one evidence entry; provide exactly one entry per criterion",
                     item.criterion
                 )));
             }
             if item.artifact_ids.is_empty() {
-                return Err(invalid(format!(
+                return Err(CompletionIssue::MissingArtifactIds.reject(format!(
                     "criterion {} has no artifact IDs; cite at least one ID from the Artifact index",
                     item.criterion
                 )));
             }
             if item.explanation.trim().is_empty() {
-                return Err(invalid(format!(
+                return Err(CompletionIssue::EmptyExplanation.reject(format!(
                     "criterion {} has an empty explanation; briefly explain how its cited artifacts support it",
                     item.criterion
                 )));
@@ -1494,7 +1582,7 @@ impl<R: Repository + 'static> Engine<R> {
                 .iter()
                 .map(|id| {
                     id.parse::<ArtifactId>().map_err(|_| {
-                        invalid(format!(
+                        CompletionIssue::InvalidArtifactId.reject(format!(
                             "criterion {} cites an invalid artifact ID {id:?}; use the exact art_ prefixed ID shown in the Artifact index",
                             item.criterion
                         ))
@@ -1506,7 +1594,7 @@ impl<R: Repository + 'static> Engine<R> {
                     .iter()
                     .find(|artifact| artifact.id == *artifact_id)
                 else {
-                    return Err(invalid(format!(
+                    return Err(CompletionIssue::UnknownArtifact.reject(format!(
                         "criterion {} cites unknown artifact ID {raw_id:?}; copy an exact ID from the Artifact index",
                         item.criterion
                     )));
@@ -1521,7 +1609,7 @@ impl<R: Repository + 'static> Engine<R> {
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
-                    return Err(invalid(format!(
+                    return Err(CompletionIssue::OutOfScopeArtifact.reject(format!(
                         "criterion {} cites artifact {raw_id}, which is outside this task's evidence context. Cite an artifact from this task, its retry attempts, or the supplied ancestor context. Available IDs: {}",
                         item.criterion,
                         if available.is_empty() {
@@ -1539,7 +1627,7 @@ impl<R: Repository + 'static> Engine<R> {
             .map(|criterion| format!("{criterion} ({})", task.acceptance_criteria[criterion]))
             .collect::<Vec<_>>();
         if !missing_criteria.is_empty() {
-            return Err(invalid(format!(
+            return Err(CompletionIssue::MissingCriteria.reject(format!(
                 "missing evidence entries for criterion(s): {}. Provide exactly one entry for each criterion index 0 through {}",
                 missing_criteria.join(", "),
                 task.acceptance_criteria.len().saturating_sub(1)
@@ -1584,7 +1672,7 @@ impl<R: Repository + 'static> Engine<R> {
             }
         }
         if required_verification.is_some() && !verification {
-            return Err(invalid(
+            return Err(CompletionIssue::VerificationRequired.reject(
                 "completion requires successful verification appropriate to the request after the latest workspace patch",
             ));
         }
