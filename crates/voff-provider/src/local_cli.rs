@@ -321,7 +321,7 @@ impl LocalCliProvider {
         let envelope: Value = serde_json::from_slice(&envelope).map_err(|error| {
             invalid_cli_response(&format!("Claude CLI returned invalid JSON: {error}"))
         })?;
-        let usage = claude_usage(&envelope["usage"]);
+        let usage = claude_usage(&envelope);
         let output = serde_json::to_vec(
             envelope
                 .get("structured_output")
@@ -332,7 +332,14 @@ impl LocalCliProvider {
     }
 }
 
-fn claude_usage(usage: &Value) -> Option<Usage> {
+/// Usage of one Claude CLI result. Cache writes and reads are input; the
+/// reads are also reported apart, since they are billed at a lower price.
+/// The model is the one the CLI reports having used.
+fn claude_usage(envelope: &Value) -> Option<Usage> {
+    let usage = &envelope["usage"];
+    let cache_read = usage["cache_read_input_tokens"]
+        .as_u64()
+        .unwrap_or_default();
     let input_tokens = usage["input_tokens"]
         .as_u64()
         .unwrap_or_default()
@@ -341,16 +348,21 @@ fn claude_usage(usage: &Value) -> Option<Usage> {
                 .as_u64()
                 .unwrap_or_default(),
         )
-        .saturating_add(
-            usage["cache_read_input_tokens"]
-                .as_u64()
-                .unwrap_or_default(),
-        );
+        .saturating_add(cache_read);
     let output_tokens = usage["output_tokens"].as_u64().unwrap_or_default();
+    let model = envelope["modelUsage"]
+        .as_object()
+        .and_then(|models| {
+            models
+                .iter()
+                .max_by_key(|(_, used)| used["outputTokens"].as_u64().unwrap_or_default())
+        })
+        .map(|(name, _)| name.clone());
     (input_tokens > 0 || output_tokens > 0).then_some(Usage {
         input_tokens,
+        cached_input_tokens: cache_read,
         output_tokens,
-        ..Usage::default()
+        model,
     })
 }
 
@@ -1027,5 +1039,22 @@ printf '%s\n' '{"type":"stream_event","event":{"delta":{"type":"text_delta","tex
                 ProviderErrorKind::Cancelled,
             );
         }
+    }
+
+    #[test]
+    fn claude_usage_reports_cache_reads_and_the_model_apart() {
+        let envelope = serde_json::json!({
+            "usage": {"input_tokens": 6, "cache_creation_input_tokens": 2,
+                      "cache_read_input_tokens": 3, "output_tokens": 4},
+            "modelUsage": {"claude-haiku-x": {"outputTokens": 1},
+                           "claude-main-x": {"outputTokens": 3}}
+        });
+        let usage = claude_usage(&envelope).unwrap();
+        assert_eq!(usage.input_tokens, 11);
+        assert_eq!(usage.cached_input_tokens, 3);
+        assert_eq!(usage.output_tokens, 4);
+        assert_eq!(usage.model.as_deref(), Some("claude-main-x"));
+        let bare = claude_usage(&serde_json::json!({"usage": {"input_tokens": 5}})).unwrap();
+        assert_eq!((bare.cached_input_tokens, bare.model), (0, None));
     }
 }
