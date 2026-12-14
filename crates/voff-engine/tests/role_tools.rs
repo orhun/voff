@@ -1,8 +1,9 @@
 //! Phase 4 (A2): each request offers only the tools its role and item can
 //! use. A worker never gets the planning tools, a reviewer gets only its
 //! verdict, and a Planner whose work is delegated is not offered
-//! file.patch or task.answer. Calling a tool the turn did not offer is
-//! refused and runs nothing.
+//! file.patch or task.answer. A root without a plan is not offered
+//! message.send: it has no one to write to. Calling a tool the turn did
+//! not offer is refused and runs nothing.
 mod common;
 use common::capture::text;
 use common::work::*;
@@ -50,6 +51,10 @@ async fn each_role_is_offered_only_its_tools() {
     for tool in ["task.delegate", "file.patch", "process.test", "task.answer"] {
         assert!(has(lead[0], tool), "{tool}: {:?}", names(lead[0]));
     }
+    // Without a plan it has no one to write to: no message.send until it
+    // has delegated.
+    assert!(!has(lead[0], "message.send"), "{:?}", names(lead[0]));
+    assert!(has(lead[1], "message.send"), "{:?}", names(lead[1]));
     // Once its work is delegated it plans, verifies and completes: no
     // patching and no direct answer.
     assert!(!has(lead[1], "file.patch"), "{:?}", names(lead[1]));
@@ -174,5 +179,41 @@ async fn a_worker_cannot_amend_the_plan() {
     assert_ne!(
         f.status(f.child(root.id, "ui").await.id).await,
         TaskStatus::Cancelled
+    );
+}
+
+/// A root without a plan that sends a message anyway is told it has no one
+/// to write to, and nothing is sent.
+#[tokio::test]
+async fn a_root_without_a_plan_is_not_offered_messages() {
+    let run = start(|c| match (&c.kind, c.agent) {
+        (Kind::Work, "Lead") if latest_children(c).is_empty() && c.nth == 0 => Some(calls(&[(
+            "message.send",
+            serde_json::json!({"kind": "status_report", "body": "Starting."}),
+        )])),
+        _ => lead_then_worker(c),
+    })
+    .await;
+    let errors = run.drive().await;
+    assert!(errors.is_empty(), "{errors:?}");
+    run.assert_completed().await;
+    let events = run.repo.events(run.session).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.kind, CanonicalEventKind::MessageSent { .. })),
+        "a message was sent"
+    );
+    let lead = run
+        .capture
+        .work_requests()
+        .await
+        .into_iter()
+        .filter(|r| r.task_id == run.root)
+        .collect::<Vec<_>>();
+    assert!(
+        lead.iter()
+            .any(|r| text(r).contains("Voff did not run message.send: you have no plan yet")),
+        "the Lead was not told"
     );
 }
