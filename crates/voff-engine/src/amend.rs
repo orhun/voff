@@ -217,6 +217,7 @@ impl<R: Repository + 'static> Engine<R> {
             can_delegate: task.depth.saturating_add(1) <= task.limits.max_delegation_depth,
             max_repairs: self.max_repairs,
             max_turns: self.max_turns,
+            max_tokens: self.max_tokens,
             agent_tools,
         });
         graph.open_milestone(milestone.id);

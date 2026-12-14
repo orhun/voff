@@ -170,6 +170,8 @@ pub struct AppModel {
     assumptions: HashMap<voff_core::TaskId, voff_core::AgentMessageId>,
     /// The composer's next message answers or rejects, if set.
     person_reply: Option<(voff_core::TaskId, PersonReply)>,
+    /// The token ledger: one entry per model call, in order.
+    token_entries: Vec<voff_core::TokenEntry>,
     application_notice: Option<String>,
     pub session: SessionId,
     pub tasks: Vec<Task>,
@@ -283,6 +285,7 @@ impl AppModel {
             lead_reviews: HashMap::new(),
             human_waits: HashMap::new(),
             person_questions: HashMap::new(),
+            token_entries: Vec::new(),
             assumptions: HashMap::new(),
             person_reply: None,
             application_notice: None,
@@ -1825,6 +1828,9 @@ impl AppModel {
         if let Some(task_id) = task_id {
             self.track_human_wait(task_id, kind);
         }
+        if let CanonicalEventKind::TokensSpent(entry) = kind {
+            self.token_entries.push(entry.clone());
+        }
         let description = format_event(kind);
         let description = reviewer.as_deref().map_or_else(
             || description.clone(),
@@ -2346,6 +2352,13 @@ fn format_event(kind: &CanonicalEventKind) -> String {
             output_tokens,
             ..
         } => format!("usage: {input_tokens} in / {output_tokens} out"),
+        CanonicalEventKind::TokensSpent(entry) => format!(
+            "tokens · {} · {} · {}{}",
+            entry.category.label(),
+            sanitize(&entry.role),
+            token_count_label(entry.tokens),
+            if entry.estimated { " · estimated" } else { "" }
+        ),
         CanonicalEventKind::ProviderCompleted => "provider completed".into(),
         CanonicalEventKind::ProviderFailed(e) => format!("provider failed: {}", sanitize(e)),
         CanonicalEventKind::ProviderWarning(e) if is_routine_provider_progress(e) => sanitize(e),
@@ -4358,6 +4371,9 @@ fn task_detail_lines(app: &AppModel, task: &Task) -> Vec<Line<'static>> {
                 .add_modifier(Modifier::BOLD),
         )));
     }
+    if task.parent.is_none() {
+        lines.extend(token_summary_lines(&app.token_entries, task.id));
+    }
     if let Some(timing) = task_timing_label(task) {
         lines.push(Line::from(Span::styled(
             format!(
@@ -5133,6 +5149,51 @@ fn color_activity_label(
         }
         offset += row.len();
     }
+}
+
+/// Input, cached input and output tokens, in words.
+fn token_count_label(tokens: voff_core::TokenCount) -> String {
+    format!(
+        "{} in ({} cached) · {} out",
+        compact_count(tokens.input),
+        compact_count(tokens.cached_input),
+        compact_count(tokens.output)
+    )
+}
+
+/// The run's tokens, then each milestone's, from the ledger.
+fn token_summary_lines(
+    entries: &[voff_core::TokenEntry],
+    run: voff_core::TaskId,
+) -> Vec<Line<'static>> {
+    let summary = voff_engine::summarize(entries.iter().filter(|entry| entry.run == run));
+    if summary.calls == 0 {
+        return Vec::new();
+    }
+    let estimated = if summary.estimated_calls > 0 {
+        format!(" · {} estimated", summary.estimated_calls)
+    } else {
+        String::new()
+    };
+    let mut lines = vec![Line::from(Span::styled(
+        format!(
+            "  Tokens · run: {} calls · {}{estimated}",
+            summary.calls,
+            token_count_label(summary.total)
+        ),
+        Style::default().fg(theme::MUTED),
+    ))];
+    for (order, tokens) in &summary.milestones {
+        let label = order.map_or_else(
+            || "outside milestones".to_owned(),
+            |order| format!("milestone {order}"),
+        );
+        lines.push(Line::from(Span::styled(
+            format!("    {label}: {}", token_count_label(*tokens)),
+            Style::default().fg(theme::MUTED),
+        )));
+    }
+    lines
 }
 
 fn push_section(lines: &mut Vec<Line<'static>>, title: &str, color: Color) {
@@ -8112,6 +8173,83 @@ mod tests {
     /// `m` turns the composer's next message into the answer instead of a
     /// new task; Esc drops it. `p` does the same for rejecting a Planner's
     /// assumption the task was given.
+    #[test]
+    fn a_runs_tokens_are_shown_in_total_and_per_milestone() {
+        let mut app = AppModel::new(SessionId::new());
+        let root = Task::root(AgentId::new(), "build", vec![], Default::default());
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(root.clone())));
+        let session = app.session;
+        let plain = |lines: Vec<Line<'static>>| {
+            lines
+                .iter()
+                .flat_map(|line| line.spans.iter().map(|span| span.content.to_string()))
+                .collect::<String>()
+        };
+        assert!(!plain(task_detail_lines(&app, &root)).contains("Tokens"));
+        let spend = |order: Option<u16>, input: u64, output: u64, estimated: bool| {
+            EngineEvent::Canonical(CanonicalEvent {
+                id: voff_core::EventId::new(),
+                session_id: session,
+                task_id: Some(root.id),
+                created_at: chrono::Utc::now(),
+                kind: CanonicalEventKind::TokensSpent(voff_core::TokenEntry {
+                    run: root.id,
+                    milestone: order.map(|_| voff_core::MilestoneId::new()),
+                    milestone_order: order,
+                    item: root.id,
+                    role: "Lead".into(),
+                    category: voff_core::TokenCategory::Planning,
+                    model: "m".into(),
+                    tokens: voff_core::TokenCount {
+                        input,
+                        cached_input: input / 2,
+                        output,
+                    },
+                    estimated,
+                }),
+            })
+        };
+        app.apply_event(spend(None, 1_000, 100, false));
+        app.apply_event(spend(Some(1), 20_000, 2_000, false));
+        app.apply_event(spend(Some(1), 4_000, 400, true));
+        // Another run's calls are not this run's.
+        let other = Task::root(AgentId::new(), "other", vec![], Default::default());
+        app.apply_event(EngineEvent::Canonical(CanonicalEvent {
+            id: voff_core::EventId::new(),
+            session_id: session,
+            task_id: Some(other.id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::TokensSpent(voff_core::TokenEntry {
+                run: other.id,
+                milestone: None,
+                milestone_order: None,
+                item: other.id,
+                role: "Lead".into(),
+                category: voff_core::TokenCategory::Planning,
+                model: "m".into(),
+                tokens: voff_core::TokenCount {
+                    input: 999_999,
+                    cached_input: 0,
+                    output: 0,
+                },
+                estimated: false,
+            }),
+        }));
+        let detail = plain(task_detail_lines(&app, &root));
+        assert!(
+            detail.contains("Tokens · run: 3 calls · 25k in (12k cached) · 2.5k out · 1 estimated"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("outside milestones: 1.0k in (500 cached) · 100 out"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("milestone 1: 24k in (12k cached) · 2.4k out"),
+            "{detail}"
+        );
+    }
+
     #[test]
     fn a_person_answers_a_question_and_rejects_an_assumption_from_the_task() {
         let mut app = AppModel::new(SessionId::new());
