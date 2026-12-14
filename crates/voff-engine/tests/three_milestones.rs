@@ -417,25 +417,9 @@ async fn the_three_milestone_project_runs_in_worktrees_up_to_delivery() {
     assert!(run.dir.path().join("api/items.txt").exists());
 }
 
-/// B6: the three-milestone project's input in characters and estimated
-/// tokens, in total and per milestone (and the root's acceptance), by role.
-#[tokio::test]
-async fn the_three_milestone_project_input_is_measured_per_milestone() {
-    let meter = std::sync::OnceLock::<Arc<Meter>>::new();
-    let run = start_with(false, |team, repo| {
-        let created = Arc::new(Meter {
-            team,
-            repo,
-            requests: tokio::sync::Mutex::new(Vec::new()),
-        });
-        let _ = meter.set(created.clone());
-        created
-    })
-    .await;
-    run.settle().await;
-    run.check_milestones().await;
-    let requests = meter.get().unwrap().requests.lock().await;
-
+/// Calls, characters and estimated tokens of each milestone and of the
+/// root's acceptance, by role.
+fn per_phase(requests: &[Metered]) -> std::collections::BTreeMap<String, serde_json::Value> {
     let mut phases = std::collections::BTreeMap::<String, serde_json::Value>::new();
     for phase in ["milestone 1", "milestone 2", "milestone 3", "acceptance"] {
         let of_phase = requests
@@ -457,6 +441,29 @@ async fn the_three_milestone_project_input_is_measured_per_milestone() {
             }),
         );
     }
+    phases
+}
+
+/// B6: the three-milestone project's input in characters and estimated
+/// tokens, in total and per milestone (and the root's acceptance), by role.
+#[tokio::test]
+async fn the_three_milestone_project_input_is_measured_per_milestone() {
+    let meter = std::sync::OnceLock::<Arc<Meter>>::new();
+    let run = start_with(false, |team, repo| {
+        let created = Arc::new(Meter {
+            team,
+            repo,
+            requests: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let _ = meter.set(created.clone());
+        created
+    })
+    .await;
+    run.settle().await;
+    run.check_milestones().await;
+    let requests = meter.get().unwrap().requests.lock().await;
+
+    let phases = per_phase(&requests);
     let unattributed = requests
         .iter()
         .filter(|r| !phases.contains_key(&r.phase))
@@ -494,4 +501,83 @@ async fn the_three_milestone_project_input_is_measured_per_milestone() {
             .sum::<u64>()
     };
     assert!(tokens("milestone 3") > tokens("milestone 2"));
+}
+
+/// Phase 4 (A): the same project spends no more than Phase 3 measured in
+/// bench/phase3-result.json, in model calls and input characters (and so
+/// estimated tokens). The run's token ledger is reported beside it, with
+/// its reconciliation against the provider's usage.
+/// `VOFF_BENCH_PHASE4_OUT` writes it to bench/phase4-result.json.
+#[tokio::test]
+async fn the_three_milestone_project_spends_no_more_than_phase3() {
+    let bench = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench");
+    let phase3: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(bench.join("phase3-result.json")).unwrap())
+            .unwrap();
+    let phase3 = &phase3["three_milestones"];
+    let phase3_chars = phase3["input_chars"].as_u64().unwrap() as usize;
+    let phase3_calls = phase3["model_calls"].as_u64().unwrap() as usize;
+    let phase3_tokens = phase3["input_tokens_estimated"].as_u64().unwrap();
+
+    let meter = std::sync::OnceLock::<Arc<Meter>>::new();
+    let run = start_with(false, |team, repo| {
+        let created = Arc::new(Meter {
+            team,
+            repo,
+            requests: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let _ = meter.set(created.clone());
+        created
+    })
+    .await;
+    run.settle().await;
+    run.check_milestones().await;
+    let requests = meter.get().unwrap().requests.lock().await;
+    let chars = requests.iter().map(|r| r.input_chars).sum::<usize>();
+    let tokens = requests
+        .iter()
+        .map(|r| estimated_tokens(r.input_chars))
+        .sum::<u64>();
+    let ledger = run.engine.token_summary(run.root).await.unwrap();
+    let reconciliation = run.engine.token_reconciliation().await.unwrap();
+    let count = |c: &TokenCount| serde_json::json!({"input": c.input, "cached_input": c.cached_input, "output": c.output});
+    let report = serde_json::json!({
+        "scenario": "three milestones: schema, API, UI with a failed gate repaired",
+        "token_estimate": format!("input characters / {CHARS_PER_TOKEN_ESTIMATE}, rounded up per request"),
+        "model_calls": {"phase3": phase3_calls, "phase4": requests.len()},
+        "input_chars": {"phase3": phase3_chars, "phase4": chars},
+        "input_tokens_estimated": {"phase3": phase3_tokens, "phase4": tokens},
+        "per_milestone": per_phase(&requests),
+        "ledger": {
+            "provider": "scripted, synthetic usage: input = characters / 4",
+            "calls": ledger.calls,
+            "total": count(&ledger.total),
+            "by_milestone": ledger.milestones.iter().map(|(order, c)| serde_json::json!({
+                "milestone": order, "tokens": count(c)
+            })).collect::<Vec<_>>(),
+            "by_category": ledger.categories.iter().map(|(category, c)| serde_json::json!({
+                "category": category.label(), "tokens": count(c)
+            })).collect::<Vec<_>>(),
+            "difference_from_reported_usage_percent": reconciliation.difference_percent(),
+        },
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    if let Ok(path) = std::env::var("VOFF_BENCH_PHASE4_OUT") {
+        write_bench_section(&path, "three_milestones", report);
+    }
+    assert_eq!(
+        ledger.calls,
+        requests.len(),
+        "a call missing from the ledger"
+    );
+    assert!(reconciliation.difference_percent() < 1.0);
+    assert!(requests.len() <= phase3_calls, "{} calls", requests.len());
+    assert!(
+        chars <= phase3_chars,
+        "{chars} input characters against Phase 3's {phase3_chars}"
+    );
+    assert!(
+        tokens <= phase3_tokens,
+        "{tokens} tokens against {phase3_tokens}"
+    );
 }
