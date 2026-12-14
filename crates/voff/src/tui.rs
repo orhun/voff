@@ -2352,6 +2352,16 @@ fn format_event(kind: &CanonicalEventKind) -> String {
             output_tokens,
             ..
         } => format!("usage: {input_tokens} in / {output_tokens} out"),
+        CanonicalEventKind::LadderStep {
+            step,
+            taken,
+            detail,
+        } => format!(
+            "escalation ladder · {} · {} · {}",
+            step.label(),
+            if *taken { "taken" } else { "skipped" },
+            sanitize(detail)
+        ),
         CanonicalEventKind::TokensSpent(entry) => format!(
             "tokens · {} · {} · {}{}",
             entry.category.label(),

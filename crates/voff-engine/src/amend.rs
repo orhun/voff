@@ -221,6 +221,7 @@ impl<R: Repository + 'static> Engine<R> {
             agent_tools,
         });
         graph.open_milestone(milestone.id);
+        let escalations = self.session_log().await?;
         let ids = items.iter().map(|t| t.id).collect::<HashSet<_>>();
         for item in &items {
             graph.insert_item(GraphItem {
@@ -230,7 +231,15 @@ impl<R: Repository + 'static> Engine<R> {
                 capabilities: item.capabilities.clone(),
                 owned_paths: item.owned_paths().to_vec(),
                 budget: item.budget,
-                state: item_state(item.status),
+                // An item handed back for re-planning has stopped: it can
+                // be split or cancelled like one that has not started.
+                state: if ladder::awaiting_replan(&escalations, item.id)
+                    && !item.status.is_terminal()
+                {
+                    ItemState::Waiting
+                } else {
+                    item_state(item.status)
+                },
             });
         }
         for dependency in self.session_dependencies().await? {

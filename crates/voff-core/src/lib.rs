@@ -545,6 +545,15 @@ pub enum CanonicalEventKind {
         to_task: Option<TaskId>,
         reason: String,
     },
+    /// An item that kept failing moved one step up the escalation ladder
+    /// (retry with the same worker, a stronger model, another agent, the
+    /// Planner re-planning it, a person). A step that cannot apply is
+    /// recorded as skipped. Each step is taken at most once, in order.
+    LadderStep {
+        step: EscalationStep,
+        taken: bool,
+        detail: String,
+    },
     /// One model call in the token ledger, attributed to the run, milestone,
     /// item, role and purpose it was spent on. Recorded for every provider
     /// call; the task is the item.
@@ -932,6 +941,40 @@ impl TaskGraph {
     #[must_use]
     pub fn tasks(&self) -> Vec<Task> {
         self.tasks.values().cloned().collect()
+    }
+}
+
+/// A step of the escalation ladder after automatic repairs with the same
+/// worker are spent, in order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EscalationStep {
+    /// The same worker again, on the strong model tier.
+    StrongerModel,
+    /// Another capable agent, in a new session with a short handoff.
+    OtherAgent,
+    /// The Planner splits the item or withdraws it with a reason.
+    Replan,
+    /// A person decides.
+    Person,
+}
+
+impl EscalationStep {
+    pub const LADDER: [Self; 4] = [
+        Self::StrongerModel,
+        Self::OtherAgent,
+        Self::Replan,
+        Self::Person,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StrongerModel => "stronger model",
+            Self::OtherAgent => "another agent",
+            Self::Replan => "Planner re-plans",
+            Self::Person => "a person decides",
+        }
     }
 }
 
