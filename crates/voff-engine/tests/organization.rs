@@ -347,3 +347,114 @@ async fn a_phase3_team_runs_unchanged() {
         assert_eq!(now.allowed_targets, agent.allowed_targets);
     }
 }
+
+/// Phase 4 B4 with B1: an item built by an agent voff created is verified
+/// again after that agent was retired. A user rejects, after the project
+/// completed, the assumption the item relied on. The root reopens with an
+/// assumption correction milestone that runs the item's milestone gate
+/// again, and the recheck gets a working agent by the item's
+/// capabilities, not the retired one.
+#[tokio::test]
+async fn a_recheck_of_a_retired_agents_item_gets_a_new_agent() {
+    let mut plan = auto_plan(&[("schema", "db", &["database"])]);
+    plan["gate_checks"] = serde_json::json!([["test", "-f", "db/schema.sql"]]);
+    let options = Options {
+        allowed_commands: vec![vec!["test".into(), "*".into()]],
+        ..Options::default()
+    };
+    let f = fixture(options, move |c| {
+        let database = c.agent.starts_with("Database developer");
+        match (&c.kind, c.agent) {
+            (Kind::Work, "Lead") if c.nth == 0 => Some(call("task.delegate", plan.clone())),
+            (Kind::Work, "Lead") => unanswered(c).map(|id| {
+                send(serde_json::json!({
+                    "kind": "decision",
+                    "body": "Use integer ids.",
+                    "reply_to": id,
+                    "assumption": true,
+                    "reason": "The contract does not say."
+                }))
+            }),
+            (Kind::Work, _)
+                if database && !objective(c.task).starts_with("Re-verify") && c.nth == 0 =>
+            {
+                Some(send(serde_json::json!({
+                    "kind": "question",
+                    "body": "Are ids integers?",
+                    "blocking": true
+                })))
+            }
+            (Kind::Work, _) if database => Some(
+                match (
+                    own_artifacts(c, "task_checkpoint").is_empty()
+                        && !objective(c.task).starts_with("Re-verify"),
+                    own_artifacts(c, "test_report").last(),
+                ) {
+                    (true, _) => patch("db/schema.sql", "items(id, name)"),
+                    (false, None) => test_call(c),
+                    (false, Some(report)) => complete(c, &[report.id]),
+                },
+            ),
+            _ => None,
+        }
+    })
+    .await;
+    let root = f.start("Build the app").await;
+    f.settle().await;
+    let dump = f.dump().await;
+    assert_eq!(f.status(root.id).await, TaskStatus::Completed, "{dump}");
+    let events = f.events().await;
+    let first = spawned(&events);
+    assert_eq!(first.len(), 1, "{dump}");
+    assert_eq!(retired(&events), [first[0].0], "{dump}");
+    let decision = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            CanonicalEventKind::MessageSent { message } if message.assumption => Some(message.id),
+            _ => None,
+        })
+        .expect("no assumption was made");
+
+    f.engine
+        .reject_assumption(decision, "ids are strings.")
+        .await
+        .unwrap();
+    f.settle().await;
+
+    let dump = f.dump().await;
+    assert_eq!(f.status(root.id).await, TaskStatus::Completed, "{dump}");
+    let schema = f.child(root.id, "schema").await;
+    let recheck = f
+        .repo
+        .tasks()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| {
+            t.objective
+                .starts_with(&format!("Re-verify task {}", schema.id))
+        })
+        .unwrap_or_else(|| panic!("no recheck\n{dump}"));
+    assert_eq!(recheck.status, TaskStatus::Completed, "{dump}");
+    assert_ne!(recheck.owner, first[0].0, "{dump}");
+    // The correction milestone ran the schema milestone's gate again.
+    let milestones = f.repo.milestones(root.id).await.unwrap();
+    let correction = milestones.iter().max_by_key(|m| m.order).unwrap();
+    assert_eq!(Some(correction.id), recheck.milestone);
+    assert_eq!(
+        correction.gate_checks,
+        milestones
+            .iter()
+            .find(|m| Some(m.id) == schema.milestone)
+            .unwrap()
+            .gate_checks
+    );
+    assert!(!correction.gate_checks.is_empty());
+    let gates = f
+        .events()
+        .await
+        .iter()
+        .filter(|e| matches!(&e.kind, CanonicalEventKind::GateFinished { milestone, passed: true, .. } if *milestone == correction.id))
+        .count();
+    assert_eq!(gates, 1, "{dump}");
+}
