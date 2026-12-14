@@ -37,7 +37,7 @@ pub use messages::{
 pub use org::{AUTO_TARGET, CapabilityTemplate, DEFAULT_MAX_AGENTS, default_templates};
 pub use policy::{
     MAX_QUESTION_HANDOFFS, MAX_QUESTION_TIMEOUT_SECONDS, PROJECT_POLICY_PATH, PatchCheck,
-    ProjectPolicy, QuestionEscalation, SuggestedCommand, default_project_policy, person_topic,
+    ProjectPolicy, QuestionEscalation, SuggestedCommand, default_project_policy, person_category,
     sensitive_path, touches_sensitive_paths, write_default_project_policy,
 };
 pub use routing::{CallPurpose, ModelRoute, ModelRouting, ModelTier, RouteSource};

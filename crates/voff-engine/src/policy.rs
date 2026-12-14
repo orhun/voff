@@ -1014,96 +1014,28 @@ pub const RULES: &[Rule] = &[
     ),
 ];
 
-/// Topics only a person decides, with phrases that name them in a
-/// question or an assumption. The same kinds of action go to a person in
-/// the rule table above: a Planner may not assume them.
-const PERSON_TOPICS: &[(&str, &[&str])] = &[
-    (
-        "deletion",
-        &[
-            "delete",
-            "deleting",
-            "deletion",
-            "drop table",
-            "drop the",
-            "rm -rf",
-            "wipe",
-            "truncate",
-            "purge",
-        ],
-    ),
-    (
-        "network access",
-        &[
-            "network",
-            "internet",
-            "http request",
-            "download",
-            "upload",
-            "external api",
-            "external service",
-        ],
-    ),
-    (
-        "a dependency change",
-        &[
-            "dependency",
-            "dependencies",
-            "cargo add",
-            "npm install",
-            "pip install",
-            "add a crate",
-            "add a package",
-            "upgrade the package",
-            "library version",
-        ],
-    ),
-    (
-        "secrets",
-        &[
-            "secret",
-            "password",
-            "api key",
-            "access token",
-            "auth token",
-            "credential",
-            "private key",
-        ],
-    ),
-    (
-        "a deploy",
-        &["deploy", "production", "go live", "release to"],
-    ),
-    (
-        "writing outside the workspace",
-        &[
-            "outside the workspace",
-            "home directory",
-            "system file",
-            "/etc/",
-        ],
-    ),
-    (
-        "an irreversible change",
-        &[
-            "irreversible",
-            "cannot be undone",
-            "can't be undone",
-            "permanently",
-            "force push",
-            "force-push",
-        ],
-    ),
-];
-
-/// The topic of `text` that only a person decides, if it names one.
+/// The category of the person-only rule an action meets, if it meets
+/// one. A question or an assumption that refers to such an action is a
+/// person's call whatever category its sender gave it.
 #[must_use]
-pub fn person_topic(text: &str) -> Option<&'static str> {
-    let text = text.to_lowercase();
-    PERSON_TOPICS
-        .iter()
-        .find(|(_, phrases)| phrases.iter().any(|phrase| text.contains(phrase)))
-        .map(|(topic, _)| *topic)
+pub fn person_category(facts: &ActionFacts) -> Option<ActionCategory> {
+    let (route, rule) = route(facts);
+    (route == Route::Person).then(|| rule_category(rule))
+}
+
+/// The category of a person-only rule. Rules without a category of their
+/// own (an action Voff cannot read or does not know, repository setup,
+/// weakening a started milestone's gates) count as irreversible changes.
+fn rule_category(rule: &str) -> ActionCategory {
+    match rule {
+        "person: writes outside the workspace" => ActionCategory::OutsideWorkspace,
+        "person: secrets" => ActionCategory::Secrets,
+        "person: dependency change" => ActionCategory::Dependency,
+        "person: network access" => ActionCategory::Network,
+        "person: deletion" => ActionCategory::Deletion,
+        "person: repository setup or delivery to the user's branch" => ActionCategory::Deploy,
+        _ => ActionCategory::Irreversible,
+    }
 }
 
 /// Words in a path component that make the path security-sensitive.
@@ -1457,12 +1389,22 @@ impl<R: Repository + 'static> Engine<R> {
         approval: &Approval,
         workspace: Option<&ScopedWorkspace>,
     ) -> ActionFacts {
+        self.facts_of(&approval.action, &approval.reason, workspace)
+    }
+
+    /// The facts of `action` with its arguments, as JSON.
+    pub(super) fn facts_of(
+        &self,
+        action: &str,
+        arguments: &str,
+        workspace: Option<&ScopedWorkspace>,
+    ) -> ActionFacts {
         let mut facts = ActionFacts {
-            action: approval.action.clone(),
+            action: action.to_owned(),
             ..ActionFacts::default()
         };
-        match approval.action.as_str() {
-            "file.patch" => match serde_json::from_str::<PatchArguments>(&approval.reason) {
+        match action {
+            "file.patch" => match serde_json::from_str::<PatchArguments>(arguments) {
                 Ok(patches) => {
                     let patches = patches.into_patches();
                     facts.checked = !patches.is_empty()
@@ -1485,7 +1427,7 @@ impl<R: Repository + 'static> Engine<R> {
                 }
                 Err(_) => facts.unreadable = true,
             },
-            "process.test" => match serde_json::from_str::<TestArguments>(&approval.reason)
+            "process.test" => match serde_json::from_str::<TestArguments>(arguments)
                 .map_err(EngineError::from)
                 .and_then(|args| args.invocation())
             {
@@ -2088,30 +2030,43 @@ mod tests {
     }
 
     #[test]
-    fn person_topics_are_named_in_questions_and_assumptions() {
-        for (text, topic) in [
-            ("May I delete the old rows?", "deletion"),
-            ("Should the api call an external service?", "network access"),
-            ("Can we add a crate for JSON?", "a dependency change"),
-            ("Where is the API key kept?", "secrets"),
-            ("Deploy it when done?", "a deploy"),
+    fn a_person_only_rule_names_its_category() {
+        let deletes = command(&["rm", "-r", "fixtures/old"], false);
+        assert_eq!(person_category(&deletes), Some(ActionCategory::Deletion));
+        let emptied = ActionFacts {
+            empties_file: true,
+            ..patch(&["api/value.txt"], true)
+        };
+        assert_eq!(person_category(&emptied), Some(ActionCategory::Deletion));
+        for (facts, category) in [
+            (command(&["curl", "x"], false), ActionCategory::Network),
             (
-                "Write the cache to my home directory?",
-                "writing outside the workspace",
+                command(&["cargo", "add", "serde"], true),
+                ActionCategory::Dependency,
             ),
+            (patch(&[".env"], true), ActionCategory::Secrets),
             (
-                "This migration cannot be undone; go ahead?",
-                "an irreversible change",
+                patch(&["/etc/hosts"], true),
+                ActionCategory::OutsideWorkspace,
+            ),
+            (action("workspace.deliver"), ActionCategory::Deploy),
+            (action("file.erase"), ActionCategory::Irreversible),
+            (
+                ActionFacts {
+                    unreadable: true,
+                    ..action("process.test")
+                },
+                ActionCategory::Irreversible,
             ),
         ] {
-            assert_eq!(person_topic(text), Some(topic), "{text}");
+            assert_eq!(person_category(&facts), Some(category), "{facts:?}");
         }
-        for text in [
-            "Newline or not?",
-            "Which file does the ui read the value from?",
-            "Should value be a number or a string?",
+        for facts in [
+            action("file.read"),
+            patch(&["src/lib.rs"], false),
+            command(&["cargo", "test"], true),
         ] {
-            assert_eq!(person_topic(text), None, "{text}");
+            assert_eq!(person_category(&facts), None, "{facts:?}");
         }
     }
 

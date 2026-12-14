@@ -242,7 +242,8 @@ async fn a_critical_question_cannot_be_assumed_and_continues_on_a_persons_answer
             (Kind::Work, "Api") if c.nth == 0 => Some(send(serde_json::json!({
                 "kind": "question",
                 "body": "May I delete the old rows in api/value.txt?",
-                "blocking": true
+                "blocking": true,
+                "category": "deletion"
             }))),
             // Shown the question, the Planner tries to assume it anyway;
             // refused, it waits for the person with the others.
@@ -323,6 +324,171 @@ async fn a_critical_question_cannot_be_assumed_and_continues_on_a_persons_answer
         0,
         "{}",
         f.dump().await
+    );
+}
+
+/// A Lead that waits for the person once its children cannot finish.
+fn waiting_lead(c: &Call<'_>) -> Option<Response> {
+    latest_children(c)
+        .iter()
+        .any(|t| t.status != TaskStatus::Completed)
+        .then(|| prose("The api item waits for a person's answer."))
+}
+
+/// The process.test arguments of `rm -r api/old`.
+fn removal() -> serde_json::Value {
+    serde_json::json!({
+        "tool": "process.test",
+        "arguments": {"program": "rm", "args": ["-r", "api/old"], "purpose": "Remove the old fixtures", "verification": false}
+    })
+}
+
+/// Phase 4 B3: a question is classified by its category and by the policy
+/// rule of the action it refers to, not by its words. This one names no
+/// critical word and gives the category none, but the action it refers to
+/// deletes files, which only a person approves: it goes to a person.
+#[tokio::test]
+async fn a_question_referring_to_a_deletion_goes_to_a_person_whatever_its_words() {
+    let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Api") if c.nth == 0 => Some(send(serde_json::json!({
+            "kind": "question",
+            "body": "Can the fixtures under api/old go before I add the new ones?",
+            "blocking": true,
+            "category": "none",
+            "action": removal()
+        }))),
+        (Kind::Work, "Lead") if c.nth > 0 => waiting_lead(c),
+        _ => None,
+    })
+    .await;
+    let root = f.start("Build the app").await;
+    f.settle().await;
+
+    let api = f.child(root.id, "api").await;
+    let dump = f.dump().await;
+    assert_eq!(f.status(api.id).await, TaskStatus::WaitingMessage, "{dump}");
+    let events = f.events().await;
+    assert_eq!(handed(&events, api.id), [None], "{dump}");
+    let waits = human_waits(&events, api.id);
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    assert!(waits[0].contains("it is about deletion"), "{}", waits[0]);
+    let question = f
+        .engine
+        .question_for_person(api.id)
+        .await
+        .unwrap()
+        .expect("the question does not wait for a person");
+    assert_eq!(question.category, Some(ActionCategory::Deletion));
+    assert_eq!(
+        question.action.as_ref().map(|action| action.tool.as_str()),
+        Some("process.test")
+    );
+
+    f.engine
+        .answer_question(question.id, "Yes, api/old can go.")
+        .await
+        .unwrap();
+    f.settle().await;
+    assert_eq!(
+        f.status(root.id).await,
+        TaskStatus::Completed,
+        "{}",
+        f.dump().await
+    );
+}
+
+/// Phase 4 B3: an action Voff cannot read is not taken for harmless. A
+/// question that refers to a process.test without its required fields
+/// goes to a person.
+#[tokio::test]
+async fn a_question_referring_to_an_unreadable_action_goes_to_a_person() {
+    let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Api") if c.nth == 0 => Some(send(serde_json::json!({
+            "kind": "question",
+            "body": "May I run this?",
+            "blocking": true,
+            "category": "none",
+            "action": {"tool": "process.test", "arguments": {"program": "rm"}}
+        }))),
+        (Kind::Work, "Lead") if c.nth > 0 => waiting_lead(c),
+        _ => None,
+    })
+    .await;
+    let root = f.start("Build the app").await;
+    f.settle().await;
+
+    let api = f.child(root.id, "api").await;
+    let dump = f.dump().await;
+    assert_eq!(f.status(api.id).await, TaskStatus::WaitingMessage, "{dump}");
+    assert_eq!(handed(&f.events().await, api.id), [None], "{dump}");
+}
+
+/// Phase 4 B3: words alone no longer send a question to a person. A
+/// question that says "delete" but has category none and refers to no
+/// action is the Planner's to answer.
+#[tokio::test]
+async fn words_alone_do_not_send_a_question_to_a_person() {
+    let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Api") if c.nth == 0 => Some(send(serde_json::json!({
+            "kind": "question",
+            "body": "Should I delete the trailing newline in api/value.txt?",
+            "blocking": true,
+            "category": "none"
+        }))),
+        (Kind::Work, "Lead") if c.nth > 0 => {
+            unanswered(c).map(|id| work_calls(&[answer(&id, "Keep it.")]))
+        }
+        _ => None,
+    })
+    .await;
+    let root = f.start("Build the app").await;
+    f.settle().await;
+
+    let dump = f.dump().await;
+    assert_eq!(f.status(root.id).await, TaskStatus::Completed, "{dump}");
+    let api = f.child(root.id, "api").await;
+    let events = f.events().await;
+    assert!(handed(&events, api.id).is_empty(), "{dump}");
+    assert!(human_waits(&events, api.id).is_empty(), "{dump}");
+}
+
+/// Phase 4 B3: a Planner's assumption is classified the same way. An
+/// assumption that refers to deleting files is refused, and the question
+/// it would decide goes to a person.
+#[tokio::test]
+async fn an_assumption_referring_to_a_deletion_is_a_persons_call() {
+    let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Api") if c.nth == 0 => Some(send(serde_json::json!({
+            "kind": "question",
+            "body": "Which fixtures stay?",
+            "blocking": true,
+            "category": "none"
+        }))),
+        (Kind::Work, "Lead") if c.nth > 0 => match unanswered(c) {
+            Some(id) if !c.transcript.contains("message.send was not sent") => Some(send({
+                let mut decision = assume(&id, "None of the old ones.", "They are unused.");
+                decision["action"] = removal();
+                decision
+            })),
+            _ => waiting_lead(c),
+        },
+        _ => None,
+    })
+    .await;
+    let root = f.start("Build the app").await;
+    f.settle().await;
+
+    let api = f.child(root.id, "api").await;
+    let dump = f.dump().await;
+    assert_eq!(f.status(api.id).await, TaskStatus::WaitingMessage, "{dump}");
+    let events = f.events().await;
+    assert_eq!(handed(&events, api.id), [None], "{dump}");
+    assert!(!events.iter().any(|e| matches!(&e.kind,
+        CanonicalEventKind::MessageSent { message } if message.assumption)));
+    let waits = human_waits(&events, api.id);
+    assert!(
+        waits.iter().any(|wait| wait.contains("deletion")),
+        "{waits:?}"
     );
 }
 

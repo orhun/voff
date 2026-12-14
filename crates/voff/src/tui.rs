@@ -8174,6 +8174,8 @@ mod tests {
             assumption: false,
             reason: None,
             by_person: false,
+            category: None,
+            action: None,
         };
         let text = format_event(&CanonicalEventKind::MessageSent { message });
         assert!(text.starts_with("interface change proposal "), "{text}");
@@ -8438,6 +8440,8 @@ mod tests {
                     assumption: true,
                     reason: Some("The example is 1.".into()),
                     by_person: false,
+                    category: None,
+                    action: None,
                 },
             },
         ));

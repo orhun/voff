@@ -503,13 +503,20 @@ async fn the_three_milestone_project_input_is_measured_per_milestone() {
     assert!(tokens("milestone 3") > tokens("milestone 2"));
 }
 
-/// Phase 4 (A): the same project spends no more than Phase 3 measured in
-/// bench/phase3-result.json, in model calls and input characters (and so
-/// estimated tokens). The run's token ledger is reported beside it, with
-/// its reconciliation against the provider's usage.
-/// `VOFF_BENCH_PHASE4_OUT` writes it to bench/phase4-result.json.
+/// Why the three-milestone project may spend more than Phase 3.
+const LIMIT_REASON: &str = "Phase 4 B3 adds category and action to message.send, so a blocking question is classified by the policy rule of the action it refers to instead of its words. The increase is in the static tool schema, which providers can cache as a prefix; the limit was raised to 1.5% over Phase 3 by the user's decision.";
+
+/// The limit over Phase 3, in tenths of a percent: 1.5%.
+const LIMIT_OVER_PHASE3_PERMILLE: usize = 15;
+
+/// Phase 4 (A, B3): the same project spends no more model calls than
+/// Phase 3 measured in bench/phase3-result.json, and at most 1.5% more
+/// input characters and estimated tokens (see [`LIMIT_REASON`]). The run's
+/// token ledger is reported beside it, with its reconciliation against the
+/// provider's usage. `VOFF_BENCH_PHASE4_OUT` writes it to
+/// bench/phase4-result.json.
 #[tokio::test]
-async fn the_three_milestone_project_spends_no_more_than_phase3() {
+async fn the_three_milestone_project_spends_at_most_1_5_percent_over_phase3() {
     let bench = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench");
     let phase3: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(bench.join("phase3-result.json")).unwrap())
@@ -518,6 +525,8 @@ async fn the_three_milestone_project_spends_no_more_than_phase3() {
     let phase3_chars = phase3["input_chars"].as_u64().unwrap() as usize;
     let phase3_calls = phase3["model_calls"].as_u64().unwrap() as usize;
     let phase3_tokens = phase3["input_tokens_estimated"].as_u64().unwrap();
+    let chars_limit = phase3_chars * (1000 + LIMIT_OVER_PHASE3_PERMILLE) / 1000;
+    let tokens_limit = phase3_tokens * (1000 + LIMIT_OVER_PHASE3_PERMILLE as u64) / 1000;
 
     let meter = std::sync::OnceLock::<Arc<Meter>>::new();
     let run = start_with(false, |team, repo| {
@@ -545,8 +554,9 @@ async fn the_three_milestone_project_spends_no_more_than_phase3() {
         "scenario": "three milestones: schema, API, UI with a failed gate repaired",
         "token_estimate": format!("input characters / {CHARS_PER_TOKEN_ESTIMATE}, rounded up per request"),
         "model_calls": {"phase3": phase3_calls, "phase4": requests.len()},
-        "input_chars": {"phase3": phase3_chars, "phase4": chars},
-        "input_tokens_estimated": {"phase3": phase3_tokens, "phase4": tokens},
+        "input_chars": {"phase3": phase3_chars, "phase4": chars, "limit": chars_limit},
+        "input_tokens_estimated": {"phase3": phase3_tokens, "phase4": tokens, "limit": tokens_limit},
+        "limit": {"over_phase3_percent": 1.5, "reason": LIMIT_REASON},
         "per_milestone": per_phase(&requests),
         "ledger": {
             "provider": "scripted, synthetic usage: input = characters / 4",
@@ -573,11 +583,11 @@ async fn the_three_milestone_project_spends_no_more_than_phase3() {
     assert!(reconciliation.difference_percent() < 1.0);
     assert!(requests.len() <= phase3_calls, "{} calls", requests.len());
     assert!(
-        chars <= phase3_chars,
-        "{chars} input characters against Phase 3's {phase3_chars}"
+        chars <= chars_limit,
+        "{chars} input characters against the limit {chars_limit} (Phase 3: {phase3_chars})"
     );
     assert!(
-        tokens <= phase3_tokens,
-        "{tokens} tokens against {phase3_tokens}"
+        tokens <= tokens_limit,
+        "{tokens} tokens against the limit {tokens_limit} (Phase 3: {phase3_tokens})"
     );
 }

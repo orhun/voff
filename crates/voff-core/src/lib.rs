@@ -675,6 +675,75 @@ impl ContractKind {
 /// Longest message body, in characters.
 pub const MAX_MESSAGE_BODY_CHARS: usize = 2_000;
 
+/// The kind of action a question or an assumption is about: one of the
+/// kinds only a person approves, or none.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionCategory {
+    None,
+    Deletion,
+    Network,
+    Dependency,
+    Secrets,
+    Deploy,
+    OutsideWorkspace,
+    Irreversible,
+}
+
+impl ActionCategory {
+    /// Every category, `None` first.
+    pub const ALL: [Self; 8] = [
+        Self::None,
+        Self::Deletion,
+        Self::Network,
+        Self::Dependency,
+        Self::Secrets,
+        Self::Deploy,
+        Self::OutsideWorkspace,
+        Self::Irreversible,
+    ];
+
+    /// Its name in a tool's arguments.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Deletion => "deletion",
+            Self::Network => "network",
+            Self::Dependency => "dependency",
+            Self::Secrets => "secrets",
+            Self::Deploy => "deploy",
+            Self::OutsideWorkspace => "outside_workspace",
+            Self::Irreversible => "irreversible",
+        }
+    }
+
+    /// What it is about, for a sentence; `None` for the category none.
+    #[must_use]
+    pub const fn topic(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Deletion => Some("deletion"),
+            Self::Network => Some("network access"),
+            Self::Dependency => Some("a dependency change"),
+            Self::Secrets => Some("secrets"),
+            Self::Deploy => Some("a deploy"),
+            Self::OutsideWorkspace => Some("writing outside the workspace"),
+            Self::Irreversible => Some("an irreversible change"),
+        }
+    }
+}
+
+/// An action a question or an assumption refers to, in the shape of a
+/// tool call: the engine routes it through the policy's rule table.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReferencedAction {
+    pub tool: String,
+    /// The tool's arguments, as JSON.
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
 /// What a message between agents is for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -742,6 +811,15 @@ pub struct AgentMessage {
     /// Written by a person, not by an agent.
     #[serde(default)]
     pub by_person: bool,
+    /// The kind of action a question or an assumption is about, as Voff
+    /// classified it from the sender's category and the referenced
+    /// action's policy rule. A blocking question of a category other than
+    /// none is a person's to answer.
+    #[serde(default)]
+    pub category: Option<ActionCategory>,
+    /// The action a question or an assumption refers to, if any.
+    #[serde(default)]
+    pub action: Option<ReferencedAction>,
 }
 
 /// One tool call kept for later in its response's order.
