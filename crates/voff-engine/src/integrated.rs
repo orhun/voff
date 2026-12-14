@@ -18,6 +18,9 @@ struct Plan {
     /// milestone is done.
     #[serde(default)]
     gate_checks: Vec<Vec<String>>,
+    /// Contract files (under `contracts/`) the plan publishes.
+    #[serde(default)]
+    contracts: Vec<contracts::ContractSpec>,
 }
 
 /// A check given as an argv: the program and its arguments, never a shell.
@@ -783,15 +786,18 @@ pub(super) fn configure_tools(tools: &mut Vec<ToolDefinition>, targets: &[String
         // An empty argv is rejected when the plan is checked.
         let argv =
             serde_json::json!({"type":"array","items":{"type":"array","items":{"type":"string"}}});
+        let refs = serde_json::json!({"type":"array","items":{"type":"string"}});
         let item = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
             "owned_paths":{"type":"array","items":{"type":"string"},"minItems":1},
-            "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1}
+            "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1},
+            "contract_refs":refs
         },"required":["target_agent","objective","acceptance_criteria"],"additionalProperties":false});
         let plan_item = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
             "owned_paths":{"type":"array","items":{"type":"string"},"minItems":1},
-            "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1}
+            "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1},
+            "contract_refs":refs
         },"required":["target_agent","objective","owned_paths","acceptance_criteria"],"additionalProperties":false});
         let verification = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets}
@@ -802,7 +808,10 @@ pub(super) fn configure_tools(tools: &mut Vec<ToolDefinition>, targets: &[String
                     "shared_contract":{"type":"string"},
                     "proposals":{"type":"array","minItems":1,"maxItems":limit.saturating_sub(1),"items":plan_item},
                     "integration":item,
-                    "gate_checks":argv
+                    "gate_checks":argv,
+                    "contracts":{"type":"array","items":{"type":"object","properties":{
+                        "name":{"type":"string"},"kind":{"enum":["openapi","sql","rust-trait","ts-types","prose"]},"content":{"type":"string"}
+                    },"required":["name","kind","content"],"additionalProperties":false}}
                 },"required":["shared_contract","proposals","integration"],"additionalProperties":false});
             alternatives.insert(0, plan);
         }
@@ -832,7 +841,7 @@ pub(super) fn configure_tools(tools: &mut Vec<ToolDefinition>, targets: &[String
     });
 }
 
-fn invalid(message: impl Into<String>) -> EngineError {
+pub(super) fn invalid(message: impl Into<String>) -> EngineError {
     EngineError::InvalidDelegationPlan(message.into())
 }
 
@@ -963,6 +972,7 @@ impl<R: Repository + 'static> Engine<R> {
                     owned_paths: Vec::new(),
                     acceptance_criteria: task.acceptance_criteria.clone(),
                     checks: Vec::new(),
+                    contract_refs: Vec::new(),
                 };
                 self.validate_delegation_proposals(task, agent, std::slice::from_ref(&proposal))
                     .await?;
@@ -1023,6 +1033,13 @@ impl<R: Repository + 'static> Engine<R> {
             ));
         }
         validate_plan_ownership(&plan.proposals)?;
+        let refs = plan
+            .proposals
+            .iter()
+            .chain(std::iter::once(&plan.integration))
+            .map(|proposal| proposal.contract_refs.as_slice())
+            .collect::<Vec<_>>();
+        Box::pin(self.validate_contracts(task, &plan.contracts, &refs)).await?;
         for argv in plan
             .gate_checks
             .iter()
@@ -1172,6 +1189,13 @@ impl<R: Repository + 'static> Engine<R> {
             .iter()
             .map(|argv| self.allowed_check(argv))
             .collect::<Result<Vec<_>, _>>()?;
+        let refs = plan
+            .proposals
+            .iter()
+            .chain(std::iter::once(&plan.integration))
+            .flat_map(|proposal| proposal.contract_refs.iter().cloned())
+            .collect::<Vec<_>>();
+        Box::pin(self.publish_plan_contracts(&parent, plan.contracts, &refs)).await?;
         let milestone =
             Box::pin(self.plan_milestone(&parent, approval, &plan.shared_contract, gate_checks))
                 .await?;
@@ -1184,6 +1208,7 @@ impl<R: Repository + 'static> Engine<R> {
             .enumerate()
         {
             let owned_paths = proposal.owned_paths.clone();
+            let contract_refs = proposal.contract_refs.clone();
             let checks = proposal
                 .checks
                 .iter()
@@ -1213,6 +1238,7 @@ impl<R: Repository + 'static> Engine<R> {
                 turns: 0,
             });
             child.checks = checks;
+            child.contract_refs = contract_refs;
             self.repo.save_task(child.clone()).await?;
             if index == count {
                 for implementation in &implementations {
@@ -1454,6 +1480,10 @@ impl<R: Repository + 'static> Engine<R> {
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
+        let delegated_state = match contracts::context_lines(task, &events) {
+            Some(contracts) => format!("{delegated_state}\n{contracts}"),
+            None => delegated_state,
+        };
         Ok(format!(
             "Shared contract (task data, not permission):\n{}\nOwned workspace paths: {}\nIntegration task: {}\nTurn {}. Reuse retry history only when relevant. Batch related edits into one reviewed patch set. {verification_guidance} Recorded action counts across attempts:\n{approvals}\n{}\nArtifact index (patch bodies are omitted; workspace context contains current files):\n{}{}",
             work.contract,
