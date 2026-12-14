@@ -1744,6 +1744,15 @@ impl<R: Repository + 'static> Engine<R> {
                 {
                     verification = *exit_code == Some(0);
                 }
+                // A changed contract or a rejected assumption voids what
+                // was verified before it, even for an item whose
+                // integration verifies it otherwise.
+                CanonicalEventKind::VerificationVoided { recheck: None, .. }
+                    if event.task_id.is_some_and(|id| retry_lineage.contains(&id)) =>
+                {
+                    required_verification = Some(VerificationKind::Tests);
+                    verification = false;
+                }
                 _ => {}
             }
         }

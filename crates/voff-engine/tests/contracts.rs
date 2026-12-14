@@ -13,25 +13,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use voff_core::*;
 use voff_storage::Repository;
 
-pub const API_CONTRACT: &str = r#"{"openapi":"3.1.0","info":{"title":"values","version":"1"},"paths":{"/value":{"get":{"responses":{"200":{"description":"{\"value\": 1}"}}}}}}"#;
-
-/// The phase one plan, with contracts and items that refer to api.json.
-pub fn contract_plan(contracts: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({
-        "shared_contract":"api/value.txt and ui/value.txt both contain value=1.",
-        "contracts": contracts,
-        "proposals":[
-            {"target_agent":"Api","objective":"api","owned_paths":["api"],"acceptance_criteria":["api value written"],"contract_refs":["api.json"]},
-            {"target_agent":"Ui","objective":"ui","owned_paths":["ui"],"acceptance_criteria":["ui value written"],"contract_refs":["api.json"]}
-        ],
-        "integration":{"target_agent":"Integrator","objective":"integrate","acceptance_criteria":["values match"]}
-    })
-}
-
-fn api_contract() -> serde_json::Value {
-    serde_json::json!([{"name":"api.json","kind":"openapi","content":API_CONTRACT}])
-}
-
 /// The versions recorded: name, kind, version, digest, content.
 fn versions(events: &[CanonicalEvent]) -> Vec<(String, ContractKind, u32, String, String)> {
     events

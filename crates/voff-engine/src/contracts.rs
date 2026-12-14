@@ -437,6 +437,156 @@ impl<R: Repository + 'static> Engine<R> {
     }
 }
 
+impl<R: Repository + 'static> Engine<R> {
+    /// Contract `name` is now `version`, accepting `proposal`: every item
+    /// that builds against it can no longer rely on its verification.
+    pub(super) async fn void_for_contract(
+        &self,
+        name: &str,
+        version: u32,
+        proposal: &AgentMessage,
+    ) -> Result<(), EngineError> {
+        let reason = format!(
+            "contracts/{name} is now version {version} (accepted proposal {} from task {})",
+            proposal.id, proposal.from_task
+        );
+        let tasks = self.session_tasks().await?;
+        let affected = tasks
+            .iter()
+            .filter(|task| task.contract_refs.iter().any(|r| r == name))
+            .filter(|task| !tasks.iter().any(|retry| retry.retry_of == Some(task.id)))
+            .map(|task| task.id)
+            .collect::<Vec<_>>();
+        Box::pin(self.void_verification(&affected, &reason, Some(name))).await
+    }
+
+    /// `items` can no longer rely on their verification. A running item
+    /// is told, and must verify again before it completes. A completed
+    /// one gets a recheck item: same owner, paths, criteria, checks and
+    /// contracts, in the milestone running now; work that waits for the
+    /// completed item and has not started waits for the recheck too.
+    pub(super) async fn void_verification(
+        &self,
+        items: &[TaskId],
+        reason: &str,
+        contract: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let events = self.session_log().await?;
+        for id in items {
+            let tasks = self.session_tasks().await?;
+            let Some(item) = tasks.iter().find(|task| task.id == *id) else {
+                continue;
+            };
+            if matches!(item.status, TaskStatus::Failed | TaskStatus::Cancelled) {
+                continue;
+            }
+            let recheck = if item.status == TaskStatus::Completed {
+                // A recheck still under way covers this change as well.
+                let open = events.iter().any(|event| {
+                    event.task_id == Some(item.id)
+                        && matches!(&event.kind, CanonicalEventKind::VerificationVoided {
+                            recheck: Some(recheck), ..
+                        } if tasks.iter().any(|t| t.id == *recheck && !t.status.is_terminal()))
+                });
+                if open {
+                    continue;
+                }
+                Some(Box::pin(self.open_recheck(item, reason)).await?)
+            } else {
+                None
+            };
+            Box::pin(self.record(
+                Some(item.id),
+                CanonicalEventKind::VerificationVoided {
+                    reason: reason.to_owned(),
+                    contract: contract.map(str::to_owned),
+                    recheck,
+                },
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// An item that verifies a completed item again after `reason`.
+    async fn open_recheck(&self, item: &Task, reason: &str) -> Result<TaskId, EngineError> {
+        let parent = item.parent.ok_or(EngineError::TaskNotFound)?;
+        let root = self.first_root(item).await?;
+        let milestone = match item.milestone {
+            Some(milestone)
+                if self
+                    .repo
+                    .milestones(root)
+                    .await?
+                    .iter()
+                    .any(|m| m.id == milestone && !m.status.is_terminal()) =>
+            {
+                Some(milestone)
+            }
+            _ => self.current_milestone(root).await?.map(|m| m.id),
+        };
+        let now = chrono::Utc::now();
+        let mut recheck = item.clone();
+        recheck.id = TaskId::new();
+        recheck.attempt = 1;
+        recheck.retry_of = None;
+        recheck.status = TaskStatus::Queued;
+        recheck.result = None;
+        recheck.created_at = now;
+        recheck.updated_at = now;
+        recheck.milestone = milestone;
+        recheck.objective = format!(
+            "Re-verify task {}: {reason}.\nCheck its completed work against the change, adapt it if needed, run its checks, and complete.\n\nIts objective was:\n{}",
+            item.id, item.objective
+        );
+        if let Some(work) = &mut recheck.work {
+            work.turns = 0;
+        }
+        self.repo.save_task(recheck.clone()).await?;
+        Box::pin(self.record(
+            Some(recheck.id),
+            CanonicalEventKind::TaskDelegated {
+                parent,
+                child: recheck.id,
+                owner: recheck.owner,
+            },
+        ))
+        .await?;
+        let tasks = self.session_tasks().await?;
+        for dependency in self.session_dependencies().await? {
+            if dependency.depends_on == item.id
+                && tasks.iter().any(|task| {
+                    task.id == dependency.task_id
+                        && matches!(task.status, TaskStatus::Queued | TaskStatus::Ready)
+                })
+            {
+                Box::pin(self.add_dependency(dependency.task_id, recheck.id)).await?;
+            }
+        }
+        self.events
+            .send(EngineEvent::TaskUpdated(Box::new(recheck.clone())))
+            .await
+            .map_err(|_| EngineError::ChannelClosed)?;
+        Ok(recheck.id)
+    }
+
+    /// The root of `task`'s plan.
+    async fn first_root(&self, task: &Task) -> Result<TaskId, EngineError> {
+        let tasks = self.session_tasks().await?;
+        let mut current = task.clone();
+        for _ in 0..tasks.len() {
+            match current
+                .parent
+                .and_then(|parent| tasks.iter().find(|t| t.id == parent))
+            {
+                Some(parent) => current = parent.clone(),
+                None => break,
+            }
+        }
+        Ok(current.id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2390,6 +2390,19 @@ fn format_event(kind: &CanonicalEventKind) -> String {
             kind.as_str(),
             digest.chars().take(12).collect::<String>()
         ),
+        CanonicalEventKind::VerificationVoided {
+            reason, recheck, ..
+        } => match recheck {
+            Some(recheck) => format!(
+                "verification voided, rechecked by {}: {}",
+                short_task_id(*recheck),
+                truncate_text(&sanitize(reason), 160)
+            ),
+            None => format!(
+                "verification voided: {}",
+                truncate_text(&sanitize(reason), 160)
+            ),
+        },
         CanonicalEventKind::ItemWithdrawn { reason, .. } => {
             format!("removed from the plan: {}", truncate_text(reason, 160))
         }
@@ -7907,6 +7920,8 @@ mod tests {
             reply_to: None,
             blocking: true,
             contract: None,
+            content: None,
+            accepted: None,
         };
         let text = format_event(&CanonicalEventKind::MessageSent { message });
         assert!(text.starts_with("interface change proposal "), "{text}");
@@ -7937,6 +7952,15 @@ mod tests {
         assert_eq!(
             text,
             "contract contracts/api.json (openapi) is now version 2 · 0123456789ab"
+        );
+        let text = format_event(&CanonicalEventKind::VerificationVoided {
+            reason: "contracts/api.json is now version 2".into(),
+            contract: Some("api.json".into()),
+            recheck: None,
+        });
+        assert_eq!(
+            text,
+            "verification voided: contracts/api.json is now version 2"
         );
         let text = format_event(&CanonicalEventKind::MessageEscalated {
             message: voff_core::AgentMessageId::new(),

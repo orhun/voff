@@ -554,6 +554,17 @@ pub enum CanonicalEventKind {
         #[serde(default)]
         proposal: Option<AgentMessageId>,
     },
+    /// The event's item can no longer rely on its verification: a contract
+    /// it builds against changed, or an assumption it relied on was
+    /// rejected. A running item checks again before it completes; a
+    /// completed one gets `recheck`, an item that verifies it again.
+    VerificationVoided {
+        reason: String,
+        #[serde(default)]
+        contract: Option<String>,
+        #[serde(default)]
+        recheck: Option<TaskId>,
+    },
 }
 
 /// Workspace directory of contract files. They belong to the Planner:
@@ -658,6 +669,12 @@ pub struct AgentMessage {
     /// The contract a question or proposal is about, if any.
     #[serde(default)]
     pub contract: Option<String>,
+    /// An interface change proposal's whole new contract file.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// A decision on an interface change proposal: accepted or rejected.
+    #[serde(default)]
+    pub accepted: Option<bool>,
 }
 
 /// One tool call kept for later in its response's order.
