@@ -5,11 +5,16 @@ mod budget;
 mod contracts;
 mod coordination;
 mod integrated;
+mod ladder;
+mod ledger;
 mod loops;
 mod messages;
 mod milestones;
+mod org;
 mod policy;
 mod projection;
+mod roles;
+mod routing;
 mod session;
 mod supervisor;
 mod waiting;
@@ -20,16 +25,23 @@ pub use budget::{
 pub use coordination::{
     CHILD_COMPLETED_PREFIX, DEPENDENCY_FAILED_PREFIX, INTERRUPTED_REVIEW_PREFIX,
 };
+pub use ledger::{
+    DEFAULT_MAX_TOKENS, Reconciliation, TOKEN_BUDGET_PREFIX, TokenSummary, estimated_tokens,
+    summarize,
+};
 pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
 pub use messages::{
-    DEADLOCK_PREFIX, DEFAULT_MAX_EXCHANGES, DEFAULT_MAX_MESSAGES, DEFAULT_MESSAGE_TIMEOUT,
-    DEFAULT_QUESTION_HANDOFFS, PERSON_MESSAGE_NOTE, PING_PONG_PREFIX, UNTRUSTED_MESSAGE_NOTE,
+    CORRECTION_MILESTONE, DEADLOCK_PREFIX, DEFAULT_MAX_EXCHANGES, DEFAULT_MAX_MESSAGES,
+    DEFAULT_MESSAGE_TIMEOUT, DEFAULT_QUESTION_HANDOFFS, PERSON_MESSAGE_NOTE, PING_PONG_PREFIX,
+    UNTRUSTED_MESSAGE_NOTE,
 };
+pub use org::{AUTO_TARGET, CapabilityTemplate, DEFAULT_MAX_AGENTS, default_templates};
 pub use policy::{
     MAX_QUESTION_HANDOFFS, MAX_QUESTION_TIMEOUT_SECONDS, PROJECT_POLICY_PATH, PatchCheck,
-    ProjectPolicy, QuestionEscalation, default_project_policy, person_topic,
-    write_default_project_policy,
+    ProjectPolicy, QuestionEscalation, SuggestedCommand, default_project_policy, person_category,
+    sensitive_path, touches_sensitive_paths, write_default_project_policy,
 };
+pub use routing::{CallPurpose, ModelRoute, ModelRouting, ModelTier, RouteSource};
 use serde::{Deserialize, Serialize};
 pub use session::{CONDENSED_MARKER, DEFAULT_CONTEXT_WINDOW_CHARS};
 use std::{
@@ -152,6 +164,14 @@ pub struct Engine<R: Repository> {
     max_repairs: u32,
     /// Model turns one task may use.
     max_turns: u32,
+    /// Tokens one item may spend.
+    max_tokens: u64,
+    /// Model tiers and pinned roles.
+    model_routing: routing::ModelRouting,
+    /// What agents Voff creates for missing capabilities are made of.
+    agent_templates: Vec<org::CapabilityTemplate>,
+    /// Agents that may work at once.
+    max_agents: usize,
     /// Consecutive attempts without new evidence before a task escalates.
     max_stalled_attempts: u32,
     /// Messages one task may send.
@@ -487,6 +507,10 @@ pub struct DelegationProposal {
     /// Ids of the planner's acceptance criteria the item delivers.
     #[serde(default)]
     pub covers: Vec<String>,
+    /// Capabilities the item needs of its agent. With the target `auto`
+    /// they choose the agent when the item becomes ready.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -554,6 +578,10 @@ impl<R: Repository + 'static> Engine<R> {
             heartbeat_active: std::sync::atomic::AtomicBool::new(false),
             max_repairs: budget::DEFAULT_MAX_REPAIRS,
             max_turns: budget::DEFAULT_MAX_TURNS,
+            max_tokens: ledger::DEFAULT_MAX_TOKENS,
+            model_routing: routing::ModelRouting::default(),
+            agent_templates: org::default_templates(),
+            max_agents: org::DEFAULT_MAX_AGENTS,
             max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
             max_messages: messages::DEFAULT_MAX_MESSAGES,
             max_exchanges: messages::DEFAULT_MAX_EXCHANGES,
@@ -1041,6 +1069,13 @@ impl<R: Repository + 'static> Engine<R> {
         self.transition(id, TaskStatus::Ready).await
     }
     pub async fn run_task(&self, id: TaskId) -> Result<(), EngineError> {
+        // An item waiting for an agent runs once the supervisor gives it one.
+        if let Some(task) = self.repo.task(id).await?
+            && task.owner == AgentId::UNASSIGNED
+            && !Box::pin(self.assign_item(&task)).await?
+        {
+            return Ok(());
+        }
         let approved_continuation = self
             .session_approvals()
             .await?
@@ -1134,6 +1169,10 @@ impl<R: Repository + 'static> Engine<R> {
         if Box::pin(self.exhaust_spent_turns(id, &self.session_log().await?)).await? {
             return Ok(());
         }
+        // So does one whose tokens are spent.
+        if Box::pin(self.exhaust_spent_tokens(&task, &self.session_log().await?)).await? {
+            return Ok(());
+        }
         // Actions queued behind an approved decision run without a model
         // call; after a denial they are dropped and the worker is told.
         if session::uses_session(&task, mode) {
@@ -1159,11 +1198,11 @@ impl<R: Repository + 'static> Engine<R> {
         } else {
             &agent.provider
         };
-        let provider = Arc::clone(
-            self.providers
-                .get(provider_route)
-                .ok_or_else(|| EngineError::ProviderRouteNotFound(provider_route.clone()))?,
-        );
+        // The agent's own provider must exist even when routing sends
+        // this call elsewhere.
+        self.providers
+            .get(provider_route)
+            .ok_or_else(|| EngineError::ProviderRouteNotFound(provider_route.clone()))?;
         if !(1..=MAX_OUTPUT_TOKENS).contains(&agent.max_output_tokens) {
             return Err(EngineError::InvalidOutputTokenLimit(
                 agent.max_output_tokens,
@@ -1224,6 +1263,22 @@ impl<R: Repository + 'static> Engine<R> {
             && !delegation_targets.is_empty()
             && task.limits.max_children > 0
             && agent.tools.iter().any(|tool| tool == "task.delegate");
+        // The configured tier for this call's purpose answers it, unless
+        // the role is pinned; without routing, the agent's own model does.
+        let purpose = if can_delegate || mode == RunMode::Conversation {
+            routing::CallPurpose::Planning
+        } else {
+            routing::CallPurpose::Implementation
+        };
+        // An item escalated to the stronger model keeps it.
+        let stronger = ladder::on_stronger_model(&self.session_log().await?, id);
+        let (routed_provider, routed_model) = self.call_route(purpose, &agent, stronger);
+        let provider_route = &routed_provider;
+        let provider = Arc::clone(
+            self.providers
+                .get(provider_route)
+                .ok_or_else(|| EngineError::ProviderRouteNotFound(provider_route.clone()))?,
+        );
         let owner_prompt = if mode == RunMode::Conversation {
             prompts::conversation_owner(&agent.system_prompt)
         } else if can_delegate {
@@ -1322,17 +1377,19 @@ impl<R: Repository + 'static> Engine<R> {
         } else {
             owner_prompt
         };
+        // Only the tools this role and item can use this turn are offered.
+        let withheld = Box::pin(self.withheld_tools(&task, &agent, mode)).await?;
+        tools.retain(|tool| !withheld.contains_key(tool.name.as_str()));
+        let offered = tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<HashSet<_>>();
         let tool_choice = ToolChoice::Auto;
         // A session that already started resends its transcript; only a
         // first turn builds the system and user messages.
         let continuing = if session::uses_session(&task, mode) {
-            let model = if agent.model.trim().is_empty() {
-                &self.default_model
-            } else {
-                &agent.model
-            };
             let window =
-                Box::pin(self.context_window_chars(&provider, provider_route, model)).await;
+                Box::pin(self.context_window_chars(&provider, provider_route, &routed_model)).await;
             Box::pin(self.continue_session(&task, window)).await?
         } else {
             None
@@ -1467,16 +1524,14 @@ impl<R: Repository + 'static> Engine<R> {
             .unwrap_or(agent.max_output_tokens);
         let request = CanonicalRequest {
             task_id: id,
-            model: if agent.model.trim().is_empty() {
-                self.default_model.clone()
-            } else {
-                agent.model.clone()
-            },
+            model: routed_model.clone(),
             messages,
             tools,
             tool_choice,
             max_output_tokens: Some(output_tokens),
         };
+        let request_chars = ledger::request_chars(&request);
+        let request_model = request.model.clone();
         let (preview_tx, mut preview_rx) = mpsc::channel(64);
         let collect = collect_response_with_preview(
             provider.as_ref(),
@@ -1572,10 +1627,32 @@ impl<R: Repository + 'static> Engine<R> {
             }
             other => other?,
         };
+        let repaired =
+            task.retry_of.is_some() || budget::repairs_used(&self.session_log().await?, id) > 0;
+        Box::pin(self.record_model_call(
+            ledger::ModelCall {
+                item: &task,
+                role: &agent.role,
+                category: ledger::work_category(&response, can_delegate, repaired),
+                model: &request_model,
+                request_chars,
+                usage_task: Some(id),
+            },
+            &response,
+        ))
+        .await?;
         if session::uses_session(&task, mode) {
             Box::pin(self.record_session_turn(id, &response)).await?;
         }
-        Box::pin(self.process_response(id, &task, &agent, mode, response)).await
+        Box::pin(self.process_response(
+            id,
+            &task,
+            &agent,
+            mode,
+            response,
+            Some((&offered, &withheld)),
+        ))
+        .await
     }
 
     /// Act on one complete response: run its tool calls in order, ask for
@@ -1587,7 +1664,13 @@ impl<R: Repository + 'static> Engine<R> {
         agent: &AgentProfile,
         mode: RunMode,
         response: Vec<ProviderEvent>,
+        offered: Option<(&HashSet<String>, &HashMap<&'static str, &'static str>)>,
     ) -> Result<(), EngineError> {
+        // Calls to tools the turn did not offer never run.
+        let (response, refused) = match offered {
+            Some((offered, withheld)) => Self::refuse_unoffered(offered, withheld, agent, response),
+            None => (response, Vec::new()),
+        };
         let mut waiting_approval = false;
         let mut inspected_workspace = false;
         let mut messages_sent = false;
@@ -1617,12 +1700,13 @@ impl<R: Repository + 'static> Engine<R> {
         let mut direct_answer: Option<(String, ArtifactId)> = None;
         // A work response runs in order: protocol mistakes become feedback,
         // and actions after the first one that waits are queued.
-        let (response, mut queued, notes) = if session::uses_session(task, mode) {
+        let (response, mut queued, mut notes) = if session::uses_session(task, mode) {
             let plan = actions::plan_work_response(response);
             (plan.now, plan.queued, plan.notes)
         } else {
             (response, Vec::new(), Vec::new())
         };
+        notes.splice(0..0, refused);
         self.protocol_feedback(id, &notes).await?;
         let has_inspections = response.iter().any(|event| {
             matches!(event, ProviderEvent::ToolRequest(call) if matches!(call.name.as_str(), "file.read" | "search.text"))
@@ -1853,12 +1937,8 @@ impl<R: Repository + 'static> Engine<R> {
                 }
                 ProviderEvent::OutputDelta(_) => continue,
                 ProviderEvent::Retrying { .. } => continue,
-                ProviderEvent::Usage(u) => CanonicalEventKind::Usage {
-                    input_tokens: u.input_tokens,
-                    cached_input_tokens: u.cached_input_tokens,
-                    output_tokens: u.output_tokens,
-                    model: u.model,
-                },
+                // Recorded with the ledger entry when the response arrived.
+                ProviderEvent::Usage(_) => continue,
                 ProviderEvent::Warning(s) => CanonicalEventKind::ProviderWarning(s),
                 ProviderEvent::ToolRequest(mut request) => {
                     if task.work.is_some() && request.name == "task.blocked" {
@@ -3517,6 +3597,19 @@ impl<R: Repository + 'static> Engine<R> {
                     "child objective cannot be empty".into(),
                 ));
             }
+            if proposal.target_agent == org::AUTO_TARGET {
+                let mut needs = proposal.capabilities.clone();
+                if !proposal.owned_paths.is_empty() {
+                    needs.push("file.patch".into());
+                }
+                if !Box::pin(self.capabilities_available(&needs)).await? {
+                    return Err(EngineError::InvalidDelegationPlan(format!(
+                        "no agent of the team and no capability template has {}; name the capabilities an agent or template provides",
+                        needs.join(", ")
+                    )));
+                }
+                continue;
+            }
             let target = self
                 .delegation_target(&proposal.target_agent)
                 .await?
@@ -3545,6 +3638,13 @@ impl<R: Repository + 'static> Engine<R> {
                 return Err(EngineError::InvalidDelegationPlan(format!(
                     "{} is not an allowed target for this task",
                     proposal.target_agent
+                )));
+            }
+            if !org::covers(&target, None, &proposal.capabilities) {
+                return Err(EngineError::InvalidDelegationPlan(format!(
+                    "{} lacks the capabilities {}; name an agent that has them, or use the target auto",
+                    proposal.target_agent,
+                    proposal.capabilities.join(", ")
                 )));
             }
         }
@@ -3617,6 +3717,7 @@ impl<R: Repository + 'static> Engine<R> {
                 ready.truncate(1);
             }
         }
+        let ready = Box::pin(self.staff_wave(ready)).await?;
         let ids = ready.iter().map(|t| t.id).collect::<Vec<_>>();
         let mut set = tokio::task::JoinSet::new();
         for task in ready {
@@ -3678,6 +3779,9 @@ impl<R: Repository + 'static> Engine<R> {
         Box::pin(self.wake_blocked_parents()).await?;
         Box::pin(self.advance_messages()).await?;
         self.coordinate_pending().await?;
+        // Ready work no agent can take yet (too many at work) leaves waves
+        // empty: two in a row end the pass.
+        let mut empty_waves = 0;
         loop {
             let wave = self.run_ready_bounded(max_parallel).await?;
             Box::pin(self.wake_blocked_parents()).await?;
@@ -3685,11 +3789,15 @@ impl<R: Repository + 'static> Engine<R> {
             self.coordinate_pending().await?;
             self.reconcile_dependency_failures().await?;
             self.finalize_parent_tasks().await?;
-            if wave.is_empty() && self.refresh_ready(max_parallel).await?.is_empty() {
+            empty_waves = if wave.is_empty() { empty_waves + 1 } else { 0 };
+            if wave.is_empty()
+                && (empty_waves > 1 || self.refresh_ready(max_parallel).await?.is_empty())
+            {
                 break;
             }
             all.extend(wave);
         }
+        Box::pin(self.retire_idle_agents()).await?;
         Box::pin(self.announce_human_waits()).await?;
         Ok(all)
     }
@@ -4832,6 +4940,7 @@ mod tests {
                     checks: Vec::new(),
                     contract_refs: Vec::new(),
                     covers: Vec::new(),
+                    capabilities: Vec::new(),
                 }],
             )
             .await
@@ -5212,6 +5321,7 @@ mod tests {
         original.budget = WorkBudget {
             max_repairs: Some(1),
             max_turns: Some(9),
+            max_tokens: Some(70_000),
         };
         repo.save_task(original.clone()).await.unwrap();
         engine.mark_ready(original.id).await.unwrap();
@@ -6186,6 +6296,7 @@ mod tests {
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
                 covers: Vec::new(),
+                capabilities: Vec::new(),
             },
             DelegationProposal {
                 target_agent: frontend.name.clone(),
@@ -6195,6 +6306,7 @@ mod tests {
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
                 covers: Vec::new(),
+                capabilities: Vec::new(),
             },
         ];
 

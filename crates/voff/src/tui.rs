@@ -170,6 +170,8 @@ pub struct AppModel {
     assumptions: HashMap<voff_core::TaskId, voff_core::AgentMessageId>,
     /// The composer's next message answers or rejects, if set.
     person_reply: Option<(voff_core::TaskId, PersonReply)>,
+    /// The token ledger: one entry per model call, in order.
+    token_entries: Vec<voff_core::TokenEntry>,
     application_notice: Option<String>,
     pub session: SessionId,
     pub tasks: Vec<Task>,
@@ -283,6 +285,7 @@ impl AppModel {
             lead_reviews: HashMap::new(),
             human_waits: HashMap::new(),
             person_questions: HashMap::new(),
+            token_entries: Vec::new(),
             assumptions: HashMap::new(),
             person_reply: None,
             application_notice: None,
@@ -1825,6 +1828,33 @@ impl AppModel {
         if let Some(task_id) = task_id {
             self.track_human_wait(task_id, kind);
         }
+        if let CanonicalEventKind::TokensSpent(entry) = kind {
+            self.token_entries.push(entry.clone());
+        }
+        // An agent voff created for a missing capability is named like any
+        // member, not shown as a bare id.
+        if let CanonicalEventKind::AgentSpawned {
+            agent_id,
+            name,
+            capability,
+        } = kind
+        {
+            self.known_agents
+                .entry(*agent_id)
+                .or_insert_with(|| AgentProfile {
+                    id: *agent_id,
+                    name: name.clone(),
+                    role: capability.clone(),
+                    provider: String::new(),
+                    model: String::new(),
+                    system_prompt: String::new(),
+                    tools: Vec::new(),
+                    max_output_tokens: 0,
+                    enabled: true,
+                    allowed_targets: Vec::new(),
+                    delegation_limits: None,
+                });
+        }
         let description = format_event(kind);
         let description = reviewer.as_deref().map_or_else(
             || description.clone(),
@@ -2346,6 +2376,23 @@ fn format_event(kind: &CanonicalEventKind) -> String {
             output_tokens,
             ..
         } => format!("usage: {input_tokens} in / {output_tokens} out"),
+        CanonicalEventKind::LadderStep {
+            step,
+            taken,
+            detail,
+        } => format!(
+            "escalation ladder · {} · {} · {}",
+            step.label(),
+            if *taken { "taken" } else { "skipped" },
+            sanitize(detail)
+        ),
+        CanonicalEventKind::TokensSpent(entry) => format!(
+            "tokens · {} · {} · {}{}",
+            entry.category.label(),
+            sanitize(&entry.role),
+            token_count_label(entry.tokens),
+            if entry.estimated { " · estimated" } else { "" }
+        ),
         CanonicalEventKind::ProviderCompleted => "provider completed".into(),
         CanonicalEventKind::ProviderFailed(e) => format!("provider failed: {}", sanitize(e)),
         CanonicalEventKind::ProviderWarning(e) if is_routine_provider_progress(e) => sanitize(e),
@@ -2541,6 +2588,19 @@ fn format_event(kind: &CanonicalEventKind) -> String {
         ),
         CanonicalEventKind::AgentAdded { name, role, .. } => {
             format!("team: {} added as {}", sanitize(name), sanitize(role))
+        }
+        CanonicalEventKind::AgentSpawned {
+            name, capability, ..
+        } => format!(
+            "team: {} created for the missing capability {}",
+            sanitize(name),
+            sanitize(capability)
+        ),
+        CanonicalEventKind::AgentRetired { reason, .. } => {
+            format!("team: agent retired · {}", sanitize(reason))
+        }
+        CanonicalEventKind::ItemAssigned { reason, .. } => {
+            format!("assigned · {}", sanitize(reason))
         }
     }
 }
@@ -2738,6 +2798,10 @@ pub(crate) struct ConfiguredRun {
     pub automatic_review: bool,
     /// Context limits in tokens set in the configuration, by model.
     pub context_limits: HashMap<String, u64>,
+    /// Model tiers and pinned roles from the configuration.
+    pub model_routing: voff_engine::ModelRouting,
+    /// Agents that may work at once.
+    pub max_agents: usize,
     pub repo: Arc<SqliteRepository>,
     pub provider: Arc<dyn voff_provider::ModelProvider>,
     pub providers: std::collections::HashMap<String, Arc<dyn voff_provider::ModelProvider>>,
@@ -2798,7 +2862,9 @@ pub(crate) async fn run_configured(config: ConfiguredRun) -> Result<Option<TuiEx
             .with_runtime(config.model_name, config.system_prompt)
             .with_context_limits(config.context_limits)
             .with_workspace_context(config.workspace_context)
-            .with_safe_workflow(&config.workspace_root)
+            .with_max_agents(config.max_agents)
+            .with_model_routing(config.model_routing)
+            .and_then(|engine| engine.with_safe_workflow(&config.workspace_root))
             // Every delegated item works in its own git worktree.
             .and_then(Engine::with_worktrees)
             .map_err(|e| TuiError::Io(io::Error::other(e)))?,
@@ -4358,6 +4424,9 @@ fn task_detail_lines(app: &AppModel, task: &Task) -> Vec<Line<'static>> {
                 .add_modifier(Modifier::BOLD),
         )));
     }
+    if task.parent.is_none() {
+        lines.extend(token_summary_lines(&app.token_entries, task.id));
+    }
     if let Some(timing) = task_timing_label(task) {
         lines.push(Line::from(Span::styled(
             format!(
@@ -5133,6 +5202,51 @@ fn color_activity_label(
         }
         offset += row.len();
     }
+}
+
+/// Input, cached input and output tokens, in words.
+fn token_count_label(tokens: voff_core::TokenCount) -> String {
+    format!(
+        "{} in ({} cached) · {} out",
+        compact_count(tokens.input),
+        compact_count(tokens.cached_input),
+        compact_count(tokens.output)
+    )
+}
+
+/// The run's tokens, then each milestone's, from the ledger.
+fn token_summary_lines(
+    entries: &[voff_core::TokenEntry],
+    run: voff_core::TaskId,
+) -> Vec<Line<'static>> {
+    let summary = voff_engine::summarize(entries.iter().filter(|entry| entry.run == run));
+    if summary.calls == 0 {
+        return Vec::new();
+    }
+    let estimated = if summary.estimated_calls > 0 {
+        format!(" · {} estimated", summary.estimated_calls)
+    } else {
+        String::new()
+    };
+    let mut lines = vec![Line::from(Span::styled(
+        format!(
+            "  Tokens · run: {} calls · {}{estimated}",
+            summary.calls,
+            token_count_label(summary.total)
+        ),
+        Style::default().fg(theme::MUTED),
+    ))];
+    for (order, tokens) in &summary.milestones {
+        let label = order.map_or_else(
+            || "outside milestones".to_owned(),
+            |order| format!("milestone {order}"),
+        );
+        lines.push(Line::from(Span::styled(
+            format!("    {label}: {}", token_count_label(*tokens)),
+            Style::default().fg(theme::MUTED),
+        )));
+    }
+    lines
 }
 
 fn push_section(lines: &mut Vec<Line<'static>>, title: &str, color: Color) {
@@ -8060,6 +8174,8 @@ mod tests {
             assumption: false,
             reason: None,
             by_person: false,
+            category: None,
+            action: None,
         };
         let text = format_event(&CanonicalEventKind::MessageSent { message });
         assert!(text.starts_with("interface change proposal "), "{text}");
@@ -8112,6 +8228,111 @@ mod tests {
     /// `m` turns the composer's next message into the answer instead of a
     /// new task; Esc drops it. `p` does the same for rejecting a Planner's
     /// assumption the task was given.
+    #[test]
+    fn an_agent_voff_created_is_named_and_announced() {
+        let mut app = AppModel::new(SessionId::new());
+        let spawned = AgentId::new();
+        let root = Task::root(AgentId::new(), "build", vec![], Default::default());
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(root.clone())));
+        assert!(app.agent_for_owner(spawned).is_none());
+        app.apply_event(EngineEvent::Canonical(CanonicalEvent {
+            id: voff_core::EventId::new(),
+            session_id: app.session,
+            task_id: Some(root.id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::AgentSpawned {
+                agent_id: spawned,
+                name: "Database developer 1".into(),
+                capability: "database".into(),
+            },
+        }));
+        assert_eq!(
+            app.agent_for_owner(spawned)
+                .map(|agent| agent.name.as_str()),
+            Some("Database developer 1")
+        );
+        assert!(app.events.iter().any(|line| {
+            line.contains("team: Database developer 1 created for the missing capability database")
+        }));
+    }
+
+    #[test]
+    fn a_runs_tokens_are_shown_in_total_and_per_milestone() {
+        let mut app = AppModel::new(SessionId::new());
+        let root = Task::root(AgentId::new(), "build", vec![], Default::default());
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(root.clone())));
+        let session = app.session;
+        let plain = |lines: Vec<Line<'static>>| {
+            lines
+                .iter()
+                .flat_map(|line| line.spans.iter().map(|span| span.content.to_string()))
+                .collect::<String>()
+        };
+        assert!(!plain(task_detail_lines(&app, &root)).contains("Tokens"));
+        let spend = |order: Option<u16>, input: u64, output: u64, estimated: bool| {
+            EngineEvent::Canonical(CanonicalEvent {
+                id: voff_core::EventId::new(),
+                session_id: session,
+                task_id: Some(root.id),
+                created_at: chrono::Utc::now(),
+                kind: CanonicalEventKind::TokensSpent(voff_core::TokenEntry {
+                    run: root.id,
+                    milestone: order.map(|_| voff_core::MilestoneId::new()),
+                    milestone_order: order,
+                    item: root.id,
+                    role: "Lead".into(),
+                    category: voff_core::TokenCategory::Planning,
+                    model: "m".into(),
+                    tokens: voff_core::TokenCount {
+                        input,
+                        cached_input: input / 2,
+                        output,
+                    },
+                    estimated,
+                }),
+            })
+        };
+        app.apply_event(spend(None, 1_000, 100, false));
+        app.apply_event(spend(Some(1), 20_000, 2_000, false));
+        app.apply_event(spend(Some(1), 4_000, 400, true));
+        // Another run's calls are not this run's.
+        let other = Task::root(AgentId::new(), "other", vec![], Default::default());
+        app.apply_event(EngineEvent::Canonical(CanonicalEvent {
+            id: voff_core::EventId::new(),
+            session_id: session,
+            task_id: Some(other.id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::TokensSpent(voff_core::TokenEntry {
+                run: other.id,
+                milestone: None,
+                milestone_order: None,
+                item: other.id,
+                role: "Lead".into(),
+                category: voff_core::TokenCategory::Planning,
+                model: "m".into(),
+                tokens: voff_core::TokenCount {
+                    input: 999_999,
+                    cached_input: 0,
+                    output: 0,
+                },
+                estimated: false,
+            }),
+        }));
+        let detail = plain(task_detail_lines(&app, &root));
+        assert!(
+            detail.contains("Tokens · run: 3 calls · 25k in (12k cached) · 2.5k out · 1 estimated"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("outside milestones: 1.0k in (500 cached) · 100 out"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("milestone 1: 24k in (12k cached) · 2.4k out"),
+            "{detail}"
+        );
+    }
+
     #[test]
     fn a_person_answers_a_question_and_rejects_an_assumption_from_the_task() {
         let mut app = AppModel::new(SessionId::new());
@@ -8219,6 +8440,8 @@ mod tests {
                     assumption: true,
                     reason: Some("The example is 1.".into()),
                     by_person: false,
+                    category: None,
+                    action: None,
                 },
             },
         ));
@@ -10108,6 +10331,7 @@ mod tests {
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
                 covers: Vec::new(),
+                capabilities: Vec::new(),
             },
             DelegationProposal {
                 target_agent: frontend_agent.name.clone(),
@@ -10117,6 +10341,7 @@ mod tests {
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
                 covers: Vec::new(),
+                capabilities: Vec::new(),
             },
         ];
         app.approvals = proposals
@@ -10190,6 +10415,7 @@ mod tests {
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
                 covers: Vec::new(),
+                capabilities: Vec::new(),
             },
             DelegationProposal {
                 target_agent: "Frontend".into(),
@@ -10199,6 +10425,7 @@ mod tests {
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
                 covers: Vec::new(),
+                capabilities: Vec::new(),
             },
         ];
         app.approvals = proposals

@@ -67,19 +67,27 @@ pub(super) fn rejected_action_summary(action: &str, error: &EngineError) -> Stri
 /// evidence. An attempt ends at each automatic repair. New evidence is an
 /// accepted patch with new content, a verification command passing for the
 /// first time, or a delegated task dispatched or completed.
+///
+/// `since_step`: the events start at an escalation step, which is followed
+/// at once by the repair that starts the step's first attempt; nothing
+/// before that repair is an attempt.
 pub(super) fn stalled_attempts(
     task: TaskId,
     tasks: &[Task],
     approvals: &[Approval],
     events: &[CanonicalEvent],
+    since_step: bool,
 ) -> u32 {
     let mut seen = HashSet::new();
     let mut attempts = Vec::new();
     let mut progressed = false;
+    let mut leading = since_step;
     for event in events {
         let mark = match &event.kind {
             CanonicalEventKind::WorkRetrying { .. } if event.task_id == Some(task) => {
-                attempts.push(progressed);
+                if !std::mem::take(&mut leading) {
+                    attempts.push(progressed);
+                }
                 progressed = false;
                 None
             }
@@ -145,18 +153,21 @@ impl<R: Repository + 'static> Engine<R> {
     ) -> Result<bool, EngineError> {
         let tasks = self.session_tasks().await?;
         let approvals = self.session_approvals().await?;
-        let stalled = stalled_attempts(task.id, &tasks, &approvals, events);
+        // Each escalation step starts with fresh counts.
+        let since = ladder::since_last_step(events, task.id);
+        let stepped = since.len() < events.len();
+        let stalled = stalled_attempts(task.id, &tasks, &approvals, since, stepped);
         if stalled >= self.max_stalled_attempts {
-            self.fail_and_escalate(
-                task.id,
+            Box::pin(self.climb_ladder(
+                task,
                 format!(
                     "{NO_PROGRESS_PREFIX}: {stalled} attempts in a row produced no new evidence (no newly accepted patch, passing check or completed delegated work); the task failed and is escalated to the reporting lead"
                 ),
-            )
+            ))
             .await?;
             return Ok(true);
         }
-        self.exhaust_spent_repairs(task, events).await
+        self.exhaust_spent_repairs(task, since).await
     }
 
     /// Deny the latest of several identical consecutive proposals without

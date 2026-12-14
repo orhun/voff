@@ -18,13 +18,17 @@ pub struct CheckCommand {
 }
 
 /// A work item's own automatic-recovery budget. `None` keeps the engine's
-/// default (Phase 0: 3 repairs, 40 turns).
+/// default (Phase 0: 3 repairs, 40 turns; Phase 4: 2,000,000 tokens).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WorkBudget {
     #[serde(default)]
     pub max_repairs: Option<u32>,
     #[serde(default)]
     pub max_turns: Option<u32>,
+    /// Input and output tokens the item may spend, reviews of its actions
+    /// included.
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -181,6 +185,7 @@ pub struct PlanRules {
     /// The engine's budget ceilings; an item may only lower them.
     pub max_repairs: u32,
     pub max_turns: u32,
+    pub max_tokens: u64,
     /// Each agent's tools.
     pub agent_tools: HashMap<AgentId, HashSet<String>>,
 }
@@ -437,6 +442,10 @@ impl WorkGraph {
             let over = |cap: Option<u32>, ceiling: u32| cap.is_some_and(|cap| cap > ceiling);
             if over(item.budget.max_repairs, self.rules.max_repairs)
                 || over(item.budget.max_turns, self.rules.max_turns)
+                || item
+                    .budget
+                    .max_tokens
+                    .is_some_and(|cap| cap > self.rules.max_tokens)
             {
                 return Err(PlanError::BudgetTooLarge);
             }
@@ -537,6 +546,7 @@ mod tests {
             can_delegate: true,
             max_repairs: 3,
             max_turns: 40,
+            max_tokens: 2_000_000,
             agent_tools,
         };
         let mut graph = WorkGraph::new(rules);
@@ -572,6 +582,7 @@ mod tests {
             budget: WorkBudget {
                 max_repairs: (rng.below(3) == 0).then(|| u32::try_from(rng.below(5)).unwrap_or(0)),
                 max_turns: None,
+                max_tokens: None,
             },
         }
     }
@@ -828,6 +839,15 @@ mod tests {
             world.graph.amend(&Amendment::Add {
                 milestone: m1,
                 item: rich
+            }),
+            Err(PlanError::BudgetTooLarge)
+        );
+        let mut costly = spec(patcher, &[], &[]);
+        costly.budget.max_tokens = Some(2_000_001);
+        assert_eq!(
+            world.graph.amend(&Amendment::Add {
+                milestone: m1,
+                item: costly
             }),
             Err(PlanError::BudgetTooLarge)
         );

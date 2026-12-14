@@ -45,8 +45,8 @@ it never runs without the checks you wrote.
 
 When setup finishes and the workspace has no `.voff/policy.json`, Voff
 writes one for the languages it finds. It never changes an existing
-file, so your edits stay. If no known language is found, nothing is
-written.
+file, so your edits stay. If no known language is found, Voff looks for
+suggestions instead (below); if there are none either, nothing is written.
 
 | Found | Checks | Allowed commands |
 |---|---|---|
@@ -54,6 +54,16 @@ written.
 | `tsconfig.json` | `npx --no-install tsc --noEmit` on `.ts`, `.tsx`, `.mts`, `.cts`; `node --check` on `.js`, `.mjs`, `.cjs` | `npx --no-install tsc --noEmit` |
 | `package.json` | `node --check` on `.js`, `.mjs`, `.cjs` | `npm test` |
 | `pyproject.toml`, `requirements.txt` or `setup.py` | `ruff check` if ruff is configured, else `python3 -m py_compile`, on `.py` | `python3 -m pytest *` |
+| `go.mod` | `go vet ./...` and `go build ./...` on `.go` | `go vet *`, `go build *`, `go test *` |
+| `pom.xml` (Java, Kotlin) | `mvn --offline --quiet compile` on `.java`, `.kt`, `.kts` | `mvn --offline --quiet compile`, `mvn --offline --quiet test *` |
+| `build.gradle(.kts)` or `settings.gradle(.kts)` | `gradle --offline --quiet classes` on `.java`, `.kt`, `.kts` | `gradle --offline --quiet classes`, `gradle --offline --quiet test *` |
+| `pubspec.yaml` (Dart) | `dart analyze` on `.dart` | `dart analyze`, `dart test *` |
+| `pubspec.yaml` with Flutter | `flutter analyze --no-pub` on `.dart` | `flutter analyze --no-pub`, `flutter test --no-pub *` |
+| a `.csproj`, `.fsproj` or `.sln` (C#, F#) | `dotnet build --no-restore --nologo` on `.cs`, `.fs` | `dotnet build --no-restore *`, `dotnet test --no-restore *` |
+| `Package.swift` | `swift build --disable-automatic-resolution` on `.swift` | `swift build …`, `swift test …` with the same flag |
+| `composer.json` or a `.php` file | `php -l` on `.php` | `composer test` (with `composer.json`) |
+| `Gemfile`, `Rakefile` or a `.gemspec` | `ruby -c` on `.rb` | `bundle exec rake *` |
+| `CMakeLists.txt` (C, C++) | `cmake -S . -B .voff-cmake-check` (configure) on `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx`, `.cmake` | `cmake -S . -B build`, `cmake --build build *`, `ctest --test-dir build *` |
 
 `cargo check` and `tsc --noEmit` judge the whole project, so they run
 in a private copy of the working tree with the patch applied. A Rust or
@@ -63,6 +73,28 @@ commands too, so an agent can run them after its patch.
 
 A check is added only when its program is installed. A missing program
 would fail every patch it covers.
+
+Allowed commands run without a review, so the defaults stay offline where
+the tool allows it (`--offline`, `--no-restore`, `--no-pub`,
+`--disable-automatic-resolution`). `go build` may still download modules
+that are not in the module cache; remove it from the list if that matters
+for your project. A CMake project is only configured by the check:
+compiling needs your own build directory, which you run.
+
+### Suggestions for other languages
+
+For a language Voff has no defaults for, it reads the project's own files
+for build and test commands: Makefile targets named `build`, `test`,
+`check`, `lint`, `compile` or `verify`, `package.json` scripts with those
+names, and plain `run:` or `script:` steps of `.github/workflows/*` and
+`.gitlab-ci.yml` that name one of them. A step with shell syntax, a
+variable or a quote is skipped.
+
+They are written to `suggested_commands`, with where each was found. A
+suggestion is not allowed: proposed by an agent, it goes to review like any
+other command. You allow one by moving its `argv` to `allowed_commands`.
+`.voff` is a sensitive path, so no model can read or change the file, and
+no model can allow a command.
 
 ## Who approves what
 

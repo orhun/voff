@@ -40,6 +40,12 @@ macro_rules! typed_id {
 }
 typed_id!(SessionId, "ses");
 typed_id!(AgentId, "agt");
+
+impl AgentId {
+    /// The owner of a planned item that waits for the supervisor to give it
+    /// an agent by capability. No agent has this id.
+    pub const UNASSIGNED: Self = Self(Uuid::nil());
+}
 typed_id!(FormationId, "frm");
 typed_id!(TaskId, "tsk");
 typed_id!(MessageId, "msg");
@@ -322,6 +328,12 @@ impl WorkItem {
                 // once that prerequisite can complete.
                 TaskStatus::Failed,
                 TaskStatus::Queued
+            ) | (
+                // A completed root reopens when the user rejects one of its
+                // assumptions: it waits for the corrected work, then is
+                // accepted again.
+                TaskStatus::Completed,
+                TaskStatus::Running
             )
         );
         if !valid {
@@ -520,6 +532,27 @@ pub enum CanonicalEventKind {
         name: String,
         role: String,
     },
+    /// Voff created an agent from a capability template because no agent
+    /// of the team had the capability an item needs. The task is the item
+    /// it was created for.
+    AgentSpawned {
+        agent_id: AgentId,
+        name: String,
+        /// The template's capability.
+        capability: String,
+    },
+    /// An agent Voff created went idle after its milestone finished and was
+    /// disabled. Agents of the user's own team are never retired.
+    AgentRetired {
+        agent_id: AgentId,
+        reason: String,
+    },
+    /// The supervisor gave an item without an owner to an agent whose
+    /// capabilities match, when the item became ready.
+    ItemAssigned {
+        owner: AgentId,
+        reason: String,
+    },
     /// Automatic work on the task stopped and was handed to the reporting
     /// lead (or the user, for a root task): a budget was spent or retries
     /// stopped making progress. The task is Failed.
@@ -545,6 +578,19 @@ pub enum CanonicalEventKind {
         to_task: Option<TaskId>,
         reason: String,
     },
+    /// An item that kept failing moved one step up the escalation ladder
+    /// (retry with the same worker, a stronger model, another agent, the
+    /// Planner re-planning it, a person). A step that cannot apply is
+    /// recorded as skipped. Each step is taken at most once, in order.
+    LadderStep {
+        step: EscalationStep,
+        taken: bool,
+        detail: String,
+    },
+    /// One model call in the token ledger, attributed to the run, milestone,
+    /// item, role and purpose it was spent on. Recorded for every provider
+    /// call; the task is the item.
+    TokensSpent(TokenEntry),
     /// The user rejected a Planner's assumption (a decision with
     /// `assumption`). The work that relied on it verifies again.
     AssumptionRejected {
@@ -635,6 +681,75 @@ impl ContractKind {
 /// Longest message body, in characters.
 pub const MAX_MESSAGE_BODY_CHARS: usize = 2_000;
 
+/// The kind of action a question or an assumption is about: one of the
+/// kinds only a person approves, or none.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionCategory {
+    None,
+    Deletion,
+    Network,
+    Dependency,
+    Secrets,
+    Deploy,
+    OutsideWorkspace,
+    Irreversible,
+}
+
+impl ActionCategory {
+    /// Every category, `None` first.
+    pub const ALL: [Self; 8] = [
+        Self::None,
+        Self::Deletion,
+        Self::Network,
+        Self::Dependency,
+        Self::Secrets,
+        Self::Deploy,
+        Self::OutsideWorkspace,
+        Self::Irreversible,
+    ];
+
+    /// Its name in a tool's arguments.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Deletion => "deletion",
+            Self::Network => "network",
+            Self::Dependency => "dependency",
+            Self::Secrets => "secrets",
+            Self::Deploy => "deploy",
+            Self::OutsideWorkspace => "outside_workspace",
+            Self::Irreversible => "irreversible",
+        }
+    }
+
+    /// What it is about, for a sentence; `None` for the category none.
+    #[must_use]
+    pub const fn topic(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Deletion => Some("deletion"),
+            Self::Network => Some("network access"),
+            Self::Dependency => Some("a dependency change"),
+            Self::Secrets => Some("secrets"),
+            Self::Deploy => Some("a deploy"),
+            Self::OutsideWorkspace => Some("writing outside the workspace"),
+            Self::Irreversible => Some("an irreversible change"),
+        }
+    }
+}
+
+/// An action a question or an assumption refers to, in the shape of a
+/// tool call: the engine routes it through the policy's rule table.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReferencedAction {
+    pub tool: String,
+    /// The tool's arguments, as JSON.
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
 /// What a message between agents is for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -702,6 +817,15 @@ pub struct AgentMessage {
     /// Written by a person, not by an agent.
     #[serde(default)]
     pub by_person: bool,
+    /// The kind of action a question or an assumption is about, as Voff
+    /// classified it from the sender's category and the referenced
+    /// action's policy rule. A blocking question of a category other than
+    /// none is a person's to answer.
+    #[serde(default)]
+    pub category: Option<ActionCategory>,
+    /// The action a question or an assumption refers to, if any.
+    #[serde(default)]
+    pub action: Option<ReferencedAction>,
 }
 
 /// One tool call kept for later in its response's order.
@@ -931,6 +1055,134 @@ impl TaskGraph {
     }
 }
 
+/// A step of the escalation ladder after automatic repairs with the same
+/// worker are spent, in order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EscalationStep {
+    /// The same worker again, on the strong model tier.
+    StrongerModel,
+    /// Another capable agent, in a new session with a short handoff.
+    OtherAgent,
+    /// A root task's Planner again, in a new session that starts from a
+    /// short handoff instead of its earlier transcript.
+    NewSession,
+    /// The Planner splits the item or withdraws it with a reason.
+    Replan,
+    /// A person decides.
+    Person,
+}
+
+impl EscalationStep {
+    /// The steps of a work item.
+    pub const LADDER: [Self; 4] = [
+        Self::StrongerModel,
+        Self::OtherAgent,
+        Self::Replan,
+        Self::Person,
+    ];
+    /// The steps of a root task: it has no other agent to move to and no
+    /// Planner above it.
+    pub const ROOT_LADDER: [Self; 3] = [Self::StrongerModel, Self::NewSession, Self::Person];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StrongerModel => "stronger model",
+            Self::OtherAgent => "another agent",
+            Self::NewSession => "a new session",
+            Self::Replan => "Planner re-plans",
+            Self::Person => "a person decides",
+        }
+    }
+}
+
+/// What a model call was spent on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenCategory {
+    /// A Planner's turn: planning, amending, accepting.
+    Planning,
+    /// A turn spent only on messages to other agents.
+    Communication,
+    /// A worker's turn on its item.
+    Implementation,
+    /// A reviewer's verdict on an action or a recovery.
+    Review,
+    /// A turn after the item was automatically repaired.
+    Retry,
+    /// Shortening a transcript to fit the context window.
+    Condense,
+}
+
+impl TokenCategory {
+    pub const ALL: [Self; 6] = [
+        Self::Planning,
+        Self::Communication,
+        Self::Implementation,
+        Self::Review,
+        Self::Retry,
+        Self::Condense,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Planning => "planning",
+            Self::Communication => "communication",
+            Self::Implementation => "implementation",
+            Self::Review => "review",
+            Self::Retry => "retry",
+            Self::Condense => "condense",
+        }
+    }
+}
+
+/// Tokens of one or more model calls.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TokenCount {
+    /// Every input token, cached ones included.
+    pub input: u64,
+    /// Input tokens served from the provider's prompt cache.
+    pub cached_input: u64,
+    pub output: u64,
+}
+
+impl TokenCount {
+    /// Input and output tokens together.
+    #[must_use]
+    pub const fn total(self) -> u64 {
+        self.input.saturating_add(self.output)
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.input = self.input.saturating_add(other.input);
+        self.cached_input = self.cached_input.saturating_add(other.cached_input);
+        self.output = self.output.saturating_add(other.output);
+    }
+}
+
+/// One model call in the token ledger.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TokenEntry {
+    /// The root task of the run.
+    pub run: TaskId,
+    /// The milestone the call served, if the run has one at the time.
+    pub milestone: Option<MilestoneId>,
+    /// Its order in the run's plan, from 1.
+    pub milestone_order: Option<u16>,
+    /// The task the call was made for: the item, or the reviewed task.
+    pub item: TaskId,
+    /// The role of the agent that answered.
+    pub role: String,
+    pub category: TokenCategory,
+    pub model: String,
+    pub tokens: TokenCount,
+    /// The provider reported no usage, so the counts are estimated from
+    /// the characters sent and received.
+    pub estimated: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -948,12 +1200,15 @@ mod tests {
             .is_ok()
         );
         assert_eq!(
-            t.transition(TaskStatus::Running),
+            t.transition(TaskStatus::Ready),
             Err(DomainError::InvalidTransition {
                 from: TaskStatus::Completed,
-                to: TaskStatus::Running
+                to: TaskStatus::Ready
             })
         );
+        // A completed root reopens only to wait for corrected work, when
+        // the user rejects one of its assumptions.
+        assert!(t.transition(TaskStatus::Running).is_ok());
     }
     /// A task asking a blocking question waits, then continues, is
     /// cancelled, or fails when its budget is spent; it never finishes or
@@ -1172,6 +1427,10 @@ mod tests {
                         candidate,
                         TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Queued
                     );
+                // Completed -> Running: a completed root reopens for a
+                // rejected assumption.
+                let may_retry = may_retry
+                    || final_status == TaskStatus::Completed && candidate == TaskStatus::Running;
                 let mut attempt = task.clone();
                 assert_eq!(
                     attempt.transition(candidate).is_ok(),

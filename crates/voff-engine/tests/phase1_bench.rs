@@ -580,3 +580,48 @@ async fn exp6_meets_the_phase3_targets() {
         result.input_chars_total
     );
 }
+
+/// Phase 4 (A): EXP-6 spends no more than bench/phase3-result.json
+/// measured, in model calls and input characters (and so estimated
+/// tokens). `VOFF_BENCH_PHASE4_OUT` writes it to
+/// bench/phase4-result.json as `exp6`.
+#[tokio::test]
+async fn exp6_spends_no_more_than_phase3() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench");
+    let phase3: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("phase3-result.json")).unwrap())
+            .unwrap();
+    let phase3 = &phase3["exp6"];
+    let phase3_chars = phase3["input_chars_total"]["phase3"].as_u64().unwrap() as usize;
+    let phase3_calls = phase3["model_calls"]["phase3"].as_u64().unwrap() as usize;
+    let phase3_tokens = phase3["input_tokens_estimated"].as_u64().unwrap();
+    let result = run_exp6_with(0, Worker::Phase2).await;
+    let tokens = estimated_tokens(result.input_chars_total);
+    let report = serde_json::json!({
+        "model_calls": {"phase3": phase3_calls, "phase4": result.model_calls},
+        "input_chars_total": {
+            "phase3": phase3_chars,
+            "phase4": result.input_chars_total,
+            "phase4_against_phase3_percent":
+                ((result.input_chars_total as f64 / phase3_chars as f64 - 1.0) * 1000.0).round() / 10.0,
+        },
+        "input_tokens_estimated": {"phase3": phase3_tokens, "phase4": tokens},
+        "input_chars_by_role": result.input_chars_by_role,
+        "calls_by_role": result.calls_by_role,
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    if let Ok(path) = std::env::var("VOFF_BENCH_PHASE4_OUT") {
+        write_bench_section(&path, "exp6", report);
+    }
+    assert!(
+        result.model_calls <= phase3_calls,
+        "{} model calls",
+        result.model_calls
+    );
+    assert!(
+        result.input_chars_total <= phase3_chars,
+        "{} input characters against Phase 3's {phase3_chars}",
+        result.input_chars_total
+    );
+    assert!(tokens <= phase3_tokens);
+}

@@ -1,0 +1,159 @@
+{
+  "exp6": {
+    "calls_by_role": {
+      "lead": 2,
+      "review": 1,
+      "worker": 1
+    },
+    "input_chars_by_role": {
+      "lead": 21975,
+      "review": 7206,
+      "worker": 7536
+    },
+    "input_chars_total": {
+      "phase3": 37816,
+      "phase4": 36717,
+      "phase4_against_phase3_percent": -2.9
+    },
+    "input_tokens_estimated": {
+      "phase3": 10805,
+      "phase4": 10491
+    },
+    "model_calls": {
+      "phase3": 4,
+      "phase4": 4
+    }
+  },
+  "three_milestones": {
+    "input_chars": {
+      "limit": 345136,
+      "phase3": 340036,
+      "phase4": 343606
+    },
+    "input_tokens_estimated": {
+      "limit": 98629,
+      "phase3": 97172,
+      "phase4": 98192
+    },
+    "ledger": {
+      "by_category": [
+        {
+          "category": "planning",
+          "tokens": {
+            "cached_input": 3211,
+            "input": 12847,
+            "output": 392
+          }
+        },
+        {
+          "category": "implementation",
+          "tokens": {
+            "cached_input": 9974,
+            "input": 39924,
+            "output": 666
+          }
+        },
+        {
+          "category": "review",
+          "tokens": {
+            "cached_input": 8280,
+            "input": 33146,
+            "output": 396
+          }
+        }
+      ],
+      "by_milestone": [
+        {
+          "milestone": null,
+          "tokens": {
+            "cached_input": 3211,
+            "input": 12847,
+            "output": 392
+          }
+        },
+        {
+          "milestone": 1,
+          "tokens": {
+            "cached_input": 4513,
+            "input": 18072,
+            "output": 295
+          }
+        },
+        {
+          "milestone": 2,
+          "tokens": {
+            "cached_input": 4970,
+            "input": 19895,
+            "output": 290
+          }
+        },
+        {
+          "milestone": 3,
+          "tokens": {
+            "cached_input": 8771,
+            "input": 35103,
+            "output": 477
+          }
+        }
+      ],
+      "calls": 40,
+      "difference_from_reported_usage_percent": 0.0,
+      "provider": "scripted, synthetic usage: input = characters / 4",
+      "total": {
+        "cached_input": 21465,
+        "input": 85917,
+        "output": 1454
+      }
+    },
+    "limit": {
+      "over_phase3_percent": 1.5,
+      "reason": "Phase 4 B3 adds category and action to message.send, so a blocking question is classified by the policy rule of the action it refers to instead of its words. The increase is in the static tool schema, which providers can cache as a prefix; the limit was raised to 1.5% over Phase 3 by the user's decision."
+    },
+    "model_calls": {
+      "phase3": 40,
+      "phase4": 40
+    },
+    "per_milestone": {
+      "acceptance": {
+        "input_chars": 15725,
+        "input_tokens_estimated": 4493,
+        "input_tokens_estimated_by_role": {
+          "lead": 4493
+        },
+        "model_calls": 1
+      },
+      "milestone 1": {
+        "input_chars": 82987,
+        "input_tokens_estimated": 23717,
+        "input_tokens_estimated_by_role": {
+          "lead": 3062,
+          "review": 9251,
+          "worker": 11404
+        },
+        "model_calls": 11
+      },
+      "milestone 2": {
+        "input_chars": 91257,
+        "input_tokens_estimated": 26079,
+        "input_tokens_estimated_by_role": {
+          "lead": 3342,
+          "review": 10303,
+          "worker": 12434
+        },
+        "model_calls": 11
+      },
+      "milestone 3": {
+        "input_chars": 153637,
+        "input_tokens_estimated": 43903,
+        "input_tokens_estimated_by_role": {
+          "lead": 3786,
+          "review": 18326,
+          "worker": 21791
+        },
+        "model_calls": 17
+      }
+    },
+    "scenario": "three milestones: schema, API, UI with a failed gate repaired",
+    "token_estimate": "input characters / 3.5, rounded up per request"
+  }
+}

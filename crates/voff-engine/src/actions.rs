@@ -319,7 +319,9 @@ impl<R: Repository + 'static> Engine<R> {
             })
             .collect::<Vec<_>>();
         response.push(ProviderEvent::Completed);
-        Box::pin(self.process_response(id, &task, &agent, RunMode::Work, response))
+        // Queued calls were checked against the tools of the turn that
+        // made them.
+        Box::pin(self.process_response(id, &task, &agent, RunMode::Work, response, None))
             .await
             .map(|()| true)
     }

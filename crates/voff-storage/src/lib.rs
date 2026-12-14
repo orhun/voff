@@ -1725,7 +1725,10 @@ mod tests {
     }
     #[tokio::test]
     async fn sqlite_transcripts_survive_reopen() {
-        let path = std::env::temp_dir().join(format!("voff-tr-{}.db", uuid::Uuid::new_v4()));
+        // The directory, and the WAL files beside the database, go
+        // when the test ends, even if it fails.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voff-tr.db");
         let task = TaskId::new();
         {
             let r = SqliteRepository::open(&path).await.unwrap();
@@ -1744,7 +1747,6 @@ mod tests {
         let read = r.transcript(task).await.unwrap();
         assert_eq!(read.len(), 1);
         assert_eq!(read[0].cursor, 7);
-        let _ = std::fs::remove_file(path);
     }
     #[tokio::test]
     async fn memory_contract() {
@@ -1752,7 +1754,10 @@ mod tests {
     }
     #[tokio::test]
     async fn sqlite_contract_and_reopen() {
-        let path = std::env::temp_dir().join(format!("voff-{}.db", uuid::Uuid::new_v4()));
+        // The directory, and the WAL files beside the database, go
+        // when the test ends, even if it fails.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voff.db");
         {
             let r = SqliteRepository::open(&path).await.unwrap();
             contract(&r).await;
@@ -1761,12 +1766,14 @@ mod tests {
             let r = SqliteRepository::open(&path).await.unwrap();
             assert_eq!(r.tasks().await.unwrap().len(), 1);
         }
-        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
     async fn sqlite_uses_wal_with_normal_synchronous_mode() {
-        let path = std::env::temp_dir().join(format!("voff-sync-{}.db", uuid::Uuid::new_v4()));
+        // The directory, and the WAL files beside the database, go
+        // when the test ends, even if it fails.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voff-sync.db");
         let repository = SqliteRepository::open(&path).await.unwrap();
         let (journal_mode, synchronous) = repository
             .call(|connection| {
@@ -1784,12 +1791,14 @@ mod tests {
         assert_eq!(journal_mode, "wal");
         assert_eq!(synchronous, 1);
         drop(repository);
-        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
     async fn team_setting_survives_reopen() {
-        let path = std::env::temp_dir().join(format!("voff-team-{}.db", uuid::Uuid::new_v4()));
+        // The directory, and the WAL files beside the database, go
+        // when the test ends, even if it fails.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voff-team.db");
         {
             let repository = SqliteRepository::open(&path).await.unwrap();
             repository
@@ -1803,7 +1812,6 @@ mod tests {
             Some(r#"{"developers":2}"#)
         );
         drop(repository);
-        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
@@ -1841,7 +1849,10 @@ mod tests {
 
     #[tokio::test]
     async fn prompt_history_survives_reopen_and_is_workspace_scoped_and_bounded() {
-        let path = std::env::temp_dir().join(format!("voff-prompts-{}.db", uuid::Uuid::new_v4()));
+        // The directory, and the WAL files beside the database, go
+        // when the test ends, even if it fails.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voff-prompts.db");
         let workspace = std::path::Path::new("/workspace/one");
         {
             let repository = SqliteRepository::open(&path).await.unwrap();
@@ -1874,7 +1885,6 @@ mod tests {
         assert_eq!(history.first().map(String::as_str), Some("prompt 5"));
         assert_eq!(history.last().map(String::as_str), Some("prompt 204"));
         drop(repository);
-        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
@@ -1984,7 +1994,10 @@ mod tests {
     }
     #[tokio::test]
     async fn completed_task_graph_survives_reopen() {
-        let path = std::env::temp_dir().join(format!("voff-graph-{}.db", uuid::Uuid::new_v4()));
+        // The directory, and the WAL files beside the database, go
+        // when the test ends, even if it fails.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voff-graph.db");
         let (first_id, integration_id);
         {
             let r = SqliteRepository::open(&path).await.unwrap();
@@ -2030,6 +2043,5 @@ mod tests {
                 "worker evidence"
             );
         }
-        let _ = std::fs::remove_file(path);
     }
 }
