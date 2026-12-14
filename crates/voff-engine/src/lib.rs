@@ -575,7 +575,7 @@ impl<R: Repository + 'static> Engine<R> {
         self.workspace = Some(ScopedWorkspace::new(root, 1024 * 1024)?);
         self.executor = Some(ControlledExecutor::new(root)?);
         self.project_policy = ProjectPolicy::load(root)?;
-        Ok(self)
+        Ok(self.worktrees_by_default(root))
     }
     /// Route routine approvals and recoverable failures through the configured
     /// coordinator. Account/settings decisions remain human-owned.

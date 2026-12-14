@@ -1853,8 +1853,9 @@ impl<R: Repository + 'static> Engine<R> {
                 task.acceptance_criteria.len().saturating_sub(1)
             )));
         }
-        // A later patch anywhere in this shared session invalidates earlier
-        // verification. Failed and incomplete checks still fail closed.
+        // A later patch in the same working tree invalidates earlier
+        // verification: anywhere in the session when the tree is shared.
+        // Failed and incomplete checks still fail closed.
         let approvals = self.session_approvals().await?;
         let delegated_verification = has_integration_sibling(task, &tasks);
         // A task that delegated its work is verified by what its completed
@@ -1870,6 +1871,19 @@ impl<R: Repository + 'static> Engine<R> {
         let mut verification = false;
         let mut required_verification =
             (!delegated_verification && owner_can_verify).then_some(VerificationKind::Tests);
+        // With worktrees, only a patch in this task's own tree voids what
+        // it verified; a sibling's patch lands in another tree.
+        let own_tree = self.tree_key(task).await?;
+        let mut patches_here = HashSet::new();
+        if own_tree.is_some() {
+            for approval in approvals.iter().filter(|a| a.action == "file.patch") {
+                if let Some(patcher) = tasks.iter().find(|t| t.id == approval.task_id)
+                    && self.tree_key(patcher).await? == own_tree
+                {
+                    patches_here.insert(approval.id);
+                }
+            }
+        }
         for event in self.session_log().await?.iter() {
             match &event.kind {
                 CanonicalEventKind::ApprovalDecided {
@@ -1877,7 +1891,8 @@ impl<R: Repository + 'static> Engine<R> {
                     decision: ApprovalDecision::ApprovedOnce,
                 } if approvals
                     .iter()
-                    .any(|a| a.id == *approval_id && a.action == "file.patch") =>
+                    .any(|a| a.id == *approval_id && a.action == "file.patch")
+                    && (own_tree.is_none() || patches_here.contains(approval_id)) =>
                 {
                     if !delegated_verification {
                         if required_verification.is_none() {
