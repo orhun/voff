@@ -13,7 +13,10 @@
 //! stronger tier configured, no other capable agent) is recorded as
 //! skipped. Each step starts with fresh repair and progress counts; the
 //! turn and token budgets stay whole-item safety nets.
-//! Root tasks have no Planner above them and go straight to a person.
+//!
+//! A root task has no other agent and no Planner above it: its Planner
+//! retries on a stronger model, then in a new session that starts from a
+//! handoff instead of its transcript, and only then a person decides.
 //!
 //! Another agent is chosen by capability and load (see `org`); when the
 //! team has none, one is created from a capability template, and the step
@@ -75,7 +78,8 @@ impl<R: Repository + 'static> Engine<R> {
         task: &Task,
         reason: String,
     ) -> Result<(), EngineError> {
-        if task.parent.is_none() || task.work.is_none() {
+        let root = task.parent.is_none();
+        if !root && task.work.is_none() {
             return Box::pin(self.fail_and_escalate(task.id, reason)).await;
         }
         let events = self.session_log().await?;
@@ -83,11 +87,15 @@ impl<R: Repository + 'static> Engine<R> {
             .into_iter()
             .map(|(step, _)| step)
             .collect::<HashSet<_>>();
-        for step in [
-            EscalationStep::StrongerModel,
-            EscalationStep::OtherAgent,
-            EscalationStep::Replan,
-        ] {
+        let ladder = if root {
+            &EscalationStep::ROOT_LADDER[..]
+        } else {
+            &EscalationStep::LADDER[..]
+        };
+        for &step in ladder
+            .iter()
+            .filter(|step| **step != EscalationStep::Person)
+        {
             if recorded.contains(&step) {
                 continue;
             }
@@ -96,6 +104,7 @@ impl<R: Repository + 'static> Engine<R> {
                     Box::pin(self.to_stronger_model(task, &reason)).await?
                 }
                 EscalationStep::OtherAgent => Box::pin(self.to_other_agent(task, &reason)).await?,
+                EscalationStep::NewSession => Box::pin(self.to_new_session(task, &reason)).await?,
                 _ => Box::pin(self.to_planner(task, &reason)).await?,
             };
             match outcome {
@@ -118,7 +127,11 @@ impl<R: Repository + 'static> Engine<R> {
 
     async fn to_stronger_model(&self, task: &Task, reason: &str) -> Result<Outcome, EngineError> {
         let agent = self.agent_or_default(task.owner).await?;
-        let purpose = routing::CallPurpose::Implementation;
+        let purpose = if task.parent.is_none() {
+            routing::CallPurpose::Planning
+        } else {
+            routing::CallPurpose::Implementation
+        };
         let Some((current, source)) = self.model_routing.route(purpose, &agent, false) else {
             return Ok(Outcome::Skipped("no model tiers are configured".into()));
         };
@@ -269,6 +282,29 @@ impl<R: Repository + 'static> Engine<R> {
             },
             check.unwrap_or_else(|| "none".into())
         ))
+    }
+
+    /// A root task's Planner again, in a new session: the next turn starts
+    /// from the objective and a short handoff, not the earlier transcript.
+    async fn to_new_session(&self, task: &Task, reason: &str) -> Result<Outcome, EngineError> {
+        let handoff = Box::pin(self.handoff_summary(
+            task,
+            "Voff restarted this task in a new session after it kept failing",
+            reason,
+        ))
+        .await?;
+        Box::pin(self.record(
+            Some(task.id),
+            CanonicalEventKind::LadderStep {
+                step: EscalationStep::NewSession,
+                taken: true,
+                detail: "the earlier transcript is dropped; a short handoff carries on".into(),
+            },
+        ))
+        .await?;
+        self.repo.replace_transcript(task.id, Vec::new()).await?;
+        Box::pin(self.request_step_review(task, &handoff, None)).await?;
+        Ok(Outcome::Taken)
     }
 
     /// A step changes how the task runs (its model, owner or session); its

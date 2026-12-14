@@ -32,6 +32,11 @@ small = "Helper"
 # Optional: a role (an agent's name or role) that always uses one model.
 [models.pin]
 Builder = "Lead"
+
+# Optional: a purpose on another tier than its default (planning,
+# implementation, review, sensitive_review, condense, status).
+[models.purpose]
+planning = "mid"
 ```
 
 ## Which tier answers which call
@@ -61,4 +66,15 @@ is there for when they use one.
   small, mid → strong → small, small → mid → strong. With a single tier
   configured, every call uses that model.
 - Without a `[models]` table, every agent uses its own provider and model.
-- A tier or pin that names an unknown agent is a configuration error.
+- A tier or pin that names an unknown agent is a configuration error; so
+  is an unknown purpose or tier under `[models.purpose]`.
+
+## The stronger model step
+
+The escalation ladder's first step moves a failing task to the strong
+tier. An item is moved from its implementation tier; a root task's Planner
+from its planning tier. When the task already runs on the strongest
+configured model (planning is on the strong tier by default), or its role
+is pinned, the step is skipped with that reason and the next one is taken.
+A root task then continues in a new session that starts from a short
+handoff instead of its transcript, and only after that a person decides.

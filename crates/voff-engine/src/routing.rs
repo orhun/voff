@@ -88,12 +88,24 @@ pub struct ModelRouting {
     pub tiers: HashMap<ModelTier, ModelRoute>,
     /// Agent name or role → its fixed route.
     pub pins: HashMap<String, ModelRoute>,
+    /// A purpose's tier when the configuration overrides its default, for
+    /// example planning on the mid tier to save cost.
+    pub purposes: HashMap<CallPurpose, ModelTier>,
 }
 
 impl ModelRouting {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.tiers.is_empty() && self.pins.is_empty()
+    }
+
+    /// The tier `purpose` uses: the configured override, else its default.
+    #[must_use]
+    pub fn tier_for(&self, purpose: CallPurpose) -> ModelTier {
+        self.purposes
+            .get(&purpose)
+            .copied()
+            .unwrap_or_else(|| purpose.default_tier())
     }
 
     /// The configured tier nearest to `tier`, if any is configured.
@@ -124,7 +136,7 @@ impl ModelRouting {
         let tier = if stronger {
             ModelTier::Strong
         } else {
-            purpose.default_tier()
+            self.tier_for(purpose)
         };
         self.nearest(tier)
             .map(|(tier, route)| (route.clone(), RouteSource::Tier(tier)))
@@ -204,6 +216,7 @@ mod tests {
                 (ModelTier::Small, route("small")),
             ]),
             pins: HashMap::new(),
+            purposes: HashMap::new(),
         }
     }
 
@@ -277,6 +290,7 @@ mod tests {
                 (ModelTier::Small, route("small")),
             ]),
             pins: HashMap::new(),
+            purposes: HashMap::new(),
         };
         assert_eq!(
             model(&routing, CallPurpose::Implementation, false).as_deref(),

@@ -25,6 +25,7 @@ fn tiers(list: &[(ModelTier, &str)]) -> ModelRouting {
             .map(|(tier, model)| (*tier, route(model)))
             .collect(),
         pins: HashMap::new(),
+        purposes: HashMap::new(),
     }
 }
 
