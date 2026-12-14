@@ -2378,6 +2378,18 @@ fn format_event(kind: &CanonicalEventKind) -> String {
                 truncate_text(&sanitize(reason), 160)
             ),
         },
+        CanonicalEventKind::ContractVersioned {
+            name,
+            kind,
+            version,
+            digest,
+            ..
+        } => format!(
+            "contract contracts/{} ({}) is now version {version} · {}",
+            sanitize(name),
+            kind.as_str(),
+            digest.chars().take(12).collect::<String>()
+        ),
         CanonicalEventKind::ItemWithdrawn { reason, .. } => {
             format!("removed from the plan: {}", truncate_text(reason, 160))
         }
@@ -7914,6 +7926,18 @@ mod tests {
             }),
             Some("? Awaiting answer")
         );
+        let text = format_event(&CanonicalEventKind::ContractVersioned {
+            name: "api.json".into(),
+            kind: voff_core::ContractKind::Openapi,
+            version: 2,
+            digest: "0123456789abcdef".into(),
+            content: "{}".into(),
+            proposal: None,
+        });
+        assert_eq!(
+            text,
+            "contract contracts/api.json (openapi) is now version 2 · 0123456789ab"
+        );
         let text = format_event(&CanonicalEventKind::MessageEscalated {
             message: voff_core::AgentMessageId::new(),
             to_task: None,
@@ -9788,6 +9812,7 @@ mod tests {
                 owned_paths: vec!["backend".into()],
                 acceptance_criteria: vec!["API responds".into()],
                 checks: Vec::new(),
+                contract_refs: Vec::new(),
             },
             DelegationProposal {
                 target_agent: frontend_agent.name.clone(),
@@ -9795,6 +9820,7 @@ mod tests {
                 owned_paths: vec!["frontend".into()],
                 acceptance_criteria: vec!["UI calls API".into()],
                 checks: Vec::new(),
+                contract_refs: Vec::new(),
             },
         ];
         app.approvals = proposals
@@ -9866,6 +9892,7 @@ mod tests {
                 owned_paths: vec!["backend".into()],
                 acceptance_criteria: vec!["API responds".into()],
                 checks: Vec::new(),
+                contract_refs: Vec::new(),
             },
             DelegationProposal {
                 target_agent: "Frontend".into(),
@@ -9873,6 +9900,7 @@ mod tests {
                 owned_paths: vec!["frontend".into()],
                 acceptance_criteria: vec!["UI calls API".into()],
                 checks: Vec::new(),
+                contract_refs: Vec::new(),
             },
         ];
         app.approvals = proposals

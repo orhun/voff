@@ -723,6 +723,16 @@ impl<R: Repository + 'static> Engine<R> {
     ) -> Result<(Vec<PatchProposal>, Option<String>), EngineError> {
         let mut proposals = Vec::new();
         for patch in args.into_patches() {
+            if contracts::is_contract_path(&patch.path) {
+                return Ok((
+                    proposals,
+                    Some(format!(
+                        "{}: {}",
+                        patch.path.display(),
+                        contracts::CONTRACT_PATCH_REFUSED
+                    )),
+                ));
+            }
             if !integrated::task_owns_path(task, &patch.path) {
                 return Err(ToolError::OutsideWorkspace.into());
             }

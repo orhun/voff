@@ -285,6 +285,33 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(false)
     }
 
+    /// Commit a contract file the Planner published into its run's
+    /// integration branch, so items that start later see it. Without
+    /// worktrees the file is already in the shared workspace.
+    pub(super) async fn commit_contract(
+        &self,
+        planner: &Task,
+        path: &Path,
+        name: &str,
+        version: u32,
+    ) -> Result<(), EngineError> {
+        let Some(worktrees) = &self.worktrees else {
+            return Ok(());
+        };
+        let root = self.work_root(planner).await?;
+        let guard = worktrees.repository();
+        let Some(git) = guard.as_ref() else {
+            return Ok(());
+        };
+        git.commit_paths(
+            &root,
+            &[path.to_path_buf()],
+            &format!("voff: contract {name} v{version}"),
+        )
+        .map_err(git_error)?;
+        Ok(())
+    }
+
     /// Run an approved `workspace.git_init`.
     pub(super) fn initialize_repository(&self) -> Result<(), EngineError> {
         let worktrees = self

@@ -2,8 +2,8 @@
 //!
 //! A work task sends a question, answer, blocker, interface change
 //! proposal, decision or status report with `message.send`. The engine
-//! routes it: a question to the task it names, else to the sender's
-//! Planner; blockers, proposals and status reports to the Planner; answers
+//! routes it: a question to the task it names, else to the Planner that
+//! owns the contract it is about, else to the sender's Planner; blockers, proposals and status reports to the Planner; answers
 //! and decisions to the sender of the message they reply to. A recipient
 //! that has stopped is replaced by its own Planner. The recipient sees its
 //! unread messages as a tool result at its next turn (on a first turn, in
@@ -173,7 +173,23 @@ fn route(
     match args.kind {
         MessageKind::Question => {
             let Some(to) = args.to.as_deref() else {
-                return planner().map(|to| (to, None));
+                // A question about a contract goes to the Planner that owns it.
+                let owner = args
+                    .contract
+                    .as_deref()
+                    .and_then(|name| contracts::latest(events).remove(name.trim()))
+                    .map(|contract| contract.owner)
+                    .filter(|owner| {
+                        *owner != sender.id
+                            && root_of(*owner, tasks) == root_of(sender.id, tasks)
+                            && tasks
+                                .iter()
+                                .any(|task| task.id == *owner && !task.status.is_terminal())
+                    });
+                return match owner {
+                    Some(owner) => Ok((owner, None)),
+                    None => planner().map(|to| (to, None)),
+                };
             };
             let to = to
                 .trim()
@@ -748,6 +764,46 @@ mod tests {
         b.status = TaskStatus::Completed;
         let tasks = vec![lead.clone(), a.clone(), b];
         assert_eq!(route(&a, to_b, &tasks, &[]), Ok(lead.id));
+    }
+
+    /// A question about a contract goes to the Planner that owns it, even
+    /// when the asker's own Planner is another one; if the owner has
+    /// stopped, it goes to the asker's Planner.
+    #[test]
+    fn a_contract_question_goes_to_the_contracts_owner() {
+        let lead = task(None);
+        let sub = task(Some(&lead));
+        let a = task(Some(&sub));
+        let tasks = vec![lead.clone(), sub.clone(), a.clone()];
+        let published = CanonicalEvent {
+            id: EventId::new(),
+            session_id: SessionId::new(),
+            task_id: Some(lead.id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::ContractVersioned {
+                name: "api.json".into(),
+                kind: ContractKind::Openapi,
+                version: 1,
+                digest: String::new(),
+                content: String::new(),
+                proposal: None,
+            },
+        };
+        let events = vec![published];
+        let ask = |contract: Option<&str>, tasks: &[Task]| {
+            let mut json = serde_json::json!({"kind": "question", "body": "?"});
+            if let Some(contract) = contract {
+                json["contract"] = contract.into();
+            }
+            route(&a, &args(json), tasks, &events).map(|(to, _)| to)
+        };
+        assert_eq!(ask(Some("api.json"), &tasks), Ok(lead.id));
+        assert_eq!(ask(None, &tasks), Ok(sub.id));
+        assert_eq!(ask(Some("other.json"), &tasks), Ok(sub.id));
+        let mut stopped = lead.clone();
+        stopped.status = TaskStatus::Completed;
+        let tasks = vec![stopped, sub.clone(), a.clone()];
+        assert_eq!(ask(Some("api.json"), &tasks), Ok(sub.id));
     }
 
     #[test]

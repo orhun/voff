@@ -2,6 +2,7 @@
 mod actions;
 mod amend;
 mod budget;
+mod contracts;
 mod coordination;
 mod integrated;
 mod loops;
@@ -474,6 +475,9 @@ pub struct DelegationProposal {
     /// Commands (argv) that show the item is done.
     #[serde(default)]
     pub checks: Vec<Vec<String>>,
+    /// Contracts (names under `contracts/`) the item builds against.
+    #[serde(default)]
+    pub contract_refs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -2758,7 +2762,9 @@ impl<R: Repository + 'static> Engine<R> {
                 let artifacts = self.session_artifacts().await?;
                 let mut proposals = Vec::new();
                 for args in args.into_patches() {
-                    if !integrated::task_owns_path(&task, &args.path) {
+                    if !integrated::task_owns_path(&task, &args.path)
+                        || contracts::is_contract_path(&args.path)
+                    {
                         return Err(ToolError::OutsideWorkspace.into());
                     }
                     let artifact = artifacts
@@ -4781,6 +4787,7 @@ mod tests {
                     owned_paths: Vec::new(),
                     acceptance_criteria: vec!["verified".into()],
                     checks: Vec::new(),
+                    contract_refs: Vec::new(),
                 }],
             )
             .await
@@ -5153,7 +5160,7 @@ mod tests {
             .unwrap();
         original.milestone = Some(MilestoneId::new());
         original.capabilities = vec!["file.patch".into()];
-        original.contract_refs = vec![ArtifactId::new()];
+        original.contract_refs = vec!["api.json".into()];
         original.checks = vec![CheckCommand {
             program: "cargo".into(),
             args: vec!["check".into()],
@@ -6133,6 +6140,7 @@ mod tests {
                 owned_paths: vec![PathBuf::from("backend")],
                 acceptance_criteria: vec!["API responds".into()],
                 checks: Vec::new(),
+                contract_refs: Vec::new(),
             },
             DelegationProposal {
                 target_agent: frontend.name.clone(),
@@ -6140,6 +6148,7 @@ mod tests {
                 owned_paths: vec![PathBuf::from("frontend")],
                 acceptance_criteria: vec!["UI calls API".into()],
                 checks: Vec::new(),
+                contract_refs: Vec::new(),
             },
         ];
 

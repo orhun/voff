@@ -215,9 +215,10 @@ pub struct WorkItem {
     /// Tools the owner must have to do this item.
     #[serde(default)]
     pub capabilities: Vec<String>,
-    /// Published contracts (artifacts) this item builds against.
+    /// Contracts (names under `contracts/`) this item builds against. A
+    /// new version of one voids the item's verification.
     #[serde(default)]
-    pub contract_refs: Vec<ArtifactId>,
+    pub contract_refs: Vec<String>,
     /// Runnable checks that show this item is done.
     #[serde(default)]
     pub checks: Vec<CheckCommand>,
@@ -540,6 +541,69 @@ pub enum CanonicalEventKind {
     ActionsQueued {
         actions: Vec<QueuedAction>,
     },
+    /// A version of a contract file (`contracts/<name>`) was published by
+    /// the Planner that owns it (the event's task). `proposal` is the
+    /// interface change proposal it accepts, if any.
+    ContractVersioned {
+        name: String,
+        kind: ContractKind,
+        version: u32,
+        /// SHA-256 of `content`.
+        digest: String,
+        content: String,
+        #[serde(default)]
+        proposal: Option<AgentMessageId>,
+    },
+}
+
+/// Workspace directory of contract files. They belong to the Planner:
+/// workers propose changes, they never patch them.
+pub const CONTRACTS_DIR: &str = "contracts";
+/// Largest contract file, in bytes.
+pub const MAX_CONTRACT_BYTES: usize = 32 * 1024;
+
+/// What a contract file describes, and so how it is parse-checked.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContractKind {
+    Openapi,
+    Sql,
+    RustTrait,
+    TsTypes,
+    Prose,
+}
+
+impl ContractKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Openapi => "openapi",
+            Self::Sql => "sql",
+            Self::RustTrait => "rust-trait",
+            Self::TsTypes => "ts-types",
+            Self::Prose => "prose",
+        }
+    }
+
+    /// The kind a contract file's name suggests.
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".sql") {
+            Self::Sql
+        } else if lower.ends_with(".rs") {
+            Self::RustTrait
+        } else if lower.ends_with(".ts") {
+            Self::TsTypes
+        } else if [".yaml", ".yml", ".json"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+        {
+            Self::Openapi
+        } else {
+            Self::Prose
+        }
+    }
 }
 /// Longest message body, in characters.
 pub const MAX_MESSAGE_BODY_CHARS: usize = 2_000;
