@@ -545,6 +545,12 @@ pub enum CanonicalEventKind {
         to_task: Option<TaskId>,
         reason: String,
     },
+    /// The user rejected a Planner's assumption (a decision with
+    /// `assumption`). The work that relied on it verifies again.
+    AssumptionRejected {
+        decision: AgentMessageId,
+        reason: String,
+    },
     /// Tool calls of one response that wait behind a pending approval; they
     /// run in order once it is decided, without another model call. An
     /// empty list clears the queue.
@@ -685,6 +691,17 @@ pub struct AgentMessage {
     /// A decision on an interface change proposal: accepted or rejected.
     #[serde(default)]
     pub accepted: Option<bool>,
+    /// A Planner's decision on a question it could not answer for certain:
+    /// a reversible assumption, listed at root acceptance, that the user
+    /// may reject later.
+    #[serde(default)]
+    pub assumption: bool,
+    /// Why the assumption is reasonable.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Written by a person, not by an agent.
+    #[serde(default)]
+    pub by_person: bool,
 }
 
 /// One tool call kept for later in its response's order.

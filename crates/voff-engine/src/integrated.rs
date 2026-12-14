@@ -1942,7 +1942,9 @@ impl<R: Repository + 'static> Engine<R> {
         // accepted only once completed work carries them, and the items
         // withdrawn are listed with their reasons.
         if task.parent.is_none() {
-            let withdrawn = milestones::withdrawn_items(task, &tasks, &self.session_log().await?);
+            let log = self.session_log().await?;
+            let assumptions = messages::assumptions(task.id, &tasks, &log);
+            let withdrawn = milestones::withdrawn_items(task, &tasks, &log);
             if let Some(open) = withdrawn.iter().find(|w| !w.uncovered.is_empty()) {
                 return Err(invalid(format!(
                     "item {} \"{}\" was withdrawn ({}), and its criteria are not met by completed work: {}. Withdrawing an item does not meet them; add an item that delivers them (covers) and complete it first",
@@ -1961,6 +1963,13 @@ impl<R: Repository + 'static> Engine<R> {
                         w.item.objective.lines().next().unwrap_or_default(),
                         w.reason
                     ));
+                }
+            }
+            // Every assumption a Planner made is listed with its reason.
+            if !assumptions.is_empty() {
+                summary.push_str("\n\nAssumptions:");
+                for assumption in &assumptions {
+                    summary.push_str(&format!("\n- {}", assumption.line()));
                 }
             }
         }

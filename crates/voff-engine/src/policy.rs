@@ -674,6 +674,98 @@ pub const RULES: &[Rule] = &[
     ),
 ];
 
+/// Topics only a person decides, with phrases that name them in a
+/// question or an assumption. The same kinds of action go to a person in
+/// the rule table above: a Planner may not assume them.
+const PERSON_TOPICS: &[(&str, &[&str])] = &[
+    (
+        "deletion",
+        &[
+            "delete",
+            "deleting",
+            "deletion",
+            "drop table",
+            "drop the",
+            "rm -rf",
+            "wipe",
+            "truncate",
+            "purge",
+        ],
+    ),
+    (
+        "network access",
+        &[
+            "network",
+            "internet",
+            "http request",
+            "download",
+            "upload",
+            "external api",
+            "external service",
+        ],
+    ),
+    (
+        "a dependency change",
+        &[
+            "dependency",
+            "dependencies",
+            "cargo add",
+            "npm install",
+            "pip install",
+            "add a crate",
+            "add a package",
+            "upgrade the package",
+            "library version",
+        ],
+    ),
+    (
+        "secrets",
+        &[
+            "secret",
+            "password",
+            "api key",
+            "access token",
+            "auth token",
+            "credential",
+            "private key",
+        ],
+    ),
+    (
+        "a deploy",
+        &["deploy", "production", "go live", "release to"],
+    ),
+    (
+        "writing outside the workspace",
+        &[
+            "outside the workspace",
+            "home directory",
+            "system file",
+            "/etc/",
+        ],
+    ),
+    (
+        "an irreversible change",
+        &[
+            "irreversible",
+            "cannot be undone",
+            "can't be undone",
+            "permanently",
+            "force push",
+            "force-push",
+        ],
+    ),
+];
+
+/// The topic of `text` that only a person decides, if it names one.
+#[must_use]
+pub fn person_topic(text: &str) -> Option<&'static str> {
+    let text = text.to_lowercase();
+    PERSON_TOPICS
+        .iter()
+        .find(|(_, phrases)| phrases.iter().any(|phrase| text.contains(phrase)))
+        .map(|(topic, _)| *topic)
+}
+
 /// Route an action through the rule table. An action no rule names goes
 /// to a person.
 #[must_use]
@@ -1330,6 +1422,34 @@ mod tests {
     }
 
     /// One row per rule: the facts, the route and the rule that decides.
+    #[test]
+    fn person_topics_are_named_in_questions_and_assumptions() {
+        for (text, topic) in [
+            ("May I delete the old rows?", "deletion"),
+            ("Should the api call an external service?", "network access"),
+            ("Can we add a crate for JSON?", "a dependency change"),
+            ("Where is the API key kept?", "secrets"),
+            ("Deploy it when done?", "a deploy"),
+            (
+                "Write the cache to my home directory?",
+                "writing outside the workspace",
+            ),
+            (
+                "This migration cannot be undone; go ahead?",
+                "an irreversible change",
+            ),
+        ] {
+            assert_eq!(person_topic(text), Some(topic), "{text}");
+        }
+        for text in [
+            "Newline or not?",
+            "Which file does the ui read the value from?",
+            "Should value be a number or a string?",
+        ] {
+            assert_eq!(person_topic(text), None, "{text}");
+        }
+    }
+
     #[test]
     fn rule_table() {
         let rows: Vec<(ActionFacts, Route, &str)> = vec![
