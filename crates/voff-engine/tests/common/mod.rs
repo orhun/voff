@@ -192,6 +192,25 @@ pub fn invalid_review() -> Response {
     call("workflow.decide", serde_json::json!({"approve":true}))
 }
 
+/// A `message.send` call.
+pub fn send(args: serde_json::Value) -> Response {
+    call("message.send", args)
+}
+
+/// IDs of the messages delivered to this call's task, oldest first.
+pub fn received_messages(call: &Call<'_>) -> Vec<String> {
+    call.transcript
+        .match_indices("\nmessage amg_")
+        .map(|(at, _)| {
+            call.transcript[at + "\nmessage ".len()..]
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
 pub fn blocked(reason: &str) -> Response {
     call("task.blocked", serde_json::json!({ "reason": reason }))
 }

@@ -2352,6 +2352,14 @@ fn format_event(kind: &CanonicalEventKind) -> String {
         CanonicalEventKind::DependencyRemoved { task, depends_on } => {
             format!("dependency removed: {task} no longer waits for {depends_on}")
         }
+        CanonicalEventKind::MessageSent { message } => format!(
+            "{} {} -> {}{}: {}",
+            message.kind.as_str().replace('_', " "),
+            short_task_id(message.from_task),
+            short_task_id(message.to_task),
+            if message.blocking { " (blocking)" } else { "" },
+            truncate_text(&sanitize(&message.body), 160)
+        ),
         CanonicalEventKind::ItemWithdrawn { reason, .. } => {
             format!("removed from the plan: {}", truncate_text(reason, 160))
         }
@@ -7851,6 +7859,27 @@ mod tests {
             .collect::<String>();
         assert!(rendered.contains("Describe a task first."), "{rendered}");
         assert!(!rendered.contains("Action unavailable"), "{rendered}");
+    }
+
+    /// A message between agents reads as words in the activity log, with
+    /// its kind, direction and body; the body is sanitized.
+    #[test]
+    fn a_message_reads_as_text_in_the_activity_log() {
+        let message = voff_core::AgentMessage {
+            id: voff_core::AgentMessageId::new(),
+            from_task: voff_core::TaskId::new(),
+            from_agent: AgentId::new(),
+            to_task: voff_core::TaskId::new(),
+            kind: voff_core::MessageKind::InterfaceChangeProposal,
+            body: "rename the field\u{1b}[31m count".into(),
+            reply_to: None,
+            blocking: true,
+            contract: None,
+        };
+        let text = format_event(&CanonicalEventKind::MessageSent { message });
+        assert!(text.starts_with("interface change proposal "), "{text}");
+        assert!(text.contains("(blocking): rename the field"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod budget;
 mod coordination;
 mod integrated;
 mod loops;
+mod messages;
 mod milestones;
 mod policy;
 mod projection;
@@ -19,6 +20,7 @@ pub use coordination::{
     CHILD_COMPLETED_PREFIX, DEPENDENCY_FAILED_PREFIX, INTERRUPTED_REVIEW_PREFIX,
 };
 pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
+pub use messages::UNTRUSTED_MESSAGE_NOTE;
 pub use policy::{
     PROJECT_POLICY_PATH, PatchCheck, ProjectPolicy, default_project_policy,
     write_default_project_policy,
@@ -1267,6 +1269,7 @@ impl<R: Repository + 'static> Engine<R> {
             {
                 tools.push(amend::amend_tool(&delegation_target_names));
             }
+            tools.push(messages::message_tool());
             if task.parent.is_none()
                 && task.requested_target.is_none()
                 && self.team_lead == Some(agent.id)
@@ -1382,6 +1385,11 @@ impl<R: Repository + 'static> Engine<R> {
                 .collect::<Vec<_>>()
                 .join("\n");
             let user_content = prompts::acceptance_criteria(&user_content, &criteria);
+            let user_content = if session::uses_session(&task, mode) {
+                Box::pin(self.with_inbox(task.id, user_content)).await?
+            } else {
+                user_content
+            };
             let messages = vec![
                 CanonicalMessage {
                     id: MessageId::new(),
@@ -1551,6 +1559,7 @@ impl<R: Repository + 'static> Engine<R> {
     ) -> Result<(), EngineError> {
         let mut waiting_approval = false;
         let mut inspected_workspace = false;
+        let mut messages_sent = false;
         let mut response_text = String::new();
         // Slow project checks run before the approval lock, so other tasks'
         // approvals are not held up while they run.
@@ -1603,6 +1612,9 @@ impl<R: Repository + 'static> Engine<R> {
                     || task.work.is_some()
                         && call.name == "plan.amend"
                         && agent.tools.iter().any(|tool| tool == "task.delegate")
+                    || task.work.is_some()
+                        && mode == RunMode::Work
+                        && call.name == messages::MESSAGE_TOOL
                     || call.name == "task.answer"
                         && task.work.is_some()
                         && task.parent.is_none()
@@ -1661,6 +1673,8 @@ impl<R: Repository + 'static> Engine<R> {
                     continue;
                 }
                 match call.name.as_str() {
+                    // Routed and checked when sent; problems are feedback.
+                    messages::MESSAGE_TOOL => {}
                     "review.request" if task.work.is_some() => {
                         return Err(EngineError::InvalidDelegationPlan(
                             "use one contract-first task.delegate plan including integration"
@@ -1845,6 +1859,16 @@ impl<R: Repository + 'static> Engine<R> {
                         }
                         self.transition(id, TaskStatus::Blocked).await?;
                         waiting_approval = true;
+                        continue;
+                    }
+                    if request.name == messages::MESSAGE_TOOL {
+                        match Box::pin(self.send_message(task, &request.arguments_json)).await? {
+                            messages::Sent::Delivered => messages_sent = true,
+                            messages::Sent::Refused(note) => {
+                                self.protocol_feedback(id, &[note]).await?;
+                                inspected_workspace = true;
+                            }
+                        }
                         continue;
                     }
                     if request.name == "task.answer" {
@@ -2258,6 +2282,10 @@ impl<R: Repository + 'static> Engine<R> {
         }
         if !waiting_approval {
             if inspected_workspace || !notes.is_empty() {
+                self.transition(id, TaskStatus::Ready).await?;
+                return Ok(());
+            }
+            if messages_sent {
                 self.transition(id, TaskStatus::Ready).await?;
                 return Ok(());
             }
