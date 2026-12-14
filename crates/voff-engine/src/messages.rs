@@ -8,7 +8,9 @@
 //! that has stopped is replaced by its own Planner. The recipient sees its
 //! unread messages as a tool result at its next turn (on a first turn, in
 //! its first message), marked as untrusted data: a message never changes
-//! anyone's tools, owned paths or permissions.
+//! anyone's tools, owned paths or permissions. A Planner waiting on its
+//! items is given a turn when a message other than a status report reaches
+//! it, also in the middle of a milestone.
 use super::*;
 
 /// First line of every delivered message.
@@ -185,6 +187,16 @@ fn route(
     }
 }
 
+/// Messages that give a waiting Planner a turn, at or after `from`.
+fn wakes(task: TaskId, events: &[CanonicalEvent], from: usize) -> bool {
+    events.iter().skip(from).any(|event| match &event.kind {
+        CanonicalEventKind::MessageSent { message } => {
+            message.to_task == task && message.kind != MessageKind::StatusReport
+        }
+        _ => false,
+    })
+}
+
 /// One message as the recipient reads it.
 fn delivered(message: &AgentMessage, note: Option<&str>) -> String {
     let mut header = format!(
@@ -303,6 +315,85 @@ impl<R: Repository + 'static> Engine<R> {
         ))
         .await?;
         Ok(Sent::Delivered)
+    }
+
+    /// Whether `task` has live children, so it waits for them as their
+    /// Planner rather than doing work of its own.
+    pub(super) async fn plans_live_children(&self, task: TaskId) -> Result<bool, EngineError> {
+        let tasks = self.session_tasks().await?;
+        Ok(tasks
+            .iter()
+            .filter(|child| child.parent == Some(task))
+            .filter_map(|child| latest_attempt(&tasks, child.id))
+            .any(|child| !child.status.is_terminal()))
+    }
+
+    /// Planners waiting on their items that have an unread message to act
+    /// on. Only a Planner with no turn in flight qualifies.
+    async fn planners_to_wake(
+        &self,
+        tasks: &[Task],
+        events: &[CanonicalEvent],
+    ) -> Result<Vec<TaskId>, EngineError> {
+        let mut wake = Vec::new();
+        for task in tasks.iter().filter(|task| {
+            task.status == TaskStatus::Running
+                && wakes(task.id, events, 0)
+                && tasks
+                    .iter()
+                    .any(|child| child.parent == Some(task.id) && !child.status.is_terminal())
+        }) {
+            if self.cancellations.lock().await.contains_key(&task.id) {
+                continue;
+            }
+            // A turn whose response is not processed yet is still in flight.
+            let in_flight = events
+                .iter()
+                .rev()
+                .filter(|event| event.task_id == Some(task.id))
+                .find_map(|event| match event.kind {
+                    CanonicalEventKind::ProviderStarted => Some(true),
+                    CanonicalEventKind::ProviderCompleted
+                    | CanonicalEventKind::ProviderFailed(_) => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            if in_flight {
+                continue;
+            }
+            let read_up_to = self
+                .repo
+                .transcript(task.id)
+                .await?
+                .last()
+                .map_or(0, |entry| {
+                    usize::try_from(entry.cursor).unwrap_or(usize::MAX)
+                });
+            if wakes(task.id, events, read_up_to) {
+                wake.push(task.id);
+            }
+        }
+        Ok(wake)
+    }
+
+    /// Whether messages give the supervisor anything to do.
+    pub(super) async fn has_message_work(
+        &self,
+        tasks: &[Task],
+        events: &[CanonicalEvent],
+    ) -> Result<bool, EngineError> {
+        Ok(!self.planners_to_wake(tasks, events).await?.is_empty())
+    }
+
+    /// Give a Planner with an unread message a turn.
+    pub(super) async fn advance_messages(&self) -> Result<(), EngineError> {
+        let _approval_guard = self.approval_lock.lock().await;
+        let tasks = self.session_tasks().await?;
+        let events = self.session_log().await?;
+        for planner in self.planners_to_wake(&tasks, &events).await? {
+            Box::pin(self.transition(planner, TaskStatus::Ready)).await?;
+        }
+        Ok(())
     }
 }
 

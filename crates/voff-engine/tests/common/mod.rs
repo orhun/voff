@@ -211,6 +211,51 @@ pub fn received_messages(call: &Call<'_>) -> Vec<String> {
         .collect()
 }
 
+/// The latest message delivered to this call's task that it has not
+/// answered yet.
+pub fn unanswered(call: &Call<'_>) -> Option<String> {
+    received_messages(call)
+        .into_iter()
+        .rev()
+        .find(|id| !call.transcript.contains(&format!("\"reply_to\":\"{id}\"")))
+}
+
+/// An answer to message `id`.
+pub fn answer(id: &str, body: &str) -> (&'static str, serde_json::Value) {
+    (
+        "message.send",
+        serde_json::json!({"kind": "answer", "body": body, "reply_to": id}),
+    )
+}
+
+/// The item owned by `asker` asks its Planner a blocking question on its
+/// first turn. That gives the Planner a turn inside the running milestone,
+/// as any message to it does.
+pub fn asks_planner(call: &Call<'_>, asker: &str) -> Option<Response> {
+    (call.kind == Kind::Work && call.agent == asker && call.nth == 0).then(|| {
+        send(serde_json::json!({
+            "kind": "question",
+            "body": "Does the plan still need my item as it is?",
+            "blocking": true
+        }))
+    })
+}
+
+/// The Lead, woken by a question: on its first such turn it sends `then`
+/// with its answer; later it only answers, and otherwise does as usual.
+pub fn lead_answers_with(
+    call: &Call<'_>,
+    then: impl FnOnce(&Call<'_>) -> (&'static str, serde_json::Value),
+) -> Option<Response> {
+    let question = unanswered(call)?;
+    let reply = answer(&question, "Carry on with your item as planned.");
+    Some(if call.nth == 1 {
+        work::calls(&[then(call), reply])
+    } else {
+        work::calls(&[reply])
+    })
+}
+
 pub fn blocked(reason: &str) -> Response {
     call("task.blocked", serde_json::json!({ "reason": reason }))
 }

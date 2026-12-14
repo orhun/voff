@@ -2285,6 +2285,11 @@ impl<R: Repository + 'static> Engine<R> {
                 self.transition(id, TaskStatus::Ready).await?;
                 return Ok(());
             }
+            // A Planner that answered (or had nothing to add) between its
+            // items' turns goes back to waiting for them.
+            if task.work.is_some() && Box::pin(self.plans_live_children(id)).await? {
+                return Ok(());
+            }
             if messages_sent {
                 self.transition(id, TaskStatus::Ready).await?;
                 return Ok(());
@@ -3613,10 +3618,12 @@ impl<R: Repository + 'static> Engine<R> {
     ) -> Result<Vec<TaskId>, EngineError> {
         let mut all = Vec::new();
         Box::pin(self.wake_blocked_parents()).await?;
+        Box::pin(self.advance_messages()).await?;
         self.coordinate_pending().await?;
         loop {
             let wave = self.run_ready_bounded(max_parallel).await?;
             Box::pin(self.wake_blocked_parents()).await?;
+            Box::pin(self.advance_messages()).await?;
             self.coordinate_pending().await?;
             self.reconcile_dependency_failures().await?;
             self.finalize_parent_tasks().await?;

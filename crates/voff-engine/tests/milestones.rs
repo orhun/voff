@@ -160,32 +160,29 @@ fn child_id(c: &Call<'_>, objective_text: &str) -> String {
         .unwrap()
 }
 
-/// The Lead plans (api, ui, integrate) and, on its second work turn,
-/// sends `amendment`.
+/// The Lead plans (api, ui, integrate). The api item asks it a blocking
+/// question on its first turn, which gives the Lead a turn inside the
+/// milestone: it sends `amendment` with its answer.
 fn plan_then(
     amendment: impl Fn(&Call<'_>) -> serde_json::Value + Send + Sync + 'static,
 ) -> impl Fn(&Call<'_>) -> Option<Response> + Send + Sync + 'static {
     move |c| match (&c.kind, c.agent) {
         (Kind::Work, "Lead") if c.nth == 0 => Some(call("task.delegate", phase_one_plan())),
-        (Kind::Work, "Lead") if c.nth == 1 => Some(call("plan.amend", amendment(c))),
-        _ => None,
+        (Kind::Work, "Lead") => lead_answers_with(c, |c| ("plan.amend", amendment(c))),
+        _ => asks_planner(c, "Api"),
     }
 }
 
-/// Dispatch the plan, then give the Lead a turn while every item of the
-/// milestone still waits. (The engine gives a planner turns at milestone
-/// boundaries; here the test makes one inside the milestone.)
+/// Dispatch the plan and run it: the api item's question gives the Lead its
+/// turn inside the milestone, while the integration still waits for api.
 async fn plan_and_amend(f: &Fixture, root: TaskId) {
-    f.engine.run_task(root).await.unwrap();
-    f.engine.coordinate_pending().await.unwrap();
-    assert_eq!(f.children(root).await.len(), 3, "{}", f.dump().await);
-    // Children run only under a Running parent, so none starts meanwhile.
-    f.repo
-        .update_task_status(root, TaskStatus::Ready)
-        .await
-        .unwrap();
-    f.engine.run_task(root).await.unwrap();
-    f.engine.coordinate_pending().await.unwrap();
+    f.drive(root).await;
+    f.settle().await;
+    assert!(
+        f.team.calls("Lead", &Kind::Work).await >= 2,
+        "{}",
+        f.dump().await
+    );
 }
 
 fn plan_events(events: &[CanonicalEvent], root: TaskId) -> Vec<String> {
@@ -337,11 +334,14 @@ async fn an_invalid_amendment_is_rejected_with_its_reason() {
             }),
             "cycle",
         ),
+        // The api item asked the question and carries on, so it is either
+        // still waiting for its next turn (and has a live dependent) or has
+        // started it; both are refused.
         (
             Arc::new(
                 |c: &Call<'_>| serde_json::json!({"operations":[{"op":"cancel","item":child_id(c, "api"),"reason":"the ui covers it"}]}),
             ),
-            "still has live dependents",
+            "still has live dependents|has started or finished",
         ),
     ] {
         let options = Options {
@@ -363,7 +363,11 @@ async fn an_invalid_amendment_is_rejected_with_its_reason() {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no feedback\n{dump}"));
-        assert!(feedback.contains(reason), "{feedback}");
+        // A reason may name alternatives, separated by "|".
+        assert!(
+            reason.split('|').any(|reason| feedback.contains(reason)),
+            "{feedback}"
+        );
         assert!(
             feedback.contains("Nothing in the plan changed"),
             "{feedback}"

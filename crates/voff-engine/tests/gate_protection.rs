@@ -92,39 +92,44 @@ async fn a_check_off_the_allow_list_rejects_the_plan() {
     assert_eq!(schema.checks[0].program, "test");
 }
 
-/// The Lead plans, then (in a turn the test gives it while the milestone
-/// runs) sends `amendment`.
+/// The Lead plans. The schema item asks it a blocking question on its
+/// first turn, which gives the Lead a turn inside the started milestone:
+/// it sends `amendment` with its answer.
 fn plan_then_amend(
     amendment: serde_json::Value,
 ) -> impl Fn(&Call<'_>) -> Option<Response> + Send + Sync + 'static {
     move |c| match (&c.kind, c.agent) {
         (Kind::Work, "Lead") if c.nth == 0 => Some(call("task.delegate", plan(GATE, None))),
-        (Kind::Work, "Lead") if c.nth == 1 => Some(call("plan.amend", amendment.clone())),
-        _ => None,
+        (Kind::Work, "Lead") => lead_answers_with(c, |_| ("plan.amend", amendment.clone())),
+        _ => asks_planner(c, "Api"),
     }
 }
 
-/// Dispatch the plan, then give the Lead a turn inside the started
-/// milestone. (The engine gives a planner turns at milestone boundaries;
-/// an amendment of a running milestone needs one inside it.)
+/// Dispatch the plan and run it until the question's turn has amended the
+/// started milestone.
 async fn amend_while_active(f: &Fixture, root: TaskId) {
-    f.engine.run_task(root).await.unwrap();
-    f.engine.coordinate_pending().await.unwrap();
-    // Scheduling starts the milestone; no item runs yet.
-    f.engine.refresh_ready(3).await.unwrap();
-    let milestone = f.repo.milestones(root).await.unwrap().remove(0);
-    assert_eq!(
-        milestone.status,
-        MilestoneStatus::Active,
+    f.drive(root).await;
+    assert!(
+        f.events().await.iter().any(|e| matches!(
+            e.kind,
+            CanonicalEventKind::MilestoneTransition {
+                to: MilestoneStatus::Active,
+                ..
+            }
+        )),
         "{}",
         f.dump().await
     );
-    f.repo
-        .update_task_status(root, TaskStatus::Ready)
-        .await
-        .unwrap();
-    f.engine.run_task(root).await.unwrap();
-    f.engine.coordinate_pending().await.unwrap();
+    assert!(
+        f.repo
+            .approvals(f.session)
+            .await
+            .unwrap()
+            .iter()
+            .any(|a| a.action == "plan.amend"),
+        "{}",
+        f.dump().await
+    );
 }
 
 #[tokio::test]
