@@ -310,8 +310,9 @@ impl<R: Repository + 'static> Engine<R> {
     ) -> Result<Vec<(TranscriptRole, String)>, EngineError> {
         let mut updates = Vec::new();
         let mut artifacts: Option<HashMap<ArtifactId, Artifact>> = None;
+        let tasks = self.session_tasks().await?;
         for event in &events[cursor..] {
-            if let Some(note) = messages::session_note(event, task, events) {
+            if let Some(note) = messages::session_note(event, task, &tasks, events) {
                 updates.push((TranscriptRole::Tool, note));
                 continue;
             }

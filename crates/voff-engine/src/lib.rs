@@ -22,11 +22,11 @@ pub use coordination::{
 };
 pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
 pub use messages::{
-    DEFAULT_MAX_EXCHANGES, DEFAULT_MAX_MESSAGES, DEFAULT_MESSAGE_TIMEOUT, PING_PONG_PREFIX,
-    UNTRUSTED_MESSAGE_NOTE,
+    DEFAULT_MAX_EXCHANGES, DEFAULT_MAX_MESSAGES, DEFAULT_MESSAGE_TIMEOUT,
+    DEFAULT_QUESTION_HANDOFFS, PERSON_MESSAGE_NOTE, PING_PONG_PREFIX, UNTRUSTED_MESSAGE_NOTE,
 };
 pub use policy::{
-    PROJECT_POLICY_PATH, PatchCheck, ProjectPolicy, default_project_policy,
+    PROJECT_POLICY_PATH, PatchCheck, ProjectPolicy, default_project_policy, person_topic,
     write_default_project_policy,
 };
 use serde::{Deserialize, Serialize};
@@ -84,6 +84,8 @@ pub enum EngineError {
     ContinuationLimit,
     #[error("invalid delegation plan: {0}")]
     InvalidDelegationPlan(String),
+    #[error("message: {0}")]
+    InvalidMessage(String),
     #[error("invalid project policy: {0}")]
     InvalidProjectPolicy(String),
     #[error("team coordination must go through the configured Team Lead")]
@@ -157,6 +159,9 @@ pub struct Engine<R: Repository> {
     max_exchanges: u32,
     /// How long a blocking question waits before it is handed on.
     message_timeout: std::time::Duration,
+    /// Hand-ons of an unanswered blocking question between agents before
+    /// a person is asked, as a last resort.
+    question_handoffs: u32,
     /// A fixed context window, in characters, instead of the model's own.
     context_window_override: Option<usize>,
     /// Context windows, in characters, learned from each provider's model
@@ -552,6 +557,7 @@ impl<R: Repository + 'static> Engine<R> {
             max_messages: messages::DEFAULT_MAX_MESSAGES,
             max_exchanges: messages::DEFAULT_MAX_EXCHANGES,
             message_timeout: messages::DEFAULT_MESSAGE_TIMEOUT,
+            question_handoffs: messages::DEFAULT_QUESTION_HANDOFFS,
             context_window_override: None,
             context_windows: std::sync::Mutex::new(HashMap::new()),
             configured_context_limits: HashMap::new(),
@@ -3977,6 +3983,17 @@ fn reusable_verification_report(
             _ => None,
         })
         .max();
+    let latest_void = events
+        .iter()
+        .filter(|event| {
+            event.task_id.is_some_and(|id| lineage.contains(&id))
+                && matches!(
+                    event.kind,
+                    CanonicalEventKind::VerificationVoided { recheck: None, .. }
+                )
+        })
+        .map(|event| event.created_at)
+        .max();
     let mut matching = approvals
         .iter()
         .filter(|approval| {
@@ -4035,6 +4052,11 @@ fn reusable_verification_report(
         }
         if latest_patch.is_some_and(|patched_at| patched_at > finished.created_at) {
             continue;
+        }
+        // A changed contract or a rejected assumption voided it: the
+        // check must run again.
+        if latest_void.is_some_and(|voided_at| voided_at >= finished.created_at) {
+            return None;
         }
         let report_id = events.iter().find_map(|event| match event.kind {
             CanonicalEventKind::ArtifactPublished {

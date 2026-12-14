@@ -6,7 +6,7 @@
 //! as untrusted data, never the sender's transcript. A message to a
 //! Planner gives it a turn inside the milestone. A blocking question waits
 //! for its answer without a recovery review; unanswered, it is handed up
-//! and finally to a person. Messages are bounded per task and between two
+//! to the Planner, and to a person only if no Planner answers. Messages are bounded per task and between two
 //! tasks, and never widen what the recipient may do.
 mod common;
 use common::{work::calls, *};
@@ -478,7 +478,9 @@ async fn a_blocking_question_survives_a_restart() {
 }
 
 /// A3: unanswered past the timeout, a blocking question is handed to the
-/// Planner, then to a person; the asker keeps waiting, announced once.
+/// Planner, which is asked once more; only a Planner that still does not
+/// answer leaves it to a person, as a last resort. The asker keeps
+/// waiting, announced once.
 #[tokio::test]
 async fn an_unanswered_question_is_handed_up_then_awaits_a_person() {
     let f = fixture(
@@ -523,9 +525,14 @@ async fn an_unanswered_question_is_handed_up_then_awaits_a_person() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(handed, [Some(root.id), None], "{}", f.dump().await);
-    // The Planner was given the question.
-    assert_eq!(f.team.calls("Lead", &Kind::Work).await, 2);
+    assert_eq!(
+        handed,
+        [Some(root.id), Some(root.id), None],
+        "{}",
+        f.dump().await
+    );
+    // The Planner was given the question, twice.
+    assert_eq!(f.team.calls("Lead", &Kind::Work).await, 3);
     let waits = events
         .iter()
         .filter(|e| e.task_id == Some(api.id))
@@ -535,11 +542,7 @@ async fn an_unanswered_question_is_handed_up_then_awaits_a_person() {
         })
         .collect::<Vec<_>>();
     assert_eq!(waits.len(), 1, "{waits:?}");
-    assert!(
-        waits[0].contains("blocking question unanswered"),
-        "{}",
-        waits[0]
-    );
+    assert!(waits[0].contains("no Planner answered it"), "{}", waits[0]);
     assert!(waits[0].contains("Which file do you write?"));
     assert_eq!(f.team.calls("Lead", &Kind::RecoveryReview).await, 0);
     assert_ne!(f.status(root.id).await, TaskStatus::Completed);

@@ -462,6 +462,9 @@ impl<R: Repository + 'static> Engine<R> {
                 }
             ));
         }
+        for assumption in messages::assumptions(root.id, &tasks, &log) {
+            lines.push(format!("- {}", assumption.line()));
+        }
         lines.push(
             "Next: task.delegate another milestone, or task.complete citing these test reports per criterion.".into(),
         );
