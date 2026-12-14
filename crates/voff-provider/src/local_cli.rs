@@ -24,6 +24,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const ALLOWED_ENVIRONMENT: &[&str] = &[
     "PATH",
     "HOME",
+    // The account name: on macOS the Claude CLI reads its sign-in from the
+    // user's keychain, which it cannot find without it ("Not logged in").
+    "USER",
+    "LOGNAME",
     "CODEX_HOME",
     "CLAUDE_CONFIG_DIR",
     "XDG_CONFIG_HOME",
@@ -466,9 +470,20 @@ async fn read_claude_stream<R: tokio::io::AsyncRead + Unpin>(
                     ));
                 }
                 if value["is_error"] == true || value["subtype"] != "success" {
-                    return Err(invalid_cli_response(
-                        "Claude failed its structured turn; check login, model availability and limits",
-                    ));
+                    // The subtype names the kind of failure (for example
+                    // error_max_turns); it carries no account data.
+                    let subtype = value["subtype"]
+                        .as_str()
+                        .filter(|subtype| {
+                            subtype.len() <= 64
+                                && subtype
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        })
+                        .unwrap_or("unknown");
+                    return Err(invalid_cli_response(&format!(
+                        "Claude failed its structured turn ({subtype}); check login, model availability and limits"
+                    )));
                 }
                 if value.get("structured_output").is_none() {
                     return Err(invalid_cli_response("Claude omitted structured_output"));
@@ -916,6 +931,23 @@ mod tests {
                 .any(|key| key.contains("API_KEY"))
         );
         assert!(!ALLOWED_ENVIRONMENT.contains(&"ANTHROPIC_AUTH_TOKEN"));
+    }
+
+    /// A CLI signed in through the system keychain needs the account
+    /// name; it is passed on, and nothing else of the environment is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_account_name_reaches_the_cli() {
+        assert!(ALLOWED_ENVIRONMENT.contains(&"USER"));
+        assert!(ALLOWED_ENVIRONMENT.contains(&"LOGNAME"));
+        let Some(user) = env::var_os("USER") else {
+            return;
+        };
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf '%s' \"$USER\""]);
+        configure_environment(&mut command);
+        let output = command.output().await.unwrap();
+        assert_eq!(output.stdout, user.to_string_lossy().as_bytes());
     }
 
     #[cfg(unix)]
