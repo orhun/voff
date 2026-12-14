@@ -48,6 +48,7 @@ typed_id!(ApprovalId, "apr");
 typed_id!(ArtifactId, "art");
 typed_id!(EventId, "evt");
 typed_id!(MilestoneId, "mil");
+typed_id!(AgentMessageId, "amg");
 
 mod work;
 pub use work::{
@@ -509,6 +510,12 @@ pub enum CanonicalEventKind {
     AwaitingHumanDecision {
         reason: String,
     },
+    /// A typed message from one task's agent to another task. The body is
+    /// data from a model: it is shown to the recipient as untrusted and
+    /// never changes anyone's tools, paths or permissions.
+    MessageSent {
+        message: AgentMessage,
+    },
     /// Tool calls of one response that wait behind a pending approval; they
     /// run in order once it is decided, without another model call. An
     /// empty list clears the queue.
@@ -516,6 +523,61 @@ pub enum CanonicalEventKind {
         actions: Vec<QueuedAction>,
     },
 }
+/// Longest message body, in characters.
+pub const MAX_MESSAGE_BODY_CHARS: usize = 2_000;
+
+/// What a message between agents is for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    Question,
+    Answer,
+    Blocker,
+    InterfaceChangeProposal,
+    Decision,
+    StatusReport,
+}
+impl MessageKind {
+    /// The name used in the tool schema and in transcripts.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Question => "question",
+            Self::Answer => "answer",
+            Self::Blocker => "blocker",
+            Self::InterfaceChangeProposal => "interface_change_proposal",
+            Self::Decision => "decision",
+            Self::StatusReport => "status_report",
+        }
+    }
+
+    /// Answers and decisions reply to an earlier message.
+    #[must_use]
+    pub const fn is_reply(self) -> bool {
+        matches!(self, Self::Answer | Self::Decision)
+    }
+}
+
+/// A typed message between the agents of two tasks of one plan.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AgentMessage {
+    pub id: AgentMessageId,
+    pub from_task: TaskId,
+    pub from_agent: AgentId,
+    pub to_task: TaskId,
+    pub kind: MessageKind,
+    /// At most [`MAX_MESSAGE_BODY_CHARS`] characters.
+    pub body: String,
+    #[serde(default)]
+    pub reply_to: Option<AgentMessageId>,
+    /// A blocking question holds its sender until it is answered.
+    #[serde(default)]
+    pub blocking: bool,
+    /// The contract a question or proposal is about, if any.
+    #[serde(default)]
+    pub contract: Option<String>,
+}
+
 /// One tool call kept for later in its response's order.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct QueuedAction {

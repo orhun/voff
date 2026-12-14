@@ -514,9 +514,15 @@ async fn exp6_reads_from_the_session_projection() {
         "{} model calls",
         result.model_calls
     );
+    // Phase 3 redefined the target (B6): typed messages add the
+    // message.send tool to every work request, so EXP-6 may use at most 15%
+    // more input than Phase 2 measured.
+    let phase2_chars = read("phase2-result.json")["input_chars_total"]["phase2"]
+        .as_u64()
+        .unwrap() as usize;
     assert!(
-        result.input_chars_total * 10 <= phase1_chars * 11,
-        "{} input characters against Phase 1's {phase1_chars} (at most 10% more)",
+        result.input_chars_total * 100 <= phase2_chars * 115,
+        "{} input characters against Phase 2's {phase2_chars} (at most 15% more)",
         result.input_chars_total
     );
     assert!(

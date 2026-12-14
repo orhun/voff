@@ -279,8 +279,15 @@ impl<R: Repository + 'static> Engine<R> {
         if content.is_empty() {
             content = "(no output)".into();
         }
-        let seq = self.repo.transcript(task).await?.len();
-        let cursor = self.session_log().await?.len() as u64;
+        // The cursor stays where the turn started: anything recorded while
+        // the model was answering (a message from another task, say) is
+        // still unread.
+        let entries = self.repo.transcript(task).await?;
+        let seq = entries.len();
+        let cursor = match entries.last() {
+            Some(entry) => entry.cursor,
+            None => self.session_log().await?.len() as u64,
+        };
         self.repo
             .append_transcript(TranscriptEntry {
                 task_id: task,
@@ -303,10 +310,14 @@ impl<R: Repository + 'static> Engine<R> {
     ) -> Result<Vec<(TranscriptRole, String)>, EngineError> {
         let mut updates = Vec::new();
         let mut artifacts: Option<HashMap<ArtifactId, Artifact>> = None;
-        for event in events[cursor..]
-            .iter()
-            .filter(|event| event.task_id == Some(task))
-        {
+        for event in &events[cursor..] {
+            if let Some(note) = messages::session_note(event, task, events) {
+                updates.push((TranscriptRole::Tool, note));
+                continue;
+            }
+            if event.task_id != Some(task) {
+                continue;
+            }
             match &event.kind {
                 CanonicalEventKind::ArtifactPublished { artifact_id, kind } if kind != "patch" => {
                     if artifacts.is_none() {
