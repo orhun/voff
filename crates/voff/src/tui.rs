@@ -1831,6 +1831,30 @@ impl AppModel {
         if let CanonicalEventKind::TokensSpent(entry) = kind {
             self.token_entries.push(entry.clone());
         }
+        // An agent voff created for a missing capability is named like any
+        // member, not shown as a bare id.
+        if let CanonicalEventKind::AgentSpawned {
+            agent_id,
+            name,
+            capability,
+        } = kind
+        {
+            self.known_agents
+                .entry(*agent_id)
+                .or_insert_with(|| AgentProfile {
+                    id: *agent_id,
+                    name: name.clone(),
+                    role: capability.clone(),
+                    provider: String::new(),
+                    model: String::new(),
+                    system_prompt: String::new(),
+                    tools: Vec::new(),
+                    max_output_tokens: 0,
+                    enabled: true,
+                    allowed_targets: Vec::new(),
+                    delegation_limits: None,
+                });
+        }
         let description = format_event(kind);
         let description = reviewer.as_deref().map_or_else(
             || description.clone(),
@@ -2565,6 +2589,19 @@ fn format_event(kind: &CanonicalEventKind) -> String {
         CanonicalEventKind::AgentAdded { name, role, .. } => {
             format!("team: {} added as {}", sanitize(name), sanitize(role))
         }
+        CanonicalEventKind::AgentSpawned {
+            name, capability, ..
+        } => format!(
+            "team: {} created for the missing capability {}",
+            sanitize(name),
+            sanitize(capability)
+        ),
+        CanonicalEventKind::AgentRetired { reason, .. } => {
+            format!("team: agent retired · {}", sanitize(reason))
+        }
+        CanonicalEventKind::ItemAssigned { reason, .. } => {
+            format!("assigned · {}", sanitize(reason))
+        }
     }
 }
 
@@ -2763,6 +2800,8 @@ pub(crate) struct ConfiguredRun {
     pub context_limits: HashMap<String, u64>,
     /// Model tiers and pinned roles from the configuration.
     pub model_routing: voff_engine::ModelRouting,
+    /// Agents that may work at once.
+    pub max_agents: usize,
     pub repo: Arc<SqliteRepository>,
     pub provider: Arc<dyn voff_provider::ModelProvider>,
     pub providers: std::collections::HashMap<String, Arc<dyn voff_provider::ModelProvider>>,
@@ -2823,6 +2862,7 @@ pub(crate) async fn run_configured(config: ConfiguredRun) -> Result<Option<TuiEx
             .with_runtime(config.model_name, config.system_prompt)
             .with_context_limits(config.context_limits)
             .with_workspace_context(config.workspace_context)
+            .with_max_agents(config.max_agents)
             .with_model_routing(config.model_routing)
             .and_then(|engine| engine.with_safe_workflow(&config.workspace_root))
             // Every delegated item works in its own git worktree.
@@ -8187,6 +8227,34 @@ mod tests {
     /// new task; Esc drops it. `p` does the same for rejecting a Planner's
     /// assumption the task was given.
     #[test]
+    fn an_agent_voff_created_is_named_and_announced() {
+        let mut app = AppModel::new(SessionId::new());
+        let spawned = AgentId::new();
+        let root = Task::root(AgentId::new(), "build", vec![], Default::default());
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(root.clone())));
+        assert!(app.agent_for_owner(spawned).is_none());
+        app.apply_event(EngineEvent::Canonical(CanonicalEvent {
+            id: voff_core::EventId::new(),
+            session_id: app.session,
+            task_id: Some(root.id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::AgentSpawned {
+                agent_id: spawned,
+                name: "Database developer 1".into(),
+                capability: "database".into(),
+            },
+        }));
+        assert_eq!(
+            app.agent_for_owner(spawned)
+                .map(|agent| agent.name.as_str()),
+            Some("Database developer 1")
+        );
+        assert!(app.events.iter().any(|line| {
+            line.contains("team: Database developer 1 created for the missing capability database")
+        }));
+    }
+
+    #[test]
     fn a_runs_tokens_are_shown_in_total_and_per_milestone() {
         let mut app = AppModel::new(SessionId::new());
         let root = Task::root(AgentId::new(), "build", vec![], Default::default());
@@ -10259,6 +10327,7 @@ mod tests {
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
                 covers: Vec::new(),
+                capabilities: Vec::new(),
             },
             DelegationProposal {
                 target_agent: frontend_agent.name.clone(),
@@ -10268,6 +10337,7 @@ mod tests {
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
                 covers: Vec::new(),
+                capabilities: Vec::new(),
             },
         ];
         app.approvals = proposals
@@ -10341,6 +10411,7 @@ mod tests {
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
                 covers: Vec::new(),
+                capabilities: Vec::new(),
             },
             DelegationProposal {
                 target_agent: "Frontend".into(),
@@ -10350,6 +10421,7 @@ mod tests {
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
                 covers: Vec::new(),
+                capabilities: Vec::new(),
             },
         ];
         app.approvals = proposals

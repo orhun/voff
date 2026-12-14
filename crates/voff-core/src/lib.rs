@@ -40,6 +40,12 @@ macro_rules! typed_id {
 }
 typed_id!(SessionId, "ses");
 typed_id!(AgentId, "agt");
+
+impl AgentId {
+    /// The owner of a planned item that waits for the supervisor to give it
+    /// an agent by capability. No agent has this id.
+    pub const UNASSIGNED: Self = Self(Uuid::nil());
+}
 typed_id!(FormationId, "frm");
 typed_id!(TaskId, "tsk");
 typed_id!(MessageId, "msg");
@@ -519,6 +525,27 @@ pub enum CanonicalEventKind {
         agent_id: AgentId,
         name: String,
         role: String,
+    },
+    /// Voff created an agent from a capability template because no agent
+    /// of the team had the capability an item needs. The task is the item
+    /// it was created for.
+    AgentSpawned {
+        agent_id: AgentId,
+        name: String,
+        /// The template's capability.
+        capability: String,
+    },
+    /// An agent Voff created went idle after its milestone finished and was
+    /// disabled. Agents of the user's own team are never retired.
+    AgentRetired {
+        agent_id: AgentId,
+        reason: String,
+    },
+    /// The supervisor gave an item without an owner to an agent whose
+    /// capabilities match, when the item became ready.
+    ItemAssigned {
+        owner: AgentId,
+        reason: String,
     },
     /// Automatic work on the task stopped and was handed to the reporting
     /// lead (or the user, for a root task): a budget was spent or retries
