@@ -34,6 +34,9 @@ pub const DEFAULT_MESSAGE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// to its Planner, or again to the top Planner) before a person is asked,
 /// as a last resort.
 pub const DEFAULT_QUESTION_HANDOFFS: u32 = 2;
+/// Start of the reason a blocking question that closes a wait-for cycle is
+/// handed to the Planner at once.
+pub const DEADLOCK_PREFIX: &str = "deadlock";
 /// Start of the escalation reason of a message ping-pong.
 pub const PING_PONG_PREFIX: &str = "message ping-pong";
 /// First line of every delivered message.
@@ -571,6 +574,30 @@ fn open_question(task: TaskId, events: &[CanonicalEvent]) -> Option<&AgentMessag
     (!answered).then_some(question)
 }
 
+/// The wait-for cycle a new blocking question from `asker` to `to` would
+/// close, if any: `to` waits, through the questions it and the tasks it
+/// asked are waiting on, for `asker` itself. Each task is listed once,
+/// starting with the asker.
+fn wait_cycle(asker: TaskId, to: TaskId, events: &[CanonicalEvent]) -> Option<Vec<TaskId>> {
+    let mut path = vec![asker, to];
+    let mut current = to;
+    loop {
+        let question = open_question(current, events)?;
+        let (_, Some(next)) = last_routing(question, events) else {
+            return None;
+        };
+        if next == asker {
+            return Some(path);
+        }
+        if path.contains(&next) {
+            // A cycle the new question is not part of.
+            return None;
+        }
+        path.push(next);
+        current = next;
+    }
+}
+
 /// When the question was last sent or handed on, and to whom.
 fn last_routing(question: &AgentMessage, events: &[CanonicalEvent]) -> (DateTime, Option<TaskId>) {
     events
@@ -893,6 +920,36 @@ impl<R: Repository + 'static> Engine<R> {
             },
         ))
         .await?;
+        // A blocking message that closes a wait-for cycle would wait out
+        // the timeout with every task in it: the Planner gets it now.
+        if message.blocking {
+            let events = self.session_log().await?;
+            if let Some(cycle) = wait_cycle(sender.id, to_task, &events)
+                && let Some(planner) = planner_of(sender.id, &tasks, None)
+                    .filter(|planner| !cycle.contains(planner))
+                    .or_else(|| {
+                        planner_of(to_task, &tasks, Some(sender.id))
+                            .filter(|planner| !cycle.contains(planner))
+                    })
+            {
+                let tasks_in_cycle = cycle
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Box::pin(self.record(
+                    Some(sender.id),
+                    CanonicalEventKind::MessageEscalated {
+                        message: message.id,
+                        to_task: Some(planner),
+                        reason: format!(
+                            "{DEADLOCK_PREFIX}: tasks {tasks_in_cycle} wait on each other's answers"
+                        ),
+                    },
+                ))
+                .await?;
+            }
+        }
         // An accepted proposal becomes the contract's next version.
         if message.accepted == Some(true)
             && let Some(proposal) = reply_to.and_then(|id| find_message(&events, id))
@@ -1448,6 +1505,35 @@ mod tests {
     }
 
     /// Exchanges count both ways and start over at new evidence.
+    /// The wait-for graph follows each waiting task's open blocking
+    /// question to whoever holds it now.
+    #[test]
+    fn a_blocking_question_that_closes_a_wait_cycle_is_found() {
+        let root = task(None);
+        let [a, b, c, d] = [0; 4].map(|_| task(Some(&root)));
+        let ask = |from: &Task, to: &Task| {
+            let mut question = message(from, to, MessageKind::Question);
+            question.blocking = true;
+            question
+        };
+        let a_asks_b = ask(&a, &b);
+        let events = vec![sent(a_asks_b.clone()), sent(ask(&b, &c))];
+        // c asking a closes a -> b -> c -> a.
+        assert_eq!(
+            wait_cycle(c.id, a.id, &events),
+            Some(vec![c.id, a.id, b.id])
+        );
+        // d is waiting on nobody; asking b only joins the chain.
+        assert_eq!(wait_cycle(c.id, d.id, &events), None);
+        assert_eq!(wait_cycle(d.id, a.id, &events), None);
+        // Once a's question is answered, a no longer waits.
+        let mut reply = message(&b, &a, MessageKind::Answer);
+        reply.reply_to = Some(a_asks_b.id);
+        let mut answered = events.clone();
+        answered.push(sent(reply));
+        assert_eq!(wait_cycle(c.id, a.id, &answered), None);
+    }
+
     #[test]
     fn exchanges_restart_at_progress() {
         let lead = task(None);
