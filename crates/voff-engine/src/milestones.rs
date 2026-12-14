@@ -457,7 +457,7 @@ impl<R: Repository + 'static> Engine<R> {
                 } else {
                     format!(
                         "; its criteria are not met by completed work: {}",
-                        withdrawn.uncovered.join("; ")
+                        withdrawn.unmet(root)
                     )
                 }
             ));
@@ -470,12 +470,59 @@ impl<R: Repository + 'static> Engine<R> {
 }
 
 /// An item a plan amendment withdrew from a root's plan, why, and the
-/// criteria of it that no completed item of the root carries. A split's
-/// parts replace it, so a split leaves nothing uncovered.
+/// ids of the root's criteria it delivered that no completed item of the
+/// root delivers. A split's parts replace it, so a split leaves nothing
+/// uncovered.
 pub(super) struct Withdrawn {
     pub(super) item: Task,
     pub(super) reason: String,
     pub(super) uncovered: Vec<String>,
+}
+
+impl Withdrawn {
+    /// What it leaves unmet, in words: its own criteria, and the root's
+    /// criteria (by id) that nothing completed delivers.
+    pub(super) fn unmet(&self, root: &Task) -> String {
+        let ids = self
+            .uncovered
+            .iter()
+            .map(|id| {
+                let text = criterion_index(id)
+                    .and_then(|index| root.acceptance_criteria.get(index))
+                    .map_or_else(String::new, |text| format!(" \"{text}\""));
+                format!("{id}{text}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{} (root criteria {ids})",
+            self.item.acceptance_criteria.join("; ")
+        )
+    }
+}
+
+/// The ids of its parent's criteria an item delivers: the ones it names
+/// in `covers`; an integration item that names none delivers those no
+/// other item of its plan names.
+pub(super) fn delivered_criteria(item: &Task, tasks: &[Task]) -> Vec<String> {
+    if !item.covers.is_empty() {
+        return item.covers.clone();
+    }
+    if !item.work.as_ref().is_some_and(|work| work.integration) {
+        return Vec::new();
+    }
+    let Some(parent) = tasks.iter().find(|t| Some(t.id) == item.parent) else {
+        return Vec::new();
+    };
+    let named = tasks
+        .iter()
+        .filter(|t| t.id != item.id && t.parent == item.parent && t.milestone == item.milestone)
+        .flat_map(|t| t.covers.iter().map(String::as_str))
+        .collect::<HashSet<_>>();
+    (0..parent.acceptance_criteria.len())
+        .map(criterion_id)
+        .filter(|id| !named.contains(id.as_str()))
+        .collect()
 }
 
 /// The items withdrawn from `root`'s plan.
@@ -489,7 +536,7 @@ pub(super) fn withdrawn_items(
         .iter()
         .filter(|t| t.parent.is_some_and(|parent| lineage.contains(&parent)))
         .filter(|t| t.status == TaskStatus::Completed)
-        .flat_map(|t| t.acceptance_criteria.iter().map(|c| c.trim().to_owned()))
+        .flat_map(|t| delivered_criteria(t, tasks))
         .collect::<HashSet<_>>();
     events
         .iter()
@@ -497,18 +544,25 @@ pub(super) fn withdrawn_items(
             CanonicalEventKind::ItemWithdrawn {
                 reason,
                 replacements,
+                criteria,
             } => {
                 let item = tasks.iter().find(|t| Some(t.id) == event.task_id)?;
+                // Events written before criterion ids name none: the item
+                // delivered what it delivers now.
+                let delivered = if criteria.is_empty() {
+                    delivered_criteria(item, tasks)
+                } else {
+                    criteria.clone()
+                };
                 item.parent
                     .is_some_and(|parent| lineage.contains(&parent))
                     .then(|| Withdrawn {
                         item: item.clone(),
                         reason: reason.clone(),
                         uncovered: if replacements.is_empty() {
-                            item.acceptance_criteria
-                                .iter()
-                                .filter(|c| !met.contains(c.trim()))
-                                .cloned()
+                            delivered
+                                .into_iter()
+                                .filter(|id| !met.contains(id))
                                 .collect()
                         } else {
                             Vec::new()
@@ -561,4 +615,105 @@ pub(super) fn milestone_allows(
 ) -> bool {
     task.milestone
         .is_none_or(|milestone| statuses.get(&milestone) == Some(&MilestoneStatus::Active))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(root: &Task, covers: &[&str], integration: bool, status: TaskStatus) -> Task {
+        let mut item = Task::root(
+            AgentId::new(),
+            "item",
+            vec!["own".into()],
+            TaskLimits::default(),
+        );
+        item.parent = Some(root.id);
+        item.covers = covers.iter().map(|id| (*id).to_owned()).collect();
+        item.work = Some(WorkProgress {
+            contract: String::new(),
+            owned_paths: Vec::new(),
+            integration,
+            turns: 0,
+        });
+        item.status = status;
+        item
+    }
+
+    fn withdrawn(item: &Task, criteria: &[&str], replacements: Vec<TaskId>) -> CanonicalEvent {
+        CanonicalEvent {
+            id: EventId::new(),
+            session_id: SessionId::new(),
+            task_id: Some(item.id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::ItemWithdrawn {
+                reason: "too hard".into(),
+                replacements,
+                criteria: criteria.iter().map(|id| (*id).to_owned()).collect(),
+            },
+        }
+    }
+
+    fn uncovered(root: &Task, tasks: &[Task], events: &[CanonicalEvent]) -> Vec<Vec<String>> {
+        withdrawn_items(root, tasks, events)
+            .into_iter()
+            .map(|w| w.uncovered)
+            .collect()
+    }
+
+    /// Criteria are tracked by id, not by text: an item delivers what it
+    /// names, an integration item what no other item of its plan names.
+    #[test]
+    fn criteria_are_delivered_by_id() {
+        let root = Task::root(
+            AgentId::new(),
+            "app",
+            vec!["works".into(), "answers".into(), "fast".into()],
+            TaskLimits::default(),
+        );
+        let api = item(&root, &["c1"], false, TaskStatus::Completed);
+        let ui = item(&root, &[], false, TaskStatus::Completed);
+        let integrate = item(&root, &[], true, TaskStatus::Completed);
+        let tasks = vec![root.clone(), api.clone(), ui.clone(), integrate.clone()];
+        assert_eq!(delivered_criteria(&api, &tasks), ["c1"]);
+        assert!(delivered_criteria(&ui, &tasks).is_empty());
+        assert_eq!(delivered_criteria(&integrate, &tasks), ["c0", "c2"]);
+    }
+
+    /// A withdrawn item leaves its criteria unmet until a completed item
+    /// delivers the same ids, whatever its criteria say. A split leaves
+    /// nothing unmet; an event without ids uses what the item delivers.
+    #[test]
+    fn a_withdrawn_items_criteria_are_met_by_id() {
+        let root = Task::root(
+            AgentId::new(),
+            "app",
+            vec!["works".into(), "answers".into()],
+            TaskLimits::default(),
+        );
+        let mut api = item(&root, &["c1"], false, TaskStatus::Cancelled);
+        api.acceptance_criteria = vec!["values match".into()];
+        let integrate = item(&root, &[], true, TaskStatus::Completed);
+        let tasks = vec![root.clone(), api.clone(), integrate.clone()];
+        let events = vec![withdrawn(&api, &["c1"], Vec::new())];
+        assert_eq!(uncovered(&root, &tasks, &events), [["c1"]]);
+        let unmet = withdrawn_items(&root, &tasks, &events)
+            .remove(0)
+            .unmet(&root);
+        assert_eq!(unmet, "values match (root criteria c1 \"answers\")");
+
+        // A later item with other words delivers c1.
+        let mut again = item(&root, &["c1"], false, TaskStatus::Completed);
+        again.acceptance_criteria = vec!["the API answers again".into()];
+        let met = vec![root.clone(), api.clone(), integrate.clone(), again];
+        assert_eq!(uncovered(&root, &met, &events), [Vec::<String>::new()]);
+
+        // An event written before ids: what the item delivers now.
+        let legacy = vec![withdrawn(&api, &[], Vec::new())];
+        assert_eq!(uncovered(&root, &tasks, &legacy), [["c1"]]);
+
+        // A split's parts replace it.
+        let split = vec![withdrawn(&api, &["c1"], vec![TaskId::new()])];
+        assert_eq!(uncovered(&root, &tasks, &split), [Vec::<String>::new()]);
+    }
 }

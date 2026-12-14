@@ -478,6 +478,9 @@ pub struct DelegationProposal {
     /// Contracts (names under `contracts/`) the item builds against.
     #[serde(default)]
     pub contract_refs: Vec<String>,
+    /// Ids of the planner's acceptance criteria the item delivers.
+    #[serde(default)]
+    pub covers: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -802,6 +805,7 @@ impl<R: Repository + 'static> Engine<R> {
             milestone: previous.milestone,
             capabilities: previous.capabilities,
             contract_refs: previous.contract_refs,
+            covers: previous.covers,
             checks: previous.checks,
             budget: previous.budget,
         };
@@ -4800,6 +4804,7 @@ mod tests {
                     acceptance_criteria: vec!["verified".into()],
                     checks: Vec::new(),
                     contract_refs: Vec::new(),
+                    covers: Vec::new(),
                 }],
             )
             .await
@@ -6153,6 +6158,7 @@ mod tests {
                 acceptance_criteria: vec!["API responds".into()],
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
+                covers: Vec::new(),
             },
             DelegationProposal {
                 target_agent: frontend.name.clone(),
@@ -6161,6 +6167,7 @@ mod tests {
                 acceptance_criteria: vec!["UI calls API".into()],
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
+                covers: Vec::new(),
             },
         ];
 

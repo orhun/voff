@@ -365,6 +365,12 @@ mod tests {
             assert!(item["properties"]["contract_refs"].is_object(), "{item}");
         }
         assert!(plan["contracts"].is_object());
+        // A single delegation is not a plan item.
+        let single = &schema["oneOf"][2]["properties"];
+        assert!(single["objective"].is_object(), "{single}");
+        for field in ["checks", "contract_refs", "covers"] {
+            assert!(single[field].is_null(), "{field}: {single}");
+        }
     }
 
     #[tokio::test]
@@ -884,24 +890,35 @@ pub(super) fn configure_tools(tools: &mut Vec<ToolDefinition>, targets: &[String
         let argv =
             serde_json::json!({"type":"array","items":{"type":"array","items":{"type":"string"}}});
         let refs = serde_json::json!({"type":"array","items":{"type":"string"}});
+        let covers = serde_json::json!({"type":"array","items":{"type":"string"},"description":"ids of your acceptance criteria it delivers; c0 is the first"});
         let item = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
             "owned_paths":{"type":"array","items":{"type":"string"},"minItems":1},
             "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1},
             "contract_refs":refs,
-            "checks":argv
+            "checks":argv,
+            "covers":covers
         },"required":["target_agent","objective","acceptance_criteria"],"additionalProperties":false});
         let plan_item = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets},"objective":{"type":"string"},
             "owned_paths":{"type":"array","items":{"type":"string"},"minItems":1},
             "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1},
             "contract_refs":refs,
-            "checks":argv
+            "checks":argv,
+            "covers":covers
         },"required":["target_agent","objective","owned_paths","acceptance_criteria"],"additionalProperties":false});
         let verification = serde_json::json!({"type":"object","properties":{
             "target_agent":{"type":"string","enum":targets}
         },"required":["target_agent"],"additionalProperties":false});
-        let mut alternatives = vec![verification, item.clone()];
+        // A single delegation is one bounded handoff, not a plan item: it
+        // has no checks, contracts or covered criteria.
+        let mut single = item.clone();
+        for field in ["contract_refs", "checks", "covers"] {
+            single["properties"]
+                .as_object_mut()
+                .map(|properties| properties.remove(field));
+        }
+        let mut alternatives = vec![verification, single];
         if limit >= 2 {
             let plan = serde_json::json!({"type":"object","properties":{
                     "shared_contract":{"type":"string"},
@@ -938,6 +955,23 @@ pub(super) fn configure_tools(tools: &mut Vec<ToolDefinition>, targets: &[String
         },"required":["reason"],"additionalProperties":false})
         .to_string(),
     });
+}
+
+/// Whether `covers` names only criteria of `planner`, each once.
+pub(super) fn covers_problem(planner: &Task, covers: &[String]) -> Result<(), EngineError> {
+    let mut seen = HashSet::new();
+    for id in covers {
+        let known = criterion_index(id).is_some_and(|index| {
+            index < planner.acceptance_criteria.len() && criterion_id(index) == id.trim()
+        });
+        if !known || !seen.insert(id.trim()) {
+            return Err(invalid(format!(
+                "covers names {id:?}, but the criteria are c0 through c{} (c0 is the first), each named once",
+                planner.acceptance_criteria.len().saturating_sub(1)
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn invalid(message: impl Into<String>) -> EngineError {
@@ -1072,6 +1106,7 @@ impl<R: Repository + 'static> Engine<R> {
                     acceptance_criteria: task.acceptance_criteria.clone(),
                     checks: Vec::new(),
                     contract_refs: Vec::new(),
+                    covers: Vec::new(),
                 };
                 self.validate_delegation_proposals(task, agent, std::slice::from_ref(&proposal))
                     .await?;
@@ -1099,6 +1134,14 @@ impl<R: Repository + 'static> Engine<R> {
                 }
                 self.validate_delegation_proposals(task, agent, std::slice::from_ref(&proposal))
                     .await?;
+                if !proposal.checks.is_empty()
+                    || !proposal.contract_refs.is_empty()
+                    || !proposal.covers.is_empty()
+                {
+                    return Err(invalid(
+                        "checks, contract_refs and covers belong to the items of a plan; a single delegation has none",
+                    ));
+                }
                 if proposal.acceptance_criteria.is_empty()
                     || proposal
                         .acceptance_criteria
@@ -1139,6 +1182,13 @@ impl<R: Repository + 'static> Engine<R> {
             .map(|proposal| proposal.contract_refs.as_slice())
             .collect::<Vec<_>>();
         Box::pin(self.validate_contracts(task, &plan.contracts, &refs)).await?;
+        for proposal in plan
+            .proposals
+            .iter()
+            .chain(std::iter::once(&plan.integration))
+        {
+            covers_problem(task, &proposal.covers)?;
+        }
         for argv in plan
             .gate_checks
             .iter()
@@ -1308,6 +1358,7 @@ impl<R: Repository + 'static> Engine<R> {
         {
             let owned_paths = proposal.owned_paths.clone();
             let contract_refs = proposal.contract_refs.clone();
+            let covers = proposal.covers.clone();
             let checks = proposal
                 .checks
                 .iter()
@@ -1338,6 +1389,7 @@ impl<R: Repository + 'static> Engine<R> {
             });
             child.checks = checks;
             child.contract_refs = contract_refs;
+            child.covers = covers;
             self.repo.save_task(child.clone()).await?;
             if index == count {
                 for implementation in &implementations {
@@ -1878,11 +1930,11 @@ impl<R: Repository + 'static> Engine<R> {
             let withdrawn = milestones::withdrawn_items(task, &tasks, &self.session_log().await?);
             if let Some(open) = withdrawn.iter().find(|w| !w.uncovered.is_empty()) {
                 return Err(invalid(format!(
-                    "item {} \"{}\" was withdrawn ({}), and its criteria are not met by completed work: {}. Withdrawing an item does not meet them; add an item that carries them (plan.amend add) and complete it first",
+                    "item {} \"{}\" was withdrawn ({}), and its criteria are not met by completed work: {}. Withdrawing an item does not meet them; add an item that delivers them (covers) and complete it first",
                     open.item.id,
                     open.item.objective.lines().next().unwrap_or_default(),
                     open.reason,
-                    open.uncovered.join("; ")
+                    open.unmet(task)
                 )));
             }
             if !withdrawn.is_empty() {

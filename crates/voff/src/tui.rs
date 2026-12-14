@@ -9837,6 +9837,7 @@ mod tests {
                 acceptance_criteria: vec!["API responds".into()],
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
+                covers: Vec::new(),
             },
             DelegationProposal {
                 target_agent: frontend_agent.name.clone(),
@@ -9845,6 +9846,7 @@ mod tests {
                 acceptance_criteria: vec!["UI calls API".into()],
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
+                covers: Vec::new(),
             },
         ];
         app.approvals = proposals
@@ -9917,6 +9919,7 @@ mod tests {
                 acceptance_criteria: vec!["API responds".into()],
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
+                covers: Vec::new(),
             },
             DelegationProposal {
                 target_agent: "Frontend".into(),
@@ -9925,6 +9928,7 @@ mod tests {
                 acceptance_criteria: vec!["UI calls API".into()],
                 checks: Vec::new(),
                 contract_refs: Vec::new(),
+                covers: Vec::new(),
             },
         ];
         app.approvals = proposals

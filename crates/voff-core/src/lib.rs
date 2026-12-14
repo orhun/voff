@@ -219,6 +219,11 @@ pub struct WorkItem {
     /// new version of one voids the item's verification.
     #[serde(default)]
     pub contract_refs: Vec<String>,
+    /// Ids of the parent's acceptance criteria this item delivers (see
+    /// [`criterion_id`]). An integration item that names none delivers
+    /// the ones no other item of its plan names.
+    #[serde(default)]
+    pub covers: Vec<String>,
     /// Runnable checks that show this item is done.
     #[serde(default)]
     pub checks: Vec<CheckCommand>,
@@ -267,6 +272,7 @@ impl WorkItem {
             milestone: None,
             capabilities: Vec::new(),
             contract_refs: Vec::new(),
+            covers: Vec::new(),
             checks: Vec::new(),
             budget: WorkBudget::default(),
         }
@@ -448,6 +454,10 @@ pub enum CanonicalEventKind {
         reason: String,
         #[serde(default)]
         replacements: Vec<TaskId>,
+        /// Ids of the root's criteria the item delivered when it was
+        /// withdrawn. Empty in events written before criterion ids.
+        #[serde(default)]
+        criteria: Vec<String>,
     },
     /// A verified item's branch was merged into its run's integration
     /// branch.
@@ -716,7 +726,37 @@ pub struct CanonicalEvent {
     pub session_id: SessionId,
     pub task_id: Option<TaskId>,
     pub created_at: DateTime<Utc>,
+    #[serde(deserialize_with = "legacy_event_kind")]
     pub kind: CanonicalEventKind,
+}
+
+/// The stable id of the acceptance criterion at `index` of a task: `c0`
+/// is the first. A task's criteria never change, so neither do the ids.
+#[must_use]
+pub fn criterion_id(index: usize) -> String {
+    format!("c{index}")
+}
+
+/// The index of criterion id `id`, if it is one.
+#[must_use]
+pub fn criterion_index(id: &str) -> Option<usize> {
+    id.trim().strip_prefix('c')?.parse().ok()
+}
+
+/// An event kind, including shapes written by earlier builds: an
+/// `ItemWithdrawn` without fields reads as one with no recorded reason.
+fn legacy_event_kind<'de, D>(deserializer: D) -> Result<CanonicalEventKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let value = match value {
+        serde_json::Value::String(name) if name == "ItemWithdrawn" => {
+            serde_json::json!({"ItemWithdrawn": {"reason": "no reason was recorded"}})
+        }
+        value => value,
+    };
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -810,6 +850,7 @@ impl TaskGraph {
             milestone,
             capabilities: Vec::new(),
             contract_refs: Vec::new(),
+            covers: Vec::new(),
             checks: Vec::new(),
             budget: WorkBudget::default(),
         };
@@ -900,6 +941,59 @@ mod tests {
     /// A task asking a blocking question waits, then continues, is
     /// cancelled, or fails when its budget is spent; it never finishes or
     /// runs while waiting.
+    /// `ItemWithdrawn` events of earlier builds still read: the first
+    /// Phase 2 shape had no fields, the next no criterion ids.
+    #[test]
+    fn earlier_item_withdrawn_events_still_read() {
+        let event = |kind: &str| {
+            format!(
+                r#"{{"id":{},"session_id":{},"task_id":null,"created_at":"2026-01-01T00:00:00Z","kind":{kind}}}"#,
+                serde_json::to_string(&EventId::new()).unwrap(),
+                serde_json::to_string(&SessionId::new()).unwrap()
+            )
+        };
+        let read = |kind: &str| -> CanonicalEventKind {
+            serde_json::from_str::<CanonicalEvent>(&event(kind))
+                .unwrap_or_else(|error| panic!("{kind}: {error}"))
+                .kind
+        };
+        assert!(matches!(
+            read(r#""ItemWithdrawn""#),
+            CanonicalEventKind::ItemWithdrawn { reason, replacements, criteria }
+                if reason == "no reason was recorded" && replacements.is_empty() && criteria.is_empty()
+        ));
+        assert!(matches!(
+            read(r#"{"ItemWithdrawn":{"reason":"too hard","replacements":[]}}"#),
+            CanonicalEventKind::ItemWithdrawn { reason, criteria, .. }
+                if reason == "too hard" && criteria.is_empty()
+        ));
+        // The current shape round-trips.
+        let current = CanonicalEvent {
+            id: EventId::new(),
+            session_id: SessionId::new(),
+            task_id: None,
+            created_at: Utc::now(),
+            kind: CanonicalEventKind::ItemWithdrawn {
+                reason: "too hard".into(),
+                replacements: Vec::new(),
+                criteria: vec![criterion_id(1)],
+            },
+        };
+        let back: CanonicalEvent =
+            serde_json::from_str(&serde_json::to_string(&current).unwrap()).unwrap();
+        assert!(matches!(
+            back.kind,
+            CanonicalEventKind::ItemWithdrawn { criteria, .. } if criteria == ["c1"]
+        ));
+        // Other kinds are untouched.
+        assert!(matches!(
+            read(r#""TaskCancelled""#),
+            CanonicalEventKind::TaskCancelled
+        ));
+        assert_eq!(criterion_index("c3"), Some(3));
+        assert_eq!(criterion_index("3"), None);
+    }
+
     #[test]
     fn waiting_for_a_message_resumes_through_ready() {
         let mut t = Task::root(AgentId::new(), "x", vec![], TaskLimits::default());
