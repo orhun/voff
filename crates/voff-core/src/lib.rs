@@ -48,6 +48,7 @@ typed_id!(ApprovalId, "apr");
 typed_id!(ArtifactId, "art");
 typed_id!(EventId, "evt");
 typed_id!(MilestoneId, "mil");
+typed_id!(AgentMessageId, "amg");
 
 mod work;
 pub use work::{
@@ -140,6 +141,9 @@ pub enum TaskStatus {
     Ready,
     Running,
     WaitingApproval,
+    /// The task asked a blocking question and waits for its answer. This
+    /// is not a failure: no recovery review is spent on it.
+    WaitingMessage,
     Blocked,
     Completed,
     Failed,
@@ -211,9 +215,15 @@ pub struct WorkItem {
     /// Tools the owner must have to do this item.
     #[serde(default)]
     pub capabilities: Vec<String>,
-    /// Published contracts (artifacts) this item builds against.
+    /// Contracts (names under `contracts/`) this item builds against. A
+    /// new version of one voids the item's verification.
     #[serde(default)]
-    pub contract_refs: Vec<ArtifactId>,
+    pub contract_refs: Vec<String>,
+    /// Ids of the parent's acceptance criteria this item delivers (see
+    /// [`criterion_id`]). An integration item that names none delivers
+    /// the ones no other item of its plan names.
+    #[serde(default)]
+    pub covers: Vec<String>,
     /// Runnable checks that show this item is done.
     #[serde(default)]
     pub checks: Vec<CheckCommand>,
@@ -262,6 +272,7 @@ impl WorkItem {
             milestone: None,
             capabilities: Vec::new(),
             contract_refs: Vec::new(),
+            covers: Vec::new(),
             checks: Vec::new(),
             budget: WorkBudget::default(),
         }
@@ -291,6 +302,14 @@ impl WorkItem {
                     | TaskStatus::Cancelled
                     | TaskStatus::Blocked
                     | TaskStatus::Failed
+            ) | (
+                TaskStatus::Running,
+                // A blocking question was sent.
+                TaskStatus::WaitingMessage
+            ) | (
+                // Answered, cancelled, or its budget was spent.
+                TaskStatus::WaitingMessage,
+                TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Failed
             ) | (
                 TaskStatus::Blocked | TaskStatus::Failed,
                 TaskStatus::Ready | TaskStatus::Cancelled
@@ -435,6 +454,10 @@ pub enum CanonicalEventKind {
         reason: String,
         #[serde(default)]
         replacements: Vec<TaskId>,
+        /// Ids of the root's criteria the item delivered when it was
+        /// withdrawn. Empty in events written before criterion ids.
+        #[serde(default)]
+        criteria: Vec<String>,
     },
     /// A verified item's branch was merged into its run's integration
     /// branch.
@@ -509,13 +532,178 @@ pub enum CanonicalEventKind {
     AwaitingHumanDecision {
         reason: String,
     },
+    /// A typed message from one task's agent to another task. The body is
+    /// data from a model: it is shown to the recipient as untrusted and
+    /// never changes anyone's tools, paths or permissions.
+    MessageSent {
+        message: AgentMessage,
+    },
+    /// An unanswered blocking question was handed one level up: to the
+    /// Planner of its current recipient, or to a person (`to_task` None).
+    MessageEscalated {
+        message: AgentMessageId,
+        to_task: Option<TaskId>,
+        reason: String,
+    },
+    /// The user rejected a Planner's assumption (a decision with
+    /// `assumption`). The work that relied on it verifies again.
+    AssumptionRejected {
+        decision: AgentMessageId,
+        reason: String,
+    },
     /// Tool calls of one response that wait behind a pending approval; they
     /// run in order once it is decided, without another model call. An
     /// empty list clears the queue.
     ActionsQueued {
         actions: Vec<QueuedAction>,
     },
+    /// A version of a contract file (`contracts/<name>`) was published by
+    /// the Planner that owns it (the event's task). `proposal` is the
+    /// interface change proposal it accepts, if any.
+    ContractVersioned {
+        name: String,
+        kind: ContractKind,
+        version: u32,
+        /// SHA-256 of `content`.
+        digest: String,
+        content: String,
+        #[serde(default)]
+        proposal: Option<AgentMessageId>,
+    },
+    /// The event's item can no longer rely on its verification: a contract
+    /// it builds against changed, or an assumption it relied on was
+    /// rejected. A running item checks again before it completes; a
+    /// completed one gets `recheck`, an item that verifies it again.
+    VerificationVoided {
+        reason: String,
+        #[serde(default)]
+        contract: Option<String>,
+        #[serde(default)]
+        recheck: Option<TaskId>,
+    },
 }
+
+/// Workspace directory of contract files. They belong to the Planner:
+/// workers propose changes, they never patch them.
+pub const CONTRACTS_DIR: &str = "contracts";
+/// Largest contract file, in bytes.
+pub const MAX_CONTRACT_BYTES: usize = 32 * 1024;
+
+/// What a contract file describes, and so how it is parse-checked.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContractKind {
+    Openapi,
+    Sql,
+    RustTrait,
+    TsTypes,
+    Prose,
+}
+
+impl ContractKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Openapi => "openapi",
+            Self::Sql => "sql",
+            Self::RustTrait => "rust-trait",
+            Self::TsTypes => "ts-types",
+            Self::Prose => "prose",
+        }
+    }
+
+    /// The kind a contract file's name suggests.
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".sql") {
+            Self::Sql
+        } else if lower.ends_with(".rs") {
+            Self::RustTrait
+        } else if lower.ends_with(".ts") {
+            Self::TsTypes
+        } else if [".yaml", ".yml", ".json"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+        {
+            Self::Openapi
+        } else {
+            Self::Prose
+        }
+    }
+}
+/// Longest message body, in characters.
+pub const MAX_MESSAGE_BODY_CHARS: usize = 2_000;
+
+/// What a message between agents is for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    Question,
+    Answer,
+    Blocker,
+    InterfaceChangeProposal,
+    Decision,
+    StatusReport,
+}
+impl MessageKind {
+    /// The name used in the tool schema and in transcripts.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Question => "question",
+            Self::Answer => "answer",
+            Self::Blocker => "blocker",
+            Self::InterfaceChangeProposal => "interface_change_proposal",
+            Self::Decision => "decision",
+            Self::StatusReport => "status_report",
+        }
+    }
+
+    /// Answers and decisions reply to an earlier message.
+    #[must_use]
+    pub const fn is_reply(self) -> bool {
+        matches!(self, Self::Answer | Self::Decision)
+    }
+}
+
+/// A typed message between the agents of two tasks of one plan.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AgentMessage {
+    pub id: AgentMessageId,
+    pub from_task: TaskId,
+    pub from_agent: AgentId,
+    pub to_task: TaskId,
+    pub kind: MessageKind,
+    /// At most [`MAX_MESSAGE_BODY_CHARS`] characters.
+    pub body: String,
+    #[serde(default)]
+    pub reply_to: Option<AgentMessageId>,
+    /// A blocking question holds its sender until it is answered.
+    #[serde(default)]
+    pub blocking: bool,
+    /// The contract a question or proposal is about, if any.
+    #[serde(default)]
+    pub contract: Option<String>,
+    /// An interface change proposal's whole new contract file.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// A decision on an interface change proposal: accepted or rejected.
+    #[serde(default)]
+    pub accepted: Option<bool>,
+    /// A Planner's decision on a question it could not answer for certain:
+    /// a reversible assumption, listed at root acceptance, that the user
+    /// may reject later.
+    #[serde(default)]
+    pub assumption: bool,
+    /// Why the assumption is reasonable.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Written by a person, not by an agent.
+    #[serde(default)]
+    pub by_person: bool,
+}
+
 /// One tool call kept for later in its response's order.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct QueuedAction {
@@ -555,7 +743,37 @@ pub struct CanonicalEvent {
     pub session_id: SessionId,
     pub task_id: Option<TaskId>,
     pub created_at: DateTime<Utc>,
+    #[serde(deserialize_with = "legacy_event_kind")]
     pub kind: CanonicalEventKind,
+}
+
+/// The stable id of the acceptance criterion at `index` of a task: `c0`
+/// is the first. A task's criteria never change, so neither do the ids.
+#[must_use]
+pub fn criterion_id(index: usize) -> String {
+    format!("c{index}")
+}
+
+/// The index of criterion id `id`, if it is one.
+#[must_use]
+pub fn criterion_index(id: &str) -> Option<usize> {
+    id.trim().strip_prefix('c')?.parse().ok()
+}
+
+/// An event kind, including shapes written by earlier builds: an
+/// `ItemWithdrawn` without fields reads as one with no recorded reason.
+fn legacy_event_kind<'de, D>(deserializer: D) -> Result<CanonicalEventKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let value = match value {
+        serde_json::Value::String(name) if name == "ItemWithdrawn" => {
+            serde_json::json!({"ItemWithdrawn": {"reason": "no reason was recorded"}})
+        }
+        value => value,
+    };
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -649,6 +867,7 @@ impl TaskGraph {
             milestone,
             capabilities: Vec::new(),
             contract_refs: Vec::new(),
+            covers: Vec::new(),
             checks: Vec::new(),
             budget: WorkBudget::default(),
         };
@@ -735,6 +954,81 @@ mod tests {
                 to: TaskStatus::Running
             })
         );
+    }
+    /// A task asking a blocking question waits, then continues, is
+    /// cancelled, or fails when its budget is spent; it never finishes or
+    /// runs while waiting.
+    /// `ItemWithdrawn` events of earlier builds still read: the first
+    /// Phase 2 shape had no fields, the next no criterion ids.
+    #[test]
+    fn earlier_item_withdrawn_events_still_read() {
+        let event = |kind: &str| {
+            format!(
+                r#"{{"id":{},"session_id":{},"task_id":null,"created_at":"2026-01-01T00:00:00Z","kind":{kind}}}"#,
+                serde_json::to_string(&EventId::new()).unwrap(),
+                serde_json::to_string(&SessionId::new()).unwrap()
+            )
+        };
+        let read = |kind: &str| -> CanonicalEventKind {
+            serde_json::from_str::<CanonicalEvent>(&event(kind))
+                .unwrap_or_else(|error| panic!("{kind}: {error}"))
+                .kind
+        };
+        assert!(matches!(
+            read(r#""ItemWithdrawn""#),
+            CanonicalEventKind::ItemWithdrawn { reason, replacements, criteria }
+                if reason == "no reason was recorded" && replacements.is_empty() && criteria.is_empty()
+        ));
+        assert!(matches!(
+            read(r#"{"ItemWithdrawn":{"reason":"too hard","replacements":[]}}"#),
+            CanonicalEventKind::ItemWithdrawn { reason, criteria, .. }
+                if reason == "too hard" && criteria.is_empty()
+        ));
+        // The current shape round-trips.
+        let current = CanonicalEvent {
+            id: EventId::new(),
+            session_id: SessionId::new(),
+            task_id: None,
+            created_at: Utc::now(),
+            kind: CanonicalEventKind::ItemWithdrawn {
+                reason: "too hard".into(),
+                replacements: Vec::new(),
+                criteria: vec![criterion_id(1)],
+            },
+        };
+        let back: CanonicalEvent =
+            serde_json::from_str(&serde_json::to_string(&current).unwrap()).unwrap();
+        assert!(matches!(
+            back.kind,
+            CanonicalEventKind::ItemWithdrawn { criteria, .. } if criteria == ["c1"]
+        ));
+        // Other kinds are untouched.
+        assert!(matches!(
+            read(r#""TaskCancelled""#),
+            CanonicalEventKind::TaskCancelled
+        ));
+        assert_eq!(criterion_index("c3"), Some(3));
+        assert_eq!(criterion_index("3"), None);
+    }
+
+    #[test]
+    fn waiting_for_a_message_resumes_through_ready() {
+        let mut t = Task::root(AgentId::new(), "x", vec![], TaskLimits::default());
+        t.transition(TaskStatus::Ready).unwrap();
+        t.transition(TaskStatus::Running).unwrap();
+        t.transition(TaskStatus::WaitingMessage).unwrap();
+        for to in [
+            TaskStatus::Running,
+            TaskStatus::Completed,
+            TaskStatus::Blocked,
+        ] {
+            assert!(t.clone().transition(to).is_err(), "{to:?}");
+        }
+        for to in [TaskStatus::Ready, TaskStatus::Cancelled, TaskStatus::Failed] {
+            assert!(t.clone().transition(to).is_ok(), "{to:?}");
+        }
+        assert!(!TaskStatus::WaitingMessage.is_terminal());
+        assert!(!TaskStatus::WaitingMessage.can_retry());
     }
     #[test]
     fn cancelled_cannot_complete() {

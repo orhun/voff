@@ -91,6 +91,28 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(self)
     }
 
+    /// Use worktrees when the workspace is a git repository: the default.
+    /// Elsewhere the shared working tree is the fallback.
+    pub(super) fn worktrees_by_default(mut self, root: &Path) -> Self {
+        if self.worktrees.is_none() && GitWorkspace::open(root).is_some() {
+            self.worktrees = Some(Worktrees::new(root));
+        }
+        self
+    }
+
+    /// The working tree a task's changes land in: its item's worktree,
+    /// its run's integration worktree, or (without worktrees) the one
+    /// shared tree, which has no key.
+    pub(super) async fn tree_key(&self, task: &Task) -> Result<Option<TaskId>, EngineError> {
+        if self.worktrees.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(match self.placement(task).await? {
+            Placement::Item { item, .. } => item,
+            Placement::Integration { run } => run,
+        }))
+    }
+
     /// The first attempt of a task's retry lineage.
     async fn first_attempt(&self, task: &Task) -> Result<Task, EngineError> {
         let mut current = task.clone();
@@ -283,6 +305,33 @@ impl<R: Repository + 'static> Engine<R> {
         )
         .await?;
         Ok(false)
+    }
+
+    /// Commit a contract file the Planner published into its run's
+    /// integration branch, so items that start later see it. Without
+    /// worktrees the file is already in the shared workspace.
+    pub(super) async fn commit_contract(
+        &self,
+        planner: &Task,
+        path: &Path,
+        name: &str,
+        version: u32,
+    ) -> Result<(), EngineError> {
+        let Some(worktrees) = &self.worktrees else {
+            return Ok(());
+        };
+        let root = self.work_root(planner).await?;
+        let guard = worktrees.repository();
+        let Some(git) = guard.as_ref() else {
+            return Ok(());
+        };
+        git.commit_paths(
+            &root,
+            &[path.to_path_buf()],
+            &format!("voff: contract {name} v{version}"),
+        )
+        .map_err(git_error)?;
+        Ok(())
     }
 
     /// Run an approved `workspace.git_init`.

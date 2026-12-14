@@ -1537,6 +1537,7 @@ fn children_have_settled_attempts(task_id: TaskId, tasks: &[Task]) -> bool {
                         | TaskStatus::Ready
                         | TaskStatus::Running
                         | TaskStatus::WaitingApproval
+                        | TaskStatus::WaitingMessage
                 )
             })
         })

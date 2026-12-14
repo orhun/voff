@@ -1311,6 +1311,73 @@ mod tests {
         log
     }
 
+    /// `ItemWithdrawn` events written by earlier builds read back from a
+    /// database: without fields, and without criterion ids.
+    #[tokio::test]
+    async fn earlier_item_withdrawn_events_read_from_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.sqlite");
+        let session = SessionId::new();
+        {
+            let r = SqliteRepository::open(&path).await.unwrap();
+            for _ in 0..2 {
+                r.append_event(CanonicalEvent {
+                    id: EventId::new(),
+                    session_id: session,
+                    task_id: None,
+                    created_at: chrono::Utc::now(),
+                    kind: CanonicalEventKind::TaskCancelled,
+                })
+                .await
+                .unwrap();
+            }
+        }
+        {
+            // Rewrite the two rows as earlier builds wrote them.
+            let old = rusqlite::Connection::open(&path).unwrap();
+            let rows = old
+                .prepare("SELECT id, data FROM events ORDER BY seq")
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            for ((id, data), kind) in rows.into_iter().zip([
+                r#""ItemWithdrawn""#,
+                r#"{"ItemWithdrawn":{"reason":"too hard","replacements":[]}}"#,
+            ]) {
+                let data = data.replace(r#""TaskCancelled""#, kind);
+                old.execute(
+                    "UPDATE events SET data = ?1 WHERE id = ?2",
+                    rusqlite::params![data, id],
+                )
+                .unwrap();
+            }
+        }
+        let r = SqliteRepository::open(&path).await.unwrap();
+        let reasons = r
+            .events(session)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| match event.kind {
+                CanonicalEventKind::ItemWithdrawn {
+                    reason, criteria, ..
+                } => (reason, criteria.len()),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reasons,
+            [
+                ("no reason was recorded".to_owned(), 0),
+                ("too hard".to_owned(), 0)
+            ]
+        );
+    }
+
     /// A database from before `seq` keeps the order it read events in
     /// (by time, then insertion), and new events follow the old ones.
     #[tokio::test]

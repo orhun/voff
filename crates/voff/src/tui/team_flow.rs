@@ -954,7 +954,10 @@ fn build_edges(
                 || task.is_some_and(|task| {
                     matches!(
                         task.status,
-                        TaskStatus::Ready | TaskStatus::Running | TaskStatus::WaitingApproval
+                        TaskStatus::Ready
+                            | TaskStatus::Running
+                            | TaskStatus::WaitingApproval
+                            | TaskStatus::WaitingMessage
                     )
                 });
             let style = edge_presentation(
@@ -1002,7 +1005,10 @@ fn edge_presentation(
         || task.is_some_and(|task| {
             matches!(
                 task.status,
-                TaskStatus::Ready | TaskStatus::Running | TaskStatus::WaitingApproval
+                TaskStatus::Ready
+                    | TaskStatus::Running
+                    | TaskStatus::WaitingApproval
+                    | TaskStatus::WaitingMessage
             )
         });
     if active {
@@ -1175,6 +1181,7 @@ pub(super) fn handoff_summary(tasks: &[Task], approvals: &[Approval]) -> String 
                     | TaskStatus::Ready
                     | TaskStatus::Running
                     | TaskStatus::WaitingApproval
+                    | TaskStatus::WaitingMessage
             )
         })
         .count();
@@ -1276,14 +1283,18 @@ fn task_relevance(left: &Task, right: &Task) -> std::cmp::Ordering {
 const fn is_in_progress(status: TaskStatus) -> bool {
     matches!(
         status,
-        TaskStatus::Queued | TaskStatus::Ready | TaskStatus::Running | TaskStatus::WaitingApproval
+        TaskStatus::Queued
+            | TaskStatus::Ready
+            | TaskStatus::Running
+            | TaskStatus::WaitingApproval
+            | TaskStatus::WaitingMessage
     )
 }
 
 const fn task_priority(status: TaskStatus) -> u8 {
     match status {
         TaskStatus::Running => 7,
-        TaskStatus::WaitingApproval => 6,
+        TaskStatus::WaitingApproval | TaskStatus::WaitingMessage => 6,
         TaskStatus::Ready => 5,
         TaskStatus::Queued => 4,
         TaskStatus::Blocked => 3,
@@ -1394,6 +1405,7 @@ const fn task_status_presentation(status: TaskStatus) -> (&'static str, Color) {
     match status {
         TaskStatus::Running => ("working", theme::GREEN),
         TaskStatus::WaitingApproval => ("approval", theme::YELLOW),
+        TaskStatus::WaitingMessage => ("awaiting answer", theme::YELLOW),
         TaskStatus::Ready => ("ready", theme::AQUA),
         TaskStatus::Queued => ("queued", theme::BLUE),
         TaskStatus::Blocked => ("blocked", theme::YELLOW),
