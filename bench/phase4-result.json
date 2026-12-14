@@ -1,0 +1,153 @@
+{
+  "exp6": {
+    "calls_by_role": {
+      "lead": 2,
+      "review": 1,
+      "worker": 1
+    },
+    "input_chars_by_role": {
+      "lead": 21879,
+      "review": 7206,
+      "worker": 7165
+    },
+    "input_chars_total": {
+      "phase3": 37816,
+      "phase4": 36250,
+      "phase4_against_phase3_percent": -4.1
+    },
+    "input_tokens_estimated": {
+      "phase3": 10805,
+      "phase4": 10358
+    },
+    "model_calls": {
+      "phase3": 4,
+      "phase4": 4
+    }
+  },
+  "three_milestones": {
+    "input_chars": {
+      "phase3": 340036,
+      "phase4": 335338
+    },
+    "input_tokens_estimated": {
+      "phase3": 97172,
+      "phase4": 95829
+    },
+    "ledger": {
+      "by_category": [
+        {
+          "category": "planning",
+          "tokens": {
+            "cached_input": 3111,
+            "input": 12450,
+            "output": 392
+          }
+        },
+        {
+          "category": "implementation",
+          "tokens": {
+            "cached_input": 9558,
+            "input": 38255,
+            "output": 666
+          }
+        },
+        {
+          "category": "review",
+          "tokens": {
+            "cached_input": 8280,
+            "input": 33146,
+            "output": 396
+          }
+        }
+      ],
+      "by_milestone": [
+        {
+          "milestone": null,
+          "tokens": {
+            "cached_input": 3111,
+            "input": 12450,
+            "output": 392
+          }
+        },
+        {
+          "milestone": 1,
+          "tokens": {
+            "cached_input": 4398,
+            "input": 17608,
+            "output": 295
+          }
+        },
+        {
+          "milestone": 2,
+          "tokens": {
+            "cached_input": 4855,
+            "input": 19431,
+            "output": 290
+          }
+        },
+        {
+          "milestone": 3,
+          "tokens": {
+            "cached_input": 8585,
+            "input": 34362,
+            "output": 477
+          }
+        }
+      ],
+      "calls": 40,
+      "difference_from_reported_usage_percent": 0.0,
+      "provider": "scripted, synthetic usage: input = characters / 4",
+      "total": {
+        "cached_input": 20949,
+        "input": 83851,
+        "output": 1454
+      }
+    },
+    "model_calls": {
+      "phase3": 40,
+      "phase4": 40
+    },
+    "per_milestone": {
+      "acceptance": {
+        "input_chars": 14978,
+        "input_tokens_estimated": 4280,
+        "input_tokens_estimated_by_role": {
+          "lead": 4280
+        },
+        "model_calls": 1
+      },
+      "milestone 1": {
+        "input_chars": 81783,
+        "input_tokens_estimated": 23373,
+        "input_tokens_estimated_by_role": {
+          "lead": 3248,
+          "review": 9251,
+          "worker": 10874
+        },
+        "model_calls": 11
+      },
+      "milestone 2": {
+        "input_chars": 88655,
+        "input_tokens_estimated": 25335,
+        "input_tokens_estimated_by_role": {
+          "lead": 3128,
+          "review": 10303,
+          "worker": 11904
+        },
+        "model_calls": 11
+      },
+      "milestone 3": {
+        "input_chars": 149922,
+        "input_tokens_estimated": 42841,
+        "input_tokens_estimated_by_role": {
+          "lead": 3572,
+          "review": 18326,
+          "worker": 20943
+        },
+        "model_calls": 17
+      }
+    },
+    "scenario": "three milestones: schema, API, UI with a failed gate repaired",
+    "token_estimate": "input characters / 3.5, rounded up per request"
+  }
+}
