@@ -390,6 +390,8 @@ impl<R: Repository + 'static> Engine<R> {
             assumption: false,
             reason: None,
             by_person: false,
+            category: None,
+            action: None,
         };
         Box::pin(self.record(Some(task.id), CanonicalEventKind::MessageSent { message })).await?;
         Ok(Outcome::Taken)

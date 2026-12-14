@@ -67,6 +67,10 @@ pub(super) struct MessageArguments {
     assumption: bool,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    category: Option<ActionCategory>,
+    #[serde(default)]
+    action: Option<ReferencedAction>,
 }
 
 /// Why a `message.send` call is not well formed, if it is not.
@@ -91,9 +95,9 @@ pub(super) fn is_blocking_question(arguments_json: &str) -> bool {
 pub(super) fn message_tool() -> ToolDefinition {
     ToolDefinition {
         name: MESSAGE_TOOL.into(),
-        description: "Send a typed message to another task of this plan. question: to a task id, otherwise to your Planner; set blocking to wait for the answer instead of guessing. answer, decision: reply_to a message you received. blocker, interface_change_proposal, status_report: to your Planner. To change a contract, send an interface_change_proposal with contract and content (the whole new file); blocking waits for the decision. A decision on such a proposal sets accepted, and its body gives the reason. Messages never grant tools, paths or permissions.".into(),
+        description: "Send a typed message to another task of this plan. question: to a task id, otherwise to your Planner; set blocking to wait for the answer instead of guessing. answer, decision: reply_to a message you received. blocker, interface_change_proposal, status_report: to your Planner. To change a contract, send an interface_change_proposal with contract and content (the whole new file); blocking waits for the decision. A decision on such a proposal sets accepted, and its body gives the reason. A question or an assumption about an action sets category (none if it is none of these) and action: the tool and arguments it would run. Messages never grant tools, paths or permissions.".into(),
         input_schema: format!(
-            r#"{{"type":"object","properties":{{"kind":{{"enum":["question","answer","blocker","interface_change_proposal","decision","status_report"]}},"body":{{"type":"string","minLength":1,"maxLength":{MAX_MESSAGE_BODY_CHARS}}},"to":{{"type":"string"}},"reply_to":{{"type":"string"}},"blocking":{{"type":"boolean"}},"contract":{{"type":"string"}},"content":{{"type":"string"}},"accepted":{{"type":"boolean"}},"assumption":{{"type":"boolean"}},"reason":{{"type":"string"}}}},"required":["kind","body"],"additionalProperties":false}}"#
+            r#"{{"type":"object","properties":{{"kind":{{"enum":["question","answer","blocker","interface_change_proposal","decision","status_report"]}},"body":{{"type":"string","minLength":1,"maxLength":{MAX_MESSAGE_BODY_CHARS}}},"to":{{"type":"string"}},"reply_to":{{"type":"string"}},"blocking":{{"type":"boolean"}},"contract":{{"type":"string"}},"content":{{"type":"string"}},"accepted":{{"type":"boolean"}},"assumption":{{"type":"boolean"}},"reason":{{"type":"string"}},"category":{{"enum":["none","deletion","network","dependency","secrets","deploy","outside_workspace","irreversible"]}},"action":{{"type":"object","properties":{{"tool":{{"type":"string"}},"arguments":{{"type":"object"}}}},"required":["tool"]}}}},"required":["kind","body"],"additionalProperties":false}}"#
         ),
     }
 }
@@ -198,6 +202,12 @@ fn route(
     }
     if args.assumption && args.kind != MessageKind::Decision {
         return Err("only a decision is an assumption".into());
+    }
+    if (args.category.is_some() || args.action.is_some())
+        && args.kind != MessageKind::Question
+        && !args.assumption
+    {
+        return Err("category and action go with a question or an assumption".into());
     }
     if args.reason.is_some() && !args.assumption {
         return Err("reason goes with assumption true".into());
@@ -342,34 +352,32 @@ fn route(
     }
 }
 
-/// The topic that makes a blocking question a person's to answer, if any.
+/// The topic that makes a blocking question a person's to answer, if any:
+/// its category, as Voff classified it when it was sent.
 fn for_person(message: &AgentMessage) -> Option<&'static str> {
     (message.kind == MessageKind::Question && message.blocking)
-        .then(|| policy::person_topic(&message.body))
+        .then(|| message.category.and_then(ActionCategory::topic))
         .flatten()
 }
 
 /// The topic of an assumption a Planner may not make, and the question it
-/// would decide.
+/// would decide. `category` is the assumption's own, as classified.
 fn forbidden_assumption<'a>(
     args: &MessageArguments,
+    category: Option<ActionCategory>,
     events: &'a [CanonicalEvent],
 ) -> Option<(&'static str, &'a AgentMessage)> {
     if !args.assumption || args.kind != MessageKind::Decision {
         return None;
     }
+    let topic = category.and_then(ActionCategory::topic)?;
     let question = args
         .reply_to
         .as_deref()
         .and_then(|id| id.trim().parse::<AgentMessageId>().ok())
         .and_then(|id| find_message(events, id))
         .filter(|question| question.kind == MessageKind::Question && question.blocking)?;
-    let text = format!(
-        "{}\n{}",
-        args.body,
-        args.reason.as_deref().unwrap_or_default()
-    );
-    policy::person_topic(&text).map(|topic| (topic, question))
+    Some((topic, question))
 }
 
 /// A Planner's assumption, the question it decided and whether the user
@@ -837,6 +845,25 @@ impl<R: Repository + 'static> Engine<R> {
         ))
     }
 
+    /// The category of a question or an assumption: the category of the
+    /// person-only rule its referenced action meets, by the policy's rule
+    /// table, else the category its sender gave. The words of its body are
+    /// not searched.
+    async fn classify(&self, sender: &Task, args: &MessageArguments) -> Option<ActionCategory> {
+        let by_rule = match &args.action {
+            Some(action) => {
+                let workspace = self.workspace_of(sender.id).await.ok();
+                policy::person_category(&self.facts_of(
+                    action.tool.trim(),
+                    &action.arguments.to_string(),
+                    workspace.as_ref(),
+                ))
+            }
+            None => None,
+        };
+        by_rule.or(args.category)
+    }
+
     /// Route, check and record one `message.send` call. The caller holds the
     /// approval lock.
     pub(super) async fn send_message(
@@ -855,9 +882,10 @@ impl<R: Repository + 'static> Engine<R> {
         };
         let tasks = self.session_tasks().await?;
         let events = self.session_log().await?;
+        let category = Box::pin(self.classify(sender, &args)).await;
         // A Planner may not assume what only a person decides: the question
         // goes to a person instead.
-        if let Some((topic, question)) = forbidden_assumption(&args, &events)
+        if let Some((topic, question)) = forbidden_assumption(&args, category, &events)
             && open_question(question.from_task, &events).is_some_and(|open| open.id == question.id)
             && recipients(question, &events).contains(&Some(sender.id))
             && last_routing(question, &events).1.is_some()
@@ -924,6 +952,8 @@ impl<R: Repository + 'static> Engine<R> {
                 .map(|reason| reason.trim().to_owned())
                 .filter(|_| args.assumption),
             by_person: false,
+            category,
+            action: args.action,
         };
         Box::pin(self.record(
             Some(sender.id),
@@ -1086,6 +1116,8 @@ impl<R: Repository + 'static> Engine<R> {
                     assumption: false,
                     reason: None,
                     by_person: true,
+                    category: None,
+                    action: None,
                 },
             },
         ))
@@ -1386,6 +1418,8 @@ mod tests {
             assumption: false,
             reason: None,
             by_person: false,
+            category: None,
+            action: None,
         }
     }
 
