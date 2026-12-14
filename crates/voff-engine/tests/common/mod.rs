@@ -694,3 +694,28 @@ pub fn count(
         .filter(|e| e.task_id == Some(task) && f(&e.kind))
         .count()
 }
+
+/// Characters per token for a token estimate where no provider counts
+/// them: 3.5, as the static prompt check uses.
+pub const CHARS_PER_TOKEN_ESTIMATE: f64 = 3.5;
+
+/// Estimated tokens of `chars` characters.
+pub fn estimated_tokens(chars: usize) -> u64 {
+    (chars as f64 / CHARS_PER_TOKEN_ESTIMATE).ceil() as u64
+}
+
+/// Set `key` of the JSON object in the file at `path` to `value`, keeping
+/// its other keys, so that two tests can write one benchmark file.
+pub fn write_bench_section(path: &str, key: &str, value: serde_json::Value) {
+    let mut report = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    report[key] = value;
+    std::fs::write(
+        path,
+        format!("{}\n", serde_json::to_string_pretty(&report).unwrap()),
+    )
+    .unwrap();
+}

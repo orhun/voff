@@ -9,11 +9,21 @@
 //!
 //! The Lead plans each milestone in its own turn, after the previous gate
 //! passed, and accepts the root at the end citing the delegated reports.
+//!
+//! Phase 3 measures the project's input (B6): every model request is
+//! attributed to the milestone being planned or built when it is made, or
+//! to the root's acceptance, and counted in characters and estimated
+//! tokens. `VOFF_BENCH_PHASE3_OUT` writes it to bench/phase3-result.json,
+//! the point of comparison for later phases.
 mod common;
 use common::*;
 use std::sync::Arc;
 use voff_core::*;
 use voff_engine::Engine;
+use voff_provider::{
+    CanonicalRequest, ModelDescriptor, ModelProvider, ProviderCompletion, ProviderDescriptor,
+    ProviderError, ProviderEventSink,
+};
 use voff_storage::{InMemoryRepository, Repository};
 
 fn plan(
@@ -108,7 +118,109 @@ struct Run {
     dir: tempfile::TempDir,
 }
 
+/// One model request: where it belongs and its input size.
+struct Metered {
+    phase: String,
+    role: &'static str,
+    input_chars: usize,
+}
+
+/// Forwards every request to the scripted team after attributing it: an
+/// item's request to its milestone, a review to the reviewed task's, and a
+/// root turn to the milestone running then, to the next one to plan when
+/// none runs, or to acceptance once all three passed.
+struct Meter {
+    team: Arc<Team>,
+    repo: Arc<InMemoryRepository>,
+    requests: tokio::sync::Mutex<Vec<Metered>>,
+}
+
+impl Meter {
+    async fn phase(&self, task: TaskId) -> String {
+        let tasks = self.repo.tasks().await.unwrap();
+        let Some(task) = tasks.iter().find(|t| t.id == task) else {
+            return "unknown".into();
+        };
+        let mut root = task.clone();
+        while let Some(parent) = root.parent.and_then(|p| tasks.iter().find(|t| t.id == p)) {
+            root = parent.clone();
+        }
+        let milestones = self.repo.milestones(root.id).await.unwrap();
+        if let Some(order) = task
+            .milestone
+            .and_then(|id| milestones.iter().find(|m| m.id == id))
+            .map(|m| m.order)
+        {
+            return format!("milestone {order}");
+        }
+        match milestones
+            .iter()
+            .filter(|m| m.status != MilestoneStatus::Passed)
+            .map(|m| m.order)
+            .min()
+        {
+            Some(order) => format!("milestone {order}"),
+            None if milestones.len() < 3 => format!("milestone {}", milestones.len() + 1),
+            None => "acceptance".into(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for Meter {
+    fn descriptor(&self) -> ProviderDescriptor {
+        self.team.descriptor()
+    }
+    async fn models(&self) -> Result<Vec<ModelDescriptor>, ProviderError> {
+        self.team.models().await
+    }
+    async fn start(
+        &self,
+        request: CanonicalRequest,
+        sink: ProviderEventSink,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<ProviderCompletion, ProviderError> {
+        let role = if request.tools.iter().any(|t| t.name == "workflow.decide") {
+            "review"
+        } else if self
+            .repo
+            .task(request.task_id)
+            .await
+            .unwrap()
+            .is_some_and(|t| t.parent.is_none())
+        {
+            "lead"
+        } else {
+            "worker"
+        };
+        let input_chars = request
+            .messages
+            .iter()
+            .map(|m| m.content.chars().count())
+            .sum::<usize>()
+            + request
+                .tools
+                .iter()
+                .map(|t| t.name.len() + t.description.chars().count() + t.input_schema.len())
+                .sum::<usize>();
+        let phase = self.phase(request.task_id).await;
+        self.requests.lock().await.push(Metered {
+            phase,
+            role,
+            input_chars,
+        });
+        self.team.start(request, sink, cancel).await
+    }
+}
+
 async fn start(worktrees: bool) -> Run {
+    start_with(worktrees, |team, _| team).await
+}
+
+async fn start_with(
+    worktrees: bool,
+    provider: impl FnOnce(Arc<Team>, Arc<InMemoryRepository>) -> Arc<dyn ModelProvider>,
+) -> Run {
     let options = Options {
         worktrees,
         max_children: Some(4),
@@ -153,7 +265,7 @@ async fn start(worktrees: bool) -> Run {
     let session = SessionId::new();
     let engine = engine(
         repo.clone(),
-        team.clone(),
+        provider(team.clone(), repo.clone()),
         session,
         &agents,
         dir.path(),
@@ -303,4 +415,83 @@ async fn the_three_milestone_project_runs_in_worktrees_up_to_delivery() {
     );
     assert!(run.dir.path().join("db/schema.sql").exists());
     assert!(run.dir.path().join("api/items.txt").exists());
+}
+
+/// B6: the three-milestone project's input in characters and estimated
+/// tokens, in total and per milestone (and the root's acceptance), by role.
+#[tokio::test]
+async fn the_three_milestone_project_input_is_measured_per_milestone() {
+    let meter = std::sync::OnceLock::<Arc<Meter>>::new();
+    let run = start_with(false, |team, repo| {
+        let created = Arc::new(Meter {
+            team,
+            repo,
+            requests: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let _ = meter.set(created.clone());
+        created
+    })
+    .await;
+    run.settle().await;
+    run.check_milestones().await;
+    let requests = meter.get().unwrap().requests.lock().await;
+
+    let mut phases = std::collections::BTreeMap::<String, serde_json::Value>::new();
+    for phase in ["milestone 1", "milestone 2", "milestone 3", "acceptance"] {
+        let of_phase = requests
+            .iter()
+            .filter(|r| r.phase == phase)
+            .collect::<Vec<_>>();
+        let chars = of_phase.iter().map(|r| r.input_chars).sum::<usize>();
+        let mut by_role = std::collections::BTreeMap::<&str, u64>::new();
+        for request in &of_phase {
+            *by_role.entry(request.role).or_default() += estimated_tokens(request.input_chars);
+        }
+        phases.insert(
+            phase.into(),
+            serde_json::json!({
+                "model_calls": of_phase.len(),
+                "input_chars": chars,
+                "input_tokens_estimated": of_phase.iter().map(|r| estimated_tokens(r.input_chars)).sum::<u64>(),
+                "input_tokens_estimated_by_role": by_role,
+            }),
+        );
+    }
+    let unattributed = requests
+        .iter()
+        .filter(|r| !phases.contains_key(&r.phase))
+        .count();
+    assert_eq!(unattributed, 0, "requests with no milestone");
+    let total_tokens = requests
+        .iter()
+        .map(|r| estimated_tokens(r.input_chars))
+        .sum::<u64>();
+    let report = serde_json::json!({
+        "scenario": "three milestones: schema, API, UI with a failed gate repaired",
+        "token_estimate": format!("input characters / {CHARS_PER_TOKEN_ESTIMATE}, rounded up per request"),
+        "model_calls": requests.len(),
+        "input_chars": requests.iter().map(|r| r.input_chars).sum::<usize>(),
+        "input_tokens_estimated": total_tokens,
+        "per_milestone": phases,
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    if let Ok(path) = std::env::var("VOFF_BENCH_PHASE3_OUT") {
+        write_bench_section(&path, "three_milestones", report);
+    }
+    // Every milestone and the acceptance did work of their own.
+    for phase in ["milestone 1", "milestone 2", "milestone 3", "acceptance"] {
+        assert!(
+            requests.iter().any(|r| r.phase == phase),
+            "nothing attributed to {phase}"
+        );
+    }
+    // The failed gate's repair makes the third milestone the costliest.
+    let tokens = |phase: &str| {
+        requests
+            .iter()
+            .filter(|r| r.phase == phase)
+            .map(|r| estimated_tokens(r.input_chars))
+            .sum::<u64>()
+    };
+    assert!(tokens("milestone 3") > tokens("milestone 2"));
 }
