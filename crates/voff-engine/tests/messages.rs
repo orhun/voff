@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use voff_core::*;
-use voff_engine::{PING_PONG_PREFIX, UNTRUSTED_MESSAGE_NOTE};
+use voff_engine::{DEADLOCK_PREFIX, PING_PONG_PREFIX, UNTRUSTED_MESSAGE_NOTE};
 use voff_provider::ProviderEvent;
 use voff_storage::Repository;
 
@@ -716,4 +716,66 @@ async fn a_message_sent_during_the_recipients_turn_is_read_next_turn() {
         ui[1..].iter().any(|text| text.contains(QUESTION)),
         "the question was lost"
     );
+}
+
+/// Two items that ask each other blocking questions would both wait out
+/// the timeout. The question that closes the cycle goes to the Planner at
+/// once: with the ten-minute default timeout, the Planner wakes, answers,
+/// and the work finishes within the test.
+#[tokio::test]
+async fn a_deadlock_between_blocking_questions_wakes_the_planner_at_once() {
+    let f = fixture(Options::default(), |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Api") if c.nth == 0 => Some(send(serde_json::json!({
+            "kind": "question",
+            "body": "Which value does the ui show?",
+            "to": sibling(c, "ui"),
+            "blocking": true
+        }))),
+        (Kind::Work, "Ui") if c.nth == 0 => Some(send(serde_json::json!({
+            "kind": "question",
+            "body": "Which value does the api serve?",
+            "to": sibling(c, "api"),
+            "blocking": true
+        }))),
+        // Answered by the Planner, the ui item answers the api item.
+        (Kind::Work, "Ui") if c.nth == 1 => received_messages(c)
+            .first()
+            .map(|id| calls(&[answer(id, "value=1, as the Planner says.")])),
+        (Kind::Work, "Lead") if c.nth > 0 => {
+            unanswered(c).map(|id| calls(&[answer(&id, "value=1 on both sides.")]))
+        }
+        _ => None,
+    })
+    .await;
+    let root = f.start("Build the app").await;
+    f.settle().await;
+
+    let dump = f.dump().await;
+    let api = f.child(root.id, "api").await;
+    let ui = f.child(root.id, "ui").await;
+    let events = f.events().await;
+    // Whichever asked second closed the cycle; its question went to the
+    // Planner without waiting for the timeout.
+    let deadlocks = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            CanonicalEventKind::MessageEscalated {
+                to_task, reason, ..
+            } if reason.starts_with(DEADLOCK_PREFIX) => Some((e.task_id, *to_task, reason.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(deadlocks.len(), 1, "{deadlocks:?}\n{dump}");
+    let (asker, to, reason) = &deadlocks[0];
+    assert!(*asker == Some(api.id) || *asker == Some(ui.id));
+    assert_eq!(*to, Some(root.id));
+    assert!(reason.contains(&api.id.to_string()) && reason.contains(&ui.id.to_string()));
+    assert_eq!(f.status(root.id).await, TaskStatus::Completed, "{dump}");
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.kind, CanonicalEventKind::AwaitingHumanDecision { .. })),
+        "{dump}"
+    );
+    assert_eq!(f.team.calls("Lead", &Kind::RecoveryReview).await, 0);
 }
