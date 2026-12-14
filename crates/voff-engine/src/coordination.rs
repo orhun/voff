@@ -1288,6 +1288,7 @@ impl<R: Repository + 'static> Engine<R> {
             .lock()
             .await
             .insert(task.id, cancel.clone());
+        let request_model = lead.model.clone();
         let request = CanonicalRequest {
             task_id: task.id,
             model: lead.model,
@@ -1299,6 +1300,7 @@ impl<R: Repository + 'static> Engine<R> {
             tools: vec![ToolDefinition { name: "workflow.decide".into(), description: tool_descriptions::WORKFLOW_DECIDE.into(), input_schema: serde_json::json!({"type":"object","properties":{"approve":{"type":"boolean"},"reason":{"type":"string"},"reassign_to":{"type":"string","enum":recovery_owner_ids},"owned_paths":{"type":"array","items":{"type":"string"}}},"required":["approve","reason"],"additionalProperties":false}).to_string() }],
             tool_choice: ToolChoice::Specific(vec!["workflow.decide".into()]),
         };
+        let request_chars = ledger::request_chars(&request);
         let response = collect_response_with_preview(
             provider.as_ref(),
             request,
@@ -1340,6 +1342,20 @@ impl<R: Repository + 'static> Engine<R> {
                 transient: false,
             });
         }
+        if let Ok(events) = &response {
+            Box::pin(self.record_model_call(
+                ledger::ModelCall {
+                    item: task,
+                    role: &lead.role,
+                    category: TokenCategory::Review,
+                    model: &request_model,
+                    request_chars,
+                    usage_task: billing_task,
+                },
+                events,
+            ))
+            .await?;
+        }
         let response = match response {
             Ok(response) if !cancel.is_cancelled() => response,
             outcome => {
@@ -1379,18 +1395,6 @@ impl<R: Repository + 'static> Engine<R> {
                     }
                 }
                 ProviderEvent::ToolRequest(_) => return Ok(invalid_verdict()),
-                ProviderEvent::Usage(usage) => {
-                    self.record(
-                        billing_task,
-                        CanonicalEventKind::Usage {
-                            input_tokens: usage.input_tokens,
-                            cached_input_tokens: usage.cached_input_tokens,
-                            output_tokens: usage.output_tokens,
-                            model: usage.model,
-                        },
-                    )
-                    .await?
-                }
                 _ => {}
             }
         }

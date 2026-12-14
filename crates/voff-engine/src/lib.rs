@@ -5,6 +5,7 @@ mod budget;
 mod contracts;
 mod coordination;
 mod integrated;
+mod ledger;
 mod loops;
 mod messages;
 mod milestones;
@@ -19,6 +20,10 @@ pub use budget::{
 };
 pub use coordination::{
     CHILD_COMPLETED_PREFIX, DEPENDENCY_FAILED_PREFIX, INTERRUPTED_REVIEW_PREFIX,
+};
+pub use ledger::{
+    DEFAULT_MAX_TOKENS, Reconciliation, TOKEN_BUDGET_PREFIX, TokenSummary, estimated_tokens,
+    summarize,
 };
 pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
 pub use messages::{
@@ -152,6 +157,8 @@ pub struct Engine<R: Repository> {
     max_repairs: u32,
     /// Model turns one task may use.
     max_turns: u32,
+    /// Tokens one item may spend.
+    max_tokens: u64,
     /// Consecutive attempts without new evidence before a task escalates.
     max_stalled_attempts: u32,
     /// Messages one task may send.
@@ -554,6 +561,7 @@ impl<R: Repository + 'static> Engine<R> {
             heartbeat_active: std::sync::atomic::AtomicBool::new(false),
             max_repairs: budget::DEFAULT_MAX_REPAIRS,
             max_turns: budget::DEFAULT_MAX_TURNS,
+            max_tokens: ledger::DEFAULT_MAX_TOKENS,
             max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
             max_messages: messages::DEFAULT_MAX_MESSAGES,
             max_exchanges: messages::DEFAULT_MAX_EXCHANGES,
@@ -1134,6 +1142,10 @@ impl<R: Repository + 'static> Engine<R> {
         if Box::pin(self.exhaust_spent_turns(id, &self.session_log().await?)).await? {
             return Ok(());
         }
+        // So does one whose tokens are spent.
+        if Box::pin(self.exhaust_spent_tokens(&task, &self.session_log().await?)).await? {
+            return Ok(());
+        }
         // Actions queued behind an approved decision run without a model
         // call; after a denial they are dropped and the worker is told.
         if session::uses_session(&task, mode) {
@@ -1477,6 +1489,8 @@ impl<R: Repository + 'static> Engine<R> {
             tool_choice,
             max_output_tokens: Some(output_tokens),
         };
+        let request_chars = ledger::request_chars(&request);
+        let request_model = request.model.clone();
         let (preview_tx, mut preview_rx) = mpsc::channel(64);
         let collect = collect_response_with_preview(
             provider.as_ref(),
@@ -1572,6 +1586,20 @@ impl<R: Repository + 'static> Engine<R> {
             }
             other => other?,
         };
+        let repaired =
+            task.retry_of.is_some() || budget::repairs_used(&self.session_log().await?, id) > 0;
+        Box::pin(self.record_model_call(
+            ledger::ModelCall {
+                item: &task,
+                role: &agent.role,
+                category: ledger::work_category(&response, can_delegate, repaired),
+                model: &request_model,
+                request_chars,
+                usage_task: Some(id),
+            },
+            &response,
+        ))
+        .await?;
         if session::uses_session(&task, mode) {
             Box::pin(self.record_session_turn(id, &response)).await?;
         }
@@ -1853,12 +1881,8 @@ impl<R: Repository + 'static> Engine<R> {
                 }
                 ProviderEvent::OutputDelta(_) => continue,
                 ProviderEvent::Retrying { .. } => continue,
-                ProviderEvent::Usage(u) => CanonicalEventKind::Usage {
-                    input_tokens: u.input_tokens,
-                    cached_input_tokens: u.cached_input_tokens,
-                    output_tokens: u.output_tokens,
-                    model: u.model,
-                },
+                // Recorded with the ledger entry when the response arrived.
+                ProviderEvent::Usage(_) => continue,
                 ProviderEvent::Warning(s) => CanonicalEventKind::ProviderWarning(s),
                 ProviderEvent::ToolRequest(mut request) => {
                     if task.work.is_some() && request.name == "task.blocked" {
@@ -5212,6 +5236,7 @@ mod tests {
         original.budget = WorkBudget {
             max_repairs: Some(1),
             max_turns: Some(9),
+            max_tokens: Some(70_000),
         };
         repo.save_task(original.clone()).await.unwrap();
         engine.mark_ready(original.id).await.unwrap();

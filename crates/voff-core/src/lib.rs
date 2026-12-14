@@ -545,6 +545,10 @@ pub enum CanonicalEventKind {
         to_task: Option<TaskId>,
         reason: String,
     },
+    /// One model call in the token ledger, attributed to the run, milestone,
+    /// item, role and purpose it was spent on. Recorded for every provider
+    /// call; the task is the item.
+    TokensSpent(TokenEntry),
     /// The user rejected a Planner's assumption (a decision with
     /// `assumption`). The work that relied on it verifies again.
     AssumptionRejected {
@@ -929,6 +933,92 @@ impl TaskGraph {
     pub fn tasks(&self) -> Vec<Task> {
         self.tasks.values().cloned().collect()
     }
+}
+
+/// What a model call was spent on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenCategory {
+    /// A Planner's turn: planning, amending, accepting.
+    Planning,
+    /// A turn spent only on messages to other agents.
+    Communication,
+    /// A worker's turn on its item.
+    Implementation,
+    /// A reviewer's verdict on an action or a recovery.
+    Review,
+    /// A turn after the item was automatically repaired.
+    Retry,
+    /// Shortening a transcript to fit the context window.
+    Condense,
+}
+
+impl TokenCategory {
+    pub const ALL: [Self; 6] = [
+        Self::Planning,
+        Self::Communication,
+        Self::Implementation,
+        Self::Review,
+        Self::Retry,
+        Self::Condense,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Planning => "planning",
+            Self::Communication => "communication",
+            Self::Implementation => "implementation",
+            Self::Review => "review",
+            Self::Retry => "retry",
+            Self::Condense => "condense",
+        }
+    }
+}
+
+/// Tokens of one or more model calls.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TokenCount {
+    /// Every input token, cached ones included.
+    pub input: u64,
+    /// Input tokens served from the provider's prompt cache.
+    pub cached_input: u64,
+    pub output: u64,
+}
+
+impl TokenCount {
+    /// Input and output tokens together.
+    #[must_use]
+    pub const fn total(self) -> u64 {
+        self.input.saturating_add(self.output)
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.input = self.input.saturating_add(other.input);
+        self.cached_input = self.cached_input.saturating_add(other.cached_input);
+        self.output = self.output.saturating_add(other.output);
+    }
+}
+
+/// One model call in the token ledger.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TokenEntry {
+    /// The root task of the run.
+    pub run: TaskId,
+    /// The milestone the call served, if the run has one at the time.
+    pub milestone: Option<MilestoneId>,
+    /// Its order in the run's plan, from 1.
+    pub milestone_order: Option<u16>,
+    /// The task the call was made for: the item, or the reviewed task.
+    pub item: TaskId,
+    /// The role of the agent that answered.
+    pub role: String,
+    pub category: TokenCategory,
+    pub model: String,
+    pub tokens: TokenCount,
+    /// The provider reported no usage, so the counts are estimated from
+    /// the characters sent and received.
+    pub estimated: bool,
 }
 
 #[cfg(test)]
