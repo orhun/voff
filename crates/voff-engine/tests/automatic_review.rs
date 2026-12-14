@@ -271,6 +271,148 @@ async fn self_reported_blocker_can_be_reviewed_for_same_scope_recovery() {
 }
 
 #[tokio::test]
+async fn repeated_completion_stops_after_one_recovery_without_new_evidence() {
+    let handoff = call(
+        "task.delegate",
+        serde_json::json!({
+            "target_agent":"Worker", "objective":"Inspect the manifest",
+            "acceptance_criteria":["Describe the package"]
+        }),
+    );
+    let incomplete = |summary: &str| {
+        call(
+            "task.complete",
+            serde_json::json!({
+                "summary":summary,"evidence":[]
+            }),
+        )
+    };
+    let (engine, repo, provider, _dir, session, lead) = setup(
+        vec![
+            handoff,
+            incomplete("done"),
+            incomplete("finished"),
+            verdict(true),
+            incomplete("completed"),
+            verdict(false),
+        ],
+        true,
+    )
+    .await;
+    let mut root = engine
+        .create_task(lead, "Summarize the package", vec!["Explain it".into()])
+        .await
+        .unwrap();
+    root.work = Some(WorkProgress {
+        contract: String::new(),
+        owned_paths: vec![],
+        integration: false,
+        turns: 0,
+    });
+    repo.save_task(root.clone()).await.unwrap();
+    engine.mark_ready(root.id).await.unwrap();
+    engine.run_task_and_schedule(root.id, 2).await.unwrap();
+    engine.run_until_idle_bounded(2).await.unwrap();
+    let history = repo.events(session).await.unwrap();
+    let tasks = repo.tasks().await.unwrap();
+    let child = tasks.iter().find(|t| t.parent == Some(root.id)).unwrap();
+    assert_eq!(child.status, TaskStatus::Blocked);
+    assert_eq!(child.work.as_ref().unwrap().turns, 3);
+    assert_eq!(
+        repo.task(root.id).await.unwrap().unwrap().status,
+        TaskStatus::Blocked
+    );
+    assert_eq!(provider.requests.lock().await.len(), 6);
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.task_id == Some(child.id)
+                && matches!(e.kind, CanonicalEventKind::RevisionStopped(_)))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn completion_retries_follow_the_failure_and_ignore_available_ids() {
+    let id = ArtifactId::new();
+    let summary = "Read the file and summarized its contents.";
+    let report = |summary: &str| {
+        call(
+            "task.complete",
+            serde_json::json!({
+                "summary": summary,
+                "evidence": [{"criterion": 0, "artifact_ids": [id.to_string()], "explanation": "Read the file"}]
+            }),
+        )
+    };
+    let (engine, repo, _, _dir, session, lead) = setup(
+        vec![
+            report(""),
+            report(summary),
+            report(summary),
+            report(summary),
+        ],
+        false,
+    )
+    .await;
+    let engine = Arc::into_inner(engine).unwrap().with_verified_workflow();
+    let task = engine
+        .create_task(lead, "Inspect the file", vec!["Describe the file".into()])
+        .await
+        .unwrap();
+    engine.mark_ready(task.id).await.unwrap();
+
+    engine.run_task(task.id).await.unwrap();
+    engine.run_task(task.id).await.unwrap();
+    assert_eq!(
+        repo.task(task.id).await.unwrap().unwrap().status,
+        TaskStatus::Ready
+    );
+
+    let other = engine.create_task(lead, "Other", vec![]).await.unwrap();
+    engine
+        .publish_artifact(Artifact {
+            id,
+            producer: other.id,
+            kind: "file_read".into(),
+            location: "other.txt".into(),
+            digest: String::new(),
+            preview: String::new(),
+        })
+        .await
+        .unwrap();
+    engine.run_task(task.id).await.unwrap();
+    assert_eq!(
+        repo.task(task.id).await.unwrap().unwrap().status,
+        TaskStatus::Ready
+    );
+    let first_scope_rejection = repo
+        .artifacts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|artifact| artifact.preview.contains("Available IDs:"))
+        .unwrap();
+    engine.run_task(task.id).await.unwrap();
+    assert_eq!(
+        repo.task(task.id).await.unwrap().unwrap().status,
+        TaskStatus::Blocked
+    );
+    assert!(
+        repo.events(session)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| matches!(
+                &event.kind,
+                CanonicalEventKind::WorkRecoveryRequested { reason }
+                    if reason.contains(&first_scope_rejection.id.to_string())
+            ))
+    );
+}
+
+#[tokio::test]
 async fn malformed_process_invocation_gets_one_reviewed_recovery_attempt() {
     let malformed_check = call(
         "process.test",

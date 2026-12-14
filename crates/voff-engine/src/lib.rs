@@ -1416,20 +1416,44 @@ impl<R: Repository + 'static> Engine<R> {
                         ));
                     }
                     "task.complete" if task.work.is_some() => {
-                        let proposal_digest =
-                            integrated::completion_proposal_digest(&call.arguments_json);
-                        if let Err(error) =
+                        if let Err(failure) =
                             self.validate_completion(&task, &call.arguments_json).await
                         {
-                            let repeated = self.repo.artifacts().await?.iter().any(|artifact| {
-                                artifact.producer == id
-                                    && artifact.kind == "workflow_feedback"
-                                    && artifact.location == "task.complete"
-                                    && artifact.digest == proposal_digest
-                            });
+                            let integrated::CompletionError::Rejected(issue, error) = failure
+                            else {
+                                return Err(failure.into());
+                            };
+                            let artifacts = self.repo.artifacts().await?;
+                            let proposal_digest = integrated::completion_proposal_digest(
+                                &call.arguments_json,
+                                issue,
+                                id,
+                                &artifacts,
+                            );
+                            let rejections = artifacts
+                                .iter()
+                                .filter(|artifact| {
+                                    artifact.producer == id
+                                        && artifact.kind == "workflow_feedback"
+                                        && artifact.location == "task.complete"
+                                        && artifact.digest == proposal_digest
+                                })
+                                .count();
+                            if rejections >= 2 {
+                                self.record(
+                                    Some(id),
+                                    CanonicalEventKind::RevisionStopped(format!(
+                                        "Completion failed again after recovery with no new evidence: {error}. Check the evidence before retrying this task."
+                                    )),
+                                )
+                                .await?;
+                                self.transition(id, TaskStatus::Blocked).await?;
+                                return Ok(());
+                            }
+                            let repeated = rejections == 1;
                             let feedback = if repeated {
                                 format!(
-                                    "Voff rejected this task.complete proposal again: {error}. This proposal is identical to the previously rejected completion, so Voff will not automatically retry it. A recovery request has been sent to the parent Team Lead; revise the evidence or task plan before submitting completion again."
+                                    "Voff rejected this task.complete proposal again: {error}. Recovery requested. Correct the evidence before resubmitting."
                                 )
                             } else {
                                 format!(
