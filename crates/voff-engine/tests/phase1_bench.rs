@@ -537,3 +537,46 @@ async fn exp6_reads_from_the_session_projection() {
         "an event was read more than once"
     );
 }
+
+/// Phase 3 target (B6): EXP-6 takes at most five model calls and at most
+/// 15% more input characters than bench/phase2-result.json measured.
+/// `VOFF_BENCH_PHASE3_OUT` writes it to bench/phase3-result.json as
+/// `exp6`, beside the three-milestone measurement.
+#[tokio::test]
+async fn exp6_meets_the_phase3_targets() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench");
+    let phase2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("phase2-result.json")).unwrap())
+            .unwrap();
+    let phase2_chars = phase2["input_chars_total"]["phase2"].as_u64().unwrap() as usize;
+    let phase2_calls = phase2["model_calls"]["phase2"].as_u64().unwrap() as usize;
+    let result = run_exp6_with(0, Worker::Phase2).await;
+    let limit = phase2_chars * 115 / 100;
+    let report = serde_json::json!({
+        "model_calls": {"phase2": phase2_calls, "phase3": result.model_calls, "limit": 5},
+        "input_chars_total": {
+            "phase2": phase2_chars,
+            "phase3": result.input_chars_total,
+            "limit": limit,
+            "phase3_over_phase2_percent":
+                ((result.input_chars_total as f64 / phase2_chars as f64 - 1.0) * 1000.0).round() / 10.0,
+        },
+        "input_tokens_estimated": estimated_tokens(result.input_chars_total),
+        "input_chars_by_role": result.input_chars_by_role,
+        "calls_by_role": result.calls_by_role,
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    if let Ok(path) = std::env::var("VOFF_BENCH_PHASE3_OUT") {
+        write_bench_section(&path, "exp6", report);
+    }
+    assert!(
+        result.model_calls <= 5,
+        "{} model calls",
+        result.model_calls
+    );
+    assert!(
+        result.input_chars_total * 100 <= phase2_chars * 115,
+        "{} input characters against Phase 2's {phase2_chars} (at most 15% more)",
+        result.input_chars_total
+    );
+}
