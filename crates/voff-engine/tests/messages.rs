@@ -737,10 +737,21 @@ async fn a_deadlock_between_blocking_questions_wakes_the_planner_at_once() {
             "to": sibling(c, "api"),
             "blocking": true
         }))),
-        // Answered by the Planner, the ui item answers the api item.
-        (Kind::Work, "Ui") if c.nth == 1 => received_messages(c)
-            .first()
-            .map(|id| calls(&[answer(id, "value=1, as the Planner says.")])),
+        // Whichever asked second closed the cycle and is answered by the
+        // Planner; it then answers the other, which still waits.
+        (Kind::Work, "Api" | "Ui") if c.nth == 1 => {
+            let other = if c.agent == "Api" { "ui" } else { "api" };
+            c.tasks
+                .iter()
+                .any(|t| {
+                    t.parent == c.task.parent
+                        && objective(t) == other
+                        && t.status == TaskStatus::WaitingMessage
+                })
+                .then(|| received_messages(c).first().cloned())
+                .flatten()
+                .map(|id| calls(&[answer(&id, "value=1, as the Planner says.")]))
+        }
         (Kind::Work, "Lead") if c.nth > 0 => {
             unanswered(c).map(|id| calls(&[answer(&id, "value=1 on both sides.")]))
         }
