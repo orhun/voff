@@ -2,9 +2,11 @@
 mod actions;
 mod amend;
 mod budget;
+mod contracts;
 mod coordination;
 mod integrated;
 mod loops;
+mod messages;
 mod milestones;
 mod policy;
 mod projection;
@@ -19,8 +21,13 @@ pub use coordination::{
     CHILD_COMPLETED_PREFIX, DEPENDENCY_FAILED_PREFIX, INTERRUPTED_REVIEW_PREFIX,
 };
 pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
+pub use messages::{
+    DEADLOCK_PREFIX, DEFAULT_MAX_EXCHANGES, DEFAULT_MAX_MESSAGES, DEFAULT_MESSAGE_TIMEOUT,
+    DEFAULT_QUESTION_HANDOFFS, PERSON_MESSAGE_NOTE, PING_PONG_PREFIX, UNTRUSTED_MESSAGE_NOTE,
+};
 pub use policy::{
-    PROJECT_POLICY_PATH, PatchCheck, ProjectPolicy, default_project_policy,
+    MAX_QUESTION_HANDOFFS, MAX_QUESTION_TIMEOUT_SECONDS, PROJECT_POLICY_PATH, PatchCheck,
+    ProjectPolicy, QuestionEscalation, default_project_policy, person_topic,
     write_default_project_policy,
 };
 use serde::{Deserialize, Serialize};
@@ -78,6 +85,8 @@ pub enum EngineError {
     ContinuationLimit,
     #[error("invalid delegation plan: {0}")]
     InvalidDelegationPlan(String),
+    #[error("message: {0}")]
+    InvalidMessage(String),
     #[error("invalid project policy: {0}")]
     InvalidProjectPolicy(String),
     #[error("team coordination must go through the configured Team Lead")]
@@ -145,6 +154,15 @@ pub struct Engine<R: Repository> {
     max_turns: u32,
     /// Consecutive attempts without new evidence before a task escalates.
     max_stalled_attempts: u32,
+    /// Messages one task may send.
+    max_messages: u32,
+    /// Messages two tasks may exchange without new evidence.
+    max_exchanges: u32,
+    /// How long a blocking question waits before it is handed on.
+    message_timeout: std::time::Duration,
+    /// Hand-ons of an unanswered blocking question between agents before
+    /// a person is asked, as a last resort.
+    question_handoffs: u32,
     /// A fixed context window, in characters, instead of the model's own.
     context_window_override: Option<usize>,
     /// Context windows, in characters, learned from each provider's model
@@ -463,6 +481,12 @@ pub struct DelegationProposal {
     /// Commands (argv) that show the item is done.
     #[serde(default)]
     pub checks: Vec<Vec<String>>,
+    /// Contracts (names under `contracts/`) the item builds against.
+    #[serde(default)]
+    pub contract_refs: Vec<String>,
+    /// Ids of the planner's acceptance criteria the item delivers.
+    #[serde(default)]
+    pub covers: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -531,6 +555,10 @@ impl<R: Repository + 'static> Engine<R> {
             max_repairs: budget::DEFAULT_MAX_REPAIRS,
             max_turns: budget::DEFAULT_MAX_TURNS,
             max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
+            max_messages: messages::DEFAULT_MAX_MESSAGES,
+            max_exchanges: messages::DEFAULT_MAX_EXCHANGES,
+            message_timeout: messages::DEFAULT_MESSAGE_TIMEOUT,
+            question_handoffs: messages::DEFAULT_QUESTION_HANDOFFS,
             context_window_override: None,
             context_windows: std::sync::Mutex::new(HashMap::new()),
             configured_context_limits: HashMap::new(),
@@ -554,7 +582,11 @@ impl<R: Repository + 'static> Engine<R> {
         self.workspace = Some(ScopedWorkspace::new(root, 1024 * 1024)?);
         self.executor = Some(ControlledExecutor::new(root)?);
         self.project_policy = ProjectPolicy::load(root)?;
-        Ok(self)
+        if let Some(questions) = self.project_policy.questions {
+            self.message_timeout = std::time::Duration::from_secs(questions.timeout_seconds);
+            self.question_handoffs = questions.handoffs;
+        }
+        Ok(self.worktrees_by_default(root))
     }
     /// Route routine approvals and recoverable failures through the configured
     /// coordinator. Account/settings decisions remain human-owned.
@@ -784,6 +816,7 @@ impl<R: Repository + 'static> Engine<R> {
             milestone: previous.milestone,
             capabilities: previous.capabilities,
             contract_refs: previous.contract_refs,
+            covers: previous.covers,
             checks: previous.checks,
             budget: previous.budget,
         };
@@ -1267,6 +1300,7 @@ impl<R: Repository + 'static> Engine<R> {
             {
                 tools.push(amend::amend_tool(&delegation_target_names));
             }
+            tools.push(messages::message_tool());
             if task.parent.is_none()
                 && task.requested_target.is_none()
                 && self.team_lead == Some(agent.id)
@@ -1382,6 +1416,11 @@ impl<R: Repository + 'static> Engine<R> {
                 .collect::<Vec<_>>()
                 .join("\n");
             let user_content = prompts::acceptance_criteria(&user_content, &criteria);
+            let user_content = if session::uses_session(&task, mode) {
+                Box::pin(self.with_inbox(task.id, user_content)).await?
+            } else {
+                user_content
+            };
             let messages = vec![
                 CanonicalMessage {
                     id: MessageId::new(),
@@ -1551,6 +1590,8 @@ impl<R: Repository + 'static> Engine<R> {
     ) -> Result<(), EngineError> {
         let mut waiting_approval = false;
         let mut inspected_workspace = false;
+        let mut messages_sent = false;
+        let mut blocking_question = false;
         let mut response_text = String::new();
         // Slow project checks run before the approval lock, so other tasks'
         // approvals are not held up while they run.
@@ -1603,6 +1644,9 @@ impl<R: Repository + 'static> Engine<R> {
                     || task.work.is_some()
                         && call.name == "plan.amend"
                         && agent.tools.iter().any(|tool| tool == "task.delegate")
+                    || task.work.is_some()
+                        && mode == RunMode::Work
+                        && call.name == messages::MESSAGE_TOOL
                     || call.name == "task.answer"
                         && task.work.is_some()
                         && task.parent.is_none()
@@ -1661,6 +1705,8 @@ impl<R: Repository + 'static> Engine<R> {
                     continue;
                 }
                 match call.name.as_str() {
+                    // Routed and checked when sent; problems are feedback.
+                    messages::MESSAGE_TOOL => {}
                     "review.request" if task.work.is_some() => {
                         return Err(EngineError::InvalidDelegationPlan(
                             "use one contract-first task.delegate plan including integration"
@@ -1845,6 +1891,20 @@ impl<R: Repository + 'static> Engine<R> {
                         }
                         self.transition(id, TaskStatus::Blocked).await?;
                         waiting_approval = true;
+                        continue;
+                    }
+                    if request.name == messages::MESSAGE_TOOL {
+                        match Box::pin(self.send_message(task, &request.arguments_json)).await? {
+                            messages::Sent::Delivered { blocking } => {
+                                messages_sent = true;
+                                blocking_question |= blocking;
+                            }
+                            messages::Sent::Refused(note) => {
+                                self.protocol_feedback(id, &[note]).await?;
+                                inspected_workspace = true;
+                            }
+                            messages::Sent::SenderEscalated => return Ok(()),
+                        }
                         continue;
                     }
                     if request.name == "task.answer" {
@@ -2098,6 +2158,18 @@ impl<R: Repository + 'static> Engine<R> {
                         "task.complete" if task.work.is_some() => {
                             self.validate_completion(task, &request.arguments_json)
                                 .await?;
+                            // The item's own checks run where it works,
+                            // before its completion is recorded.
+                            if let Some(failure) = Box::pin(self.failed_item_check(task)).await? {
+                                Box::pin(self.reject_work_action(
+                                    task,
+                                    "task.complete",
+                                    &request.arguments_json,
+                                    &EngineError::InvalidDelegationPlan(failure),
+                                ))
+                                .await?;
+                                return Ok(());
+                            }
                         }
                         "file.patch" => {
                             let args: PatchArguments =
@@ -2257,7 +2329,22 @@ impl<R: Repository + 'static> Engine<R> {
             }
         }
         if !waiting_approval {
+            // A blocking question is not a failure: the task waits for
+            // its answer.
+            if blocking_question {
+                self.transition(id, TaskStatus::WaitingMessage).await?;
+                return Ok(());
+            }
             if inspected_workspace || !notes.is_empty() {
+                self.transition(id, TaskStatus::Ready).await?;
+                return Ok(());
+            }
+            // A Planner that answered (or had nothing to add) between its
+            // items' turns goes back to waiting for them.
+            if task.work.is_some() && Box::pin(self.plans_live_children(id)).await? {
+                return Ok(());
+            }
+            if messages_sent {
                 self.transition(id, TaskStatus::Ready).await?;
                 return Ok(());
             }
@@ -2702,7 +2789,9 @@ impl<R: Repository + 'static> Engine<R> {
                 let artifacts = self.session_artifacts().await?;
                 let mut proposals = Vec::new();
                 for args in args.into_patches() {
-                    if !integrated::task_owns_path(&task, &args.path) {
+                    if !integrated::task_owns_path(&task, &args.path)
+                        || contracts::is_contract_path(&args.path)
+                    {
                         return Err(ToolError::OutsideWorkspace.into());
                     }
                     let artifact = artifacts
@@ -3029,7 +3118,9 @@ impl<R: Repository + 'static> Engine<R> {
                 task.id == **id
                     && matches!(
                         task.status,
-                        TaskStatus::Running | TaskStatus::WaitingApproval
+                        TaskStatus::Running
+                            | TaskStatus::WaitingApproval
+                            | TaskStatus::WaitingMessage
                     )
             })
         }) {
@@ -3585,10 +3676,12 @@ impl<R: Repository + 'static> Engine<R> {
     ) -> Result<Vec<TaskId>, EngineError> {
         let mut all = Vec::new();
         Box::pin(self.wake_blocked_parents()).await?;
+        Box::pin(self.advance_messages()).await?;
         self.coordinate_pending().await?;
         loop {
             let wave = self.run_ready_bounded(max_parallel).await?;
             Box::pin(self.wake_blocked_parents()).await?;
+            Box::pin(self.advance_messages()).await?;
             self.coordinate_pending().await?;
             self.reconcile_dependency_failures().await?;
             self.finalize_parent_tasks().await?;
@@ -3895,6 +3988,17 @@ fn reusable_verification_report(
             _ => None,
         })
         .max();
+    let latest_void = events
+        .iter()
+        .filter(|event| {
+            event.task_id.is_some_and(|id| lineage.contains(&id))
+                && matches!(
+                    event.kind,
+                    CanonicalEventKind::VerificationVoided { recheck: None, .. }
+                )
+        })
+        .map(|event| event.created_at)
+        .max();
     let mut matching = approvals
         .iter()
         .filter(|approval| {
@@ -3953,6 +4057,11 @@ fn reusable_verification_report(
         }
         if latest_patch.is_some_and(|patched_at| patched_at > finished.created_at) {
             continue;
+        }
+        // A changed contract or a rejected assumption voided it: the
+        // check must run again.
+        if latest_void.is_some_and(|voided_at| voided_at >= finished.created_at) {
+            return None;
         }
         let report_id = events.iter().find_map(|event| match event.kind {
             CanonicalEventKind::ArtifactPublished {
@@ -4721,6 +4830,8 @@ mod tests {
                     owned_paths: Vec::new(),
                     acceptance_criteria: vec!["verified".into()],
                     checks: Vec::new(),
+                    contract_refs: Vec::new(),
+                    covers: Vec::new(),
                 }],
             )
             .await
@@ -5093,7 +5204,7 @@ mod tests {
             .unwrap();
         original.milestone = Some(MilestoneId::new());
         original.capabilities = vec!["file.patch".into()];
-        original.contract_refs = vec![ArtifactId::new()];
+        original.contract_refs = vec!["api.json".into()];
         original.checks = vec![CheckCommand {
             program: "cargo".into(),
             args: vec!["check".into()],
@@ -6073,6 +6184,8 @@ mod tests {
                 owned_paths: vec![PathBuf::from("backend")],
                 acceptance_criteria: vec!["API responds".into()],
                 checks: Vec::new(),
+                contract_refs: Vec::new(),
+                covers: Vec::new(),
             },
             DelegationProposal {
                 target_agent: frontend.name.clone(),
@@ -6080,6 +6193,8 @@ mod tests {
                 owned_paths: vec![PathBuf::from("frontend")],
                 acceptance_criteria: vec!["UI calls API".into()],
                 checks: Vec::new(),
+                contract_refs: Vec::new(),
+                covers: Vec::new(),
             },
         ];
 

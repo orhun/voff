@@ -90,6 +90,7 @@ fn protocol_problem(call: &StructuredToolRequest) -> Option<String> {
             "is not part of work; put the whole plan, integration included, in one task.delegate"
                 .into(),
         ),
+        messages::MESSAGE_TOOL => messages::argument_problem(&call.arguments_json),
         _ => None,
     };
     problem.map(|problem| format!("{name} was not run: {problem}."))
@@ -126,6 +127,28 @@ pub(super) fn plan_work_response(response: Vec<ProviderEvent>) -> ResponsePlan {
             None => valid.push(call),
         }
     }
+    // Messages go out first, whatever else the response holds. A blocking
+    // question holds everything else until it is answered.
+    let (sends, mut valid): (Vec<_>, Vec<_>) = valid
+        .into_iter()
+        .partition(|call| call.name == messages::MESSAGE_TOOL);
+    if sends
+        .iter()
+        .any(|call| messages::is_blocking_question(&call.arguments_json))
+        && !valid.is_empty()
+    {
+        plan.notes.push(format!(
+            "{} not run: you asked a blocking question. Send them again once it is answered.",
+            valid
+                .iter()
+                .map(|call| call.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        valid.clear();
+    }
+    plan.now
+        .extend(sends.into_iter().map(ProviderEvent::ToolRequest));
     let has_inspections = valid.iter().any(|call| is_inspection(&call.name));
     let mut seen = HashSet::new();
     let mut inspections = 0;

@@ -52,6 +52,12 @@ pub(super) struct NewItem {
     /// Commands (argv) that show the item is done.
     #[serde(default)]
     checks: Vec<Vec<String>>,
+    /// Contracts (names under `contracts/`) the item builds against.
+    #[serde(default)]
+    contract_refs: Vec<String>,
+    /// Ids of the planner's acceptance criteria the item delivers.
+    #[serde(default)]
+    covers: Vec<String>,
 }
 
 /// One validated item to create.
@@ -60,6 +66,8 @@ struct Planned {
     objective: String,
     criteria: Vec<String>,
     checks: Vec<CheckCommand>,
+    contract_refs: Vec<String>,
+    covers: Vec<String>,
 }
 
 /// A validated amendment, ready to apply.
@@ -165,6 +173,8 @@ impl<R: Repository + 'static> Engine<R> {
                     owned_paths: item.owned_paths.clone(),
                     acceptance_criteria: item.acceptance_criteria.clone(),
                     checks: item.checks.clone(),
+                    contract_refs: item.contract_refs.clone(),
+                    covers: item.covers.clone(),
                 };
                 let checks = item
                     .checks
@@ -173,6 +183,8 @@ impl<R: Repository + 'static> Engine<R> {
                     .collect::<Result<Vec<_>, _>>()?;
                 self.validate_proposals(task, agent, std::slice::from_ref(&proposal), true)
                     .await?;
+                Box::pin(self.validate_contracts(task, &[], &[&item.contract_refs])).await?;
+                integrated::covers_problem(task, &item.covers)?;
                 let owner = self
                     .delegation_target(&item.target_agent)
                     .await?
@@ -194,6 +206,8 @@ impl<R: Repository + 'static> Engine<R> {
                     objective: item.objective.clone(),
                     criteria: item.acceptance_criteria.clone(),
                     checks,
+                    contract_refs: item.contract_refs.clone(),
+                    covers: item.covers.clone(),
                 });
             }
             resolved.push(planned);
@@ -384,8 +398,19 @@ impl<R: Repository + 'static> Engine<R> {
                         )
                         .await?;
                     }
+                    // The parts deliver what the item delivered, unless they
+                    // say otherwise.
+                    let tasks = self.session_tasks().await?;
+                    let delivered = tasks
+                        .iter()
+                        .find(|t| t.id == item)
+                        .map(|original| milestones::delivered_criteria(original, &tasks))
+                        .unwrap_or_default();
                     let mut parts = Vec::new();
                     for mut part in planned {
+                        if part.covers.is_empty() && !integration {
+                            part.covers = delivered.clone();
+                        }
                         part.spec.depends_on.extend(prerequisites.iter().copied());
                         parts.push(
                             Box::pin(self.create_amended_item(
@@ -413,6 +438,7 @@ impl<R: Repository + 'static> Engine<R> {
                         CanonicalEventKind::ItemWithdrawn {
                             reason: format!("split into {into}"),
                             replacements: parts.clone(),
+                            criteria: delivered,
                         },
                     )
                     .await?;
@@ -420,12 +446,19 @@ impl<R: Repository + 'static> Engine<R> {
                 }
                 Amendment::Cancel { item } => {
                     let reason = valid.reasons.get(&item).cloned().unwrap_or_default();
+                    let tasks = self.session_tasks().await?;
+                    let criteria = tasks
+                        .iter()
+                        .find(|t| t.id == item)
+                        .map(|original| milestones::delivered_criteria(original, &tasks))
+                        .unwrap_or_default();
                     Box::pin(self.retire_item(item)).await?;
                     self.record(
                         Some(item),
                         CanonicalEventKind::ItemWithdrawn {
                             reason: reason.clone(),
                             replacements: Vec::new(),
+                            criteria,
                         },
                     )
                     .await?;
@@ -497,6 +530,9 @@ impl<R: Repository + 'static> Engine<R> {
             turns: 0,
         });
         child.checks = item.checks;
+        Box::pin(self.publish_plan_contracts(root, Vec::new(), &item.contract_refs)).await?;
+        child.contract_refs = item.contract_refs;
+        child.covers = item.covers;
         self.repo.save_task(child.clone()).await?;
         for on in item.spec.depends_on {
             self.add_dependency(child.id, on).await?;
@@ -517,7 +553,9 @@ pub(super) fn amend_tool(targets: &[String]) -> ToolDefinition {
         "owned_paths":{"type":"array","items":{"type":"string"}},
         "acceptance_criteria":{"type":"array","items":{"type":"string"},"minItems":1},
         "depends_on":{"type":"array","items":{"type":"string"}},
-        "checks":{"type":"array","items":{"type":"array","items":{"type":"string"},"minItems":1}}
+        "checks":{"type":"array","items":{"type":"array","items":{"type":"string"},"minItems":1}},
+        "contract_refs":{"type":"array","items":{"type":"string"}},
+        "covers":{"type":"array","items":{"type":"string"}}
     },"required":["target_agent","objective","acceptance_criteria"],"additionalProperties":false});
     let mut add = item.clone();
     add["properties"]["op"] = serde_json::json!({"const":"add"});

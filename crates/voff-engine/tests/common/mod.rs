@@ -6,7 +6,10 @@
 #![allow(dead_code)]
 pub mod capture;
 pub mod counting;
+pub mod plans;
 pub mod work;
+#[allow(unused_imports)]
+pub use plans::*;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -190,6 +193,70 @@ pub fn deny(reason: &str) -> Response {
 /// Missing `reason`: the engine treats this as a temporary review failure.
 pub fn invalid_review() -> Response {
     call("workflow.decide", serde_json::json!({"approve":true}))
+}
+
+/// A `message.send` call.
+pub fn send(args: serde_json::Value) -> Response {
+    call("message.send", args)
+}
+
+/// IDs of the messages delivered to this call's task, oldest first.
+pub fn received_messages(call: &Call<'_>) -> Vec<String> {
+    call.transcript
+        .match_indices("\nmessage amg_")
+        .map(|(at, _)| {
+            call.transcript[at + "\nmessage ".len()..]
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// The latest message delivered to this call's task that it has not
+/// answered yet.
+pub fn unanswered(call: &Call<'_>) -> Option<String> {
+    received_messages(call)
+        .into_iter()
+        .rev()
+        .find(|id| !call.transcript.contains(&format!("\"reply_to\":\"{id}\"")))
+}
+
+/// An answer to message `id`.
+pub fn answer(id: &str, body: &str) -> (&'static str, serde_json::Value) {
+    (
+        "message.send",
+        serde_json::json!({"kind": "answer", "body": body, "reply_to": id}),
+    )
+}
+
+/// The item owned by `asker` asks its Planner a blocking question on its
+/// first turn. That gives the Planner a turn inside the running milestone,
+/// as any message to it does.
+pub fn asks_planner(call: &Call<'_>, asker: &str) -> Option<Response> {
+    (call.kind == Kind::Work && call.agent == asker && call.nth == 0).then(|| {
+        send(serde_json::json!({
+            "kind": "question",
+            "body": "Does the plan still need my item as it is?",
+            "blocking": true
+        }))
+    })
+}
+
+/// The Lead, woken by a question: on its first such turn it sends `then`
+/// with its answer; later it only answers, and otherwise does as usual.
+pub fn lead_answers_with(
+    call: &Call<'_>,
+    then: impl FnOnce(&Call<'_>) -> (&'static str, serde_json::Value),
+) -> Option<Response> {
+    let question = unanswered(call)?;
+    let reply = answer(&question, "Carry on with your item as planned.");
+    Some(if call.nth == 1 {
+        work::calls(&[then(call), reply])
+    } else {
+        work::calls(&[reply])
+    })
 }
 
 pub fn blocked(reason: &str) -> Response {
@@ -393,6 +460,14 @@ pub struct Options {
     /// The project's allow-list, written to `.voff/policy.json` before the
     /// engine starts; empty writes no policy file.
     pub allowed_commands: Vec<Vec<String>>,
+    /// Messages per task and exchanges without progress; None keeps the
+    /// defaults.
+    pub message_limits: Option<(u32, u32)>,
+    /// How long a blocking question waits; None keeps the default.
+    pub message_timeout: Option<Duration>,
+    /// `questions` in `.voff/policy.json`: timeout in seconds and
+    /// hand-ons; None writes none.
+    pub question_policy: Option<(u64, u32)>,
 }
 
 impl Default for Options {
@@ -407,6 +482,9 @@ impl Default for Options {
             worktrees: false,
             context_limits: HashMap::new(),
             allowed_commands: Vec::new(),
+            message_limits: None,
+            message_timeout: None,
+            question_policy: None,
         }
     }
 }
@@ -420,13 +498,14 @@ pub fn engine<R: Repository + 'static>(
     workspace: &std::path::Path,
     options: &Options,
 ) -> Arc<Engine<R>> {
-    if !options.allowed_commands.is_empty() {
+    if !options.allowed_commands.is_empty() || options.question_policy.is_some() {
+        let mut policy = serde_json::json!({ "allowed_commands": options.allowed_commands });
+        if let Some((timeout_seconds, handoffs)) = options.question_policy {
+            policy["questions"] =
+                serde_json::json!({"timeout_seconds": timeout_seconds, "handoffs": handoffs});
+        }
         std::fs::create_dir_all(workspace.join(".voff")).unwrap();
-        std::fs::write(
-            workspace.join(".voff/policy.json"),
-            serde_json::json!({ "allowed_commands": options.allowed_commands }).to_string(),
-        )
-        .unwrap();
+        std::fs::write(workspace.join(".voff/policy.json"), policy.to_string()).unwrap();
     }
     let (tx, mut rx) = mpsc::channel::<EngineEvent>(1024);
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -444,6 +523,12 @@ pub fn engine<R: Repository + 'static>(
     }
     if let Some(turns) = options.max_turns {
         engine = engine.with_max_turns(turns);
+    }
+    if let Some((per_task, exchanges)) = options.message_limits {
+        engine = engine.with_message_limits(per_task, exchanges);
+    }
+    if let Some(timeout) = options.message_timeout {
+        engine = engine.with_message_timeout(timeout);
     }
     let engine = engine
         .with_context_limits(options.context_limits.clone())
@@ -608,4 +693,29 @@ pub fn count(
         .iter()
         .filter(|e| e.task_id == Some(task) && f(&e.kind))
         .count()
+}
+
+/// Characters per token for a token estimate where no provider counts
+/// them: 3.5, as the static prompt check uses.
+pub const CHARS_PER_TOKEN_ESTIMATE: f64 = 3.5;
+
+/// Estimated tokens of `chars` characters.
+pub fn estimated_tokens(chars: usize) -> u64 {
+    (chars as f64 / CHARS_PER_TOKEN_ESTIMATE).ceil() as u64
+}
+
+/// Set `key` of the JSON object in the file at `path` to `value`, keeping
+/// its other keys, so that two tests can write one benchmark file.
+pub fn write_bench_section(path: &str, key: &str, value: serde_json::Value) {
+    let mut report = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    report[key] = value;
+    std::fs::write(
+        path,
+        format!("{}\n", serde_json::to_string_pretty(&report).unwrap()),
+    )
+    .unwrap();
 }

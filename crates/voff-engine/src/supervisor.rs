@@ -186,7 +186,7 @@ impl<R: Repository + 'static> Engine<R> {
                     _ => false,
                 }
         };
-        if tasks.iter().any(startable) {
+        if tasks.iter().any(startable) || self.has_message_work(&tasks, &events).await? {
             return Ok(true);
         }
         Ok(tasks.iter().any(|task| {
