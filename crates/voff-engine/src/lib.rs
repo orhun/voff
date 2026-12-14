@@ -12,6 +12,7 @@ mod milestones;
 mod policy;
 mod projection;
 mod roles;
+mod routing;
 mod session;
 mod supervisor;
 mod waiting;
@@ -33,9 +34,10 @@ pub use messages::{
 };
 pub use policy::{
     MAX_QUESTION_HANDOFFS, MAX_QUESTION_TIMEOUT_SECONDS, PROJECT_POLICY_PATH, PatchCheck,
-    ProjectPolicy, QuestionEscalation, default_project_policy, person_topic,
-    write_default_project_policy,
+    ProjectPolicy, QuestionEscalation, default_project_policy, person_topic, sensitive_path,
+    touches_sensitive_paths, write_default_project_policy,
 };
+pub use routing::{CallPurpose, ModelRoute, ModelRouting, ModelTier, RouteSource};
 use serde::{Deserialize, Serialize};
 pub use session::{CONDENSED_MARKER, DEFAULT_CONTEXT_WINDOW_CHARS};
 use std::{
@@ -160,6 +162,8 @@ pub struct Engine<R: Repository> {
     max_turns: u32,
     /// Tokens one item may spend.
     max_tokens: u64,
+    /// Model tiers and pinned roles.
+    model_routing: routing::ModelRouting,
     /// Consecutive attempts without new evidence before a task escalates.
     max_stalled_attempts: u32,
     /// Messages one task may send.
@@ -563,6 +567,7 @@ impl<R: Repository + 'static> Engine<R> {
             max_repairs: budget::DEFAULT_MAX_REPAIRS,
             max_turns: budget::DEFAULT_MAX_TURNS,
             max_tokens: ledger::DEFAULT_MAX_TOKENS,
+            model_routing: routing::ModelRouting::default(),
             max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
             max_messages: messages::DEFAULT_MAX_MESSAGES,
             max_exchanges: messages::DEFAULT_MAX_EXCHANGES,
@@ -1172,11 +1177,11 @@ impl<R: Repository + 'static> Engine<R> {
         } else {
             &agent.provider
         };
-        let provider = Arc::clone(
-            self.providers
-                .get(provider_route)
-                .ok_or_else(|| EngineError::ProviderRouteNotFound(provider_route.clone()))?,
-        );
+        // The agent's own provider must exist even when routing sends
+        // this call elsewhere.
+        self.providers
+            .get(provider_route)
+            .ok_or_else(|| EngineError::ProviderRouteNotFound(provider_route.clone()))?;
         if !(1..=MAX_OUTPUT_TOKENS).contains(&agent.max_output_tokens) {
             return Err(EngineError::InvalidOutputTokenLimit(
                 agent.max_output_tokens,
@@ -1237,6 +1242,20 @@ impl<R: Repository + 'static> Engine<R> {
             && !delegation_targets.is_empty()
             && task.limits.max_children > 0
             && agent.tools.iter().any(|tool| tool == "task.delegate");
+        // The configured tier for this call's purpose answers it, unless
+        // the role is pinned; without routing, the agent's own model does.
+        let purpose = if can_delegate || mode == RunMode::Conversation {
+            routing::CallPurpose::Planning
+        } else {
+            routing::CallPurpose::Implementation
+        };
+        let (routed_provider, routed_model) = self.call_route(purpose, &agent, false);
+        let provider_route = &routed_provider;
+        let provider = Arc::clone(
+            self.providers
+                .get(provider_route)
+                .ok_or_else(|| EngineError::ProviderRouteNotFound(provider_route.clone()))?,
+        );
         let owner_prompt = if mode == RunMode::Conversation {
             prompts::conversation_owner(&agent.system_prompt)
         } else if can_delegate {
@@ -1346,13 +1365,8 @@ impl<R: Repository + 'static> Engine<R> {
         // A session that already started resends its transcript; only a
         // first turn builds the system and user messages.
         let continuing = if session::uses_session(&task, mode) {
-            let model = if agent.model.trim().is_empty() {
-                &self.default_model
-            } else {
-                &agent.model
-            };
             let window =
-                Box::pin(self.context_window_chars(&provider, provider_route, model)).await;
+                Box::pin(self.context_window_chars(&provider, provider_route, &routed_model)).await;
             Box::pin(self.continue_session(&task, window)).await?
         } else {
             None
@@ -1487,11 +1501,7 @@ impl<R: Repository + 'static> Engine<R> {
             .unwrap_or(agent.max_output_tokens);
         let request = CanonicalRequest {
             task_id: id,
-            model: if agent.model.trim().is_empty() {
-                self.default_model.clone()
-            } else {
-                agent.model.clone()
-            },
+            model: routed_model.clone(),
             messages,
             tools,
             tool_choice,

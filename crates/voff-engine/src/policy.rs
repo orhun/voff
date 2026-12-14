@@ -809,6 +809,67 @@ pub fn person_topic(text: &str) -> Option<&'static str> {
         .map(|(topic, _)| *topic)
 }
 
+/// Words in a path component that make the path security-sensitive.
+const SENSITIVE_PATH_WORDS: &[&str] = &[
+    "auth",
+    "secur",
+    "secret",
+    "credential",
+    "passw",
+    "crypt",
+    "oauth",
+    "jwt",
+    "login",
+    "permission",
+    "token",
+    "ssl",
+    "tls",
+    "cert",
+    "sudo",
+];
+/// Extensions of key and certificate files.
+const SENSITIVE_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx", "crt", "jks"];
+
+/// Whether `path` is security-sensitive: authentication, secrets,
+/// cryptography, permissions, keys and certificates, environment files and
+/// CI workflows.
+#[must_use]
+pub fn sensitive_path(path: &Path) -> bool {
+    let text = path.to_string_lossy().to_lowercase().replace('\\', "/");
+    if text.contains(".github/workflows") {
+        return true;
+    }
+    path.components().any(|component| {
+        let part = component.as_os_str().to_string_lossy().to_lowercase();
+        part.starts_with(".env") || SENSITIVE_PATH_WORDS.iter().any(|word| part.contains(word))
+    }) || path.extension().is_some_and(|ext| {
+        SENSITIVE_EXTENSIONS.contains(&ext.to_string_lossy().to_lowercase().as_str())
+    })
+}
+
+/// Whether a proposed action touches a security-sensitive path: the files
+/// of a file.patch.
+#[must_use]
+pub fn touches_sensitive_paths(action: &str, arguments: &str) -> bool {
+    if action != "file.patch" {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return false;
+    };
+    let single = value.get("path").into_iter();
+    let many = value
+        .get("patches")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|patch| patch.get("path"));
+    single
+        .chain(many)
+        .filter_map(serde_json::Value::as_str)
+        .any(|path| sensitive_path(Path::new(path)))
+}
+
 /// Route an action through the rule table. An action no rule names goes
 /// to a person.
 #[must_use]
@@ -1161,6 +1222,37 @@ impl<R: Repository + 'static> Engine<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_sensitive_paths_are_recognized() {
+        for path in [
+            "src/auth/session.rs",
+            "server/Security.java",
+            ".env.local",
+            "config/secrets.toml",
+            "certs/server.pem",
+            "lib/crypto.ts",
+            ".github/workflows/ci.yml",
+            "api/permissions.py",
+        ] {
+            assert!(sensitive_path(Path::new(path)), "{path}");
+        }
+        for path in ["src/app.js", "ui/index.html", "db/schema.sql", "README.md"] {
+            assert!(!sensitive_path(Path::new(path)), "{path}");
+        }
+        assert!(touches_sensitive_paths(
+            "file.patch",
+            r#"{"patches":[{"path":"ui/a.js","replacement":""},{"path":"src/auth.rs","replacement":""}]}"#
+        ));
+        assert!(!touches_sensitive_paths(
+            "file.patch",
+            r#"{"path":"ui/a.js","replacement":""}"#
+        ));
+        assert!(!touches_sensitive_paths(
+            "process.test",
+            r#"{"program":"auth"}"#
+        ));
+    }
 
     #[test]
     fn repository_setup_and_delivery_always_need_a_person() {

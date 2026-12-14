@@ -504,6 +504,8 @@ pub struct Options {
     pub max_turns: Option<u32>,
     /// Tokens one item may spend; None keeps the default.
     pub max_tokens: Option<u64>,
+    /// Model tiers and pinned roles; empty routes nothing.
+    pub model_routing: voff_engine::ModelRouting,
     /// The Lead's child limit (per milestone); None keeps 3.
     pub max_children: Option<u16>,
     /// Run every delegated item in its own git worktree.
@@ -532,6 +534,7 @@ impl Default for Options {
             max_repairs: None,
             max_turns: None,
             max_tokens: None,
+            model_routing: voff_engine::ModelRouting::default(),
             max_children: None,
             worktrees: false,
             context_limits: HashMap::new(),
@@ -589,6 +592,8 @@ pub fn engine<R: Repository + 'static>(
     }
     let engine = engine
         .with_context_limits(options.context_limits.clone())
+        .with_model_routing(options.model_routing.clone())
+        .unwrap()
         .with_safe_workflow(workspace)
         .unwrap();
     Arc::new(if options.worktrees {
