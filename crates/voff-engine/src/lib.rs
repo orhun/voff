@@ -11,6 +11,7 @@ mod messages;
 mod milestones;
 mod policy;
 mod projection;
+mod roles;
 mod session;
 mod supervisor;
 mod waiting;
@@ -1334,6 +1335,13 @@ impl<R: Repository + 'static> Engine<R> {
         } else {
             owner_prompt
         };
+        // Only the tools this role and item can use this turn are offered.
+        let withheld = Box::pin(self.withheld_tools(&task, &agent, mode)).await?;
+        tools.retain(|tool| !withheld.contains_key(tool.name.as_str()));
+        let offered = tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<HashSet<_>>();
         let tool_choice = ToolChoice::Auto;
         // A session that already started resends its transcript; only a
         // first turn builds the system and user messages.
@@ -1603,7 +1611,15 @@ impl<R: Repository + 'static> Engine<R> {
         if session::uses_session(&task, mode) {
             Box::pin(self.record_session_turn(id, &response)).await?;
         }
-        Box::pin(self.process_response(id, &task, &agent, mode, response)).await
+        Box::pin(self.process_response(
+            id,
+            &task,
+            &agent,
+            mode,
+            response,
+            Some((&offered, &withheld)),
+        ))
+        .await
     }
 
     /// Act on one complete response: run its tool calls in order, ask for
@@ -1615,7 +1631,13 @@ impl<R: Repository + 'static> Engine<R> {
         agent: &AgentProfile,
         mode: RunMode,
         response: Vec<ProviderEvent>,
+        offered: Option<(&HashSet<String>, &HashMap<&'static str, &'static str>)>,
     ) -> Result<(), EngineError> {
+        // Calls to tools the turn did not offer never run.
+        let (response, refused) = match offered {
+            Some((offered, withheld)) => Self::refuse_unoffered(offered, withheld, agent, response),
+            None => (response, Vec::new()),
+        };
         let mut waiting_approval = false;
         let mut inspected_workspace = false;
         let mut messages_sent = false;
@@ -1645,12 +1667,13 @@ impl<R: Repository + 'static> Engine<R> {
         let mut direct_answer: Option<(String, ArtifactId)> = None;
         // A work response runs in order: protocol mistakes become feedback,
         // and actions after the first one that waits are queued.
-        let (response, mut queued, notes) = if session::uses_session(task, mode) {
+        let (response, mut queued, mut notes) = if session::uses_session(task, mode) {
             let plan = actions::plan_work_response(response);
             (plan.now, plan.queued, plan.notes)
         } else {
             (response, Vec::new(), Vec::new())
         };
+        notes.splice(0..0, refused);
         self.protocol_feedback(id, &notes).await?;
         let has_inspections = response.iter().any(|event| {
             matches!(event, ProviderEvent::ToolRequest(call) if matches!(call.name.as_str(), "file.read" | "search.text"))
