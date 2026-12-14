@@ -126,6 +126,10 @@ struct FileModels {
     /// Agent name or role → the agent whose model it always uses.
     #[serde(default)]
     pin: std::collections::BTreeMap<String, String>,
+    /// A purpose (planning, implementation, review, sensitive_review,
+    /// condense, status) → the tier it uses instead of its default.
+    #[serde(default)]
+    purpose: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -185,6 +189,25 @@ fn model_routing(
     }
     for (role, name) in &models.pin {
         routing.pins.insert(role.clone(), route(name)?);
+    }
+    for (purpose, tier) in &models.purpose {
+        use voff_engine::{CallPurpose, ModelTier};
+        let purpose = match purpose.as_str() {
+            "planning" => CallPurpose::Planning,
+            "implementation" => CallPurpose::Implementation,
+            "review" => CallPurpose::Review,
+            "sensitive_review" => CallPurpose::SensitiveReview,
+            "condense" => CallPurpose::Condense,
+            "status" => CallPurpose::StatusSummary,
+            other => anyhow::bail!("[models.purpose] names unknown purpose {other:?}"),
+        };
+        let tier = match tier.as_str() {
+            "strong" => ModelTier::Strong,
+            "mid" => ModelTier::Mid,
+            "small" => ModelTier::Small,
+            other => anyhow::bail!("[models.purpose] names unknown tier {other:?}"),
+        };
+        routing.purposes.insert(purpose, tier);
     }
     Ok(routing)
 }
@@ -1616,6 +1639,38 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_purpose_can_be_moved_to_another_tier() {
+        let file: FileConfig = toml::from_str(
+            "[[agent]]\nname = 'Lead'\nprovider = 'anthropic'\nmodel = 'big'\n\
+             [[agent]]\nname = 'Api'\nprovider = 'openai'\nmodel = 'medium'\n\
+             [models]\nstrong = 'Lead'\nmid = 'Api'\n[models.purpose]\nplanning = 'mid'\n",
+        )
+        .unwrap();
+        let models = file.models.clone();
+        let setup = setup_from_file(file).unwrap().unwrap();
+        let agents = agent_profiles_for_test(&config_from_setup(&setup).unwrap());
+        let routing = model_routing(&models, &agents, "default").unwrap();
+        assert_eq!(
+            routing.tier_for(voff_engine::CallPurpose::Planning),
+            voff_engine::ModelTier::Mid
+        );
+        assert_eq!(
+            routing.tier_for(voff_engine::CallPurpose::Review),
+            voff_engine::ModelTier::Mid
+        );
+        for wrong in [
+            "[models.purpose]\nplanning = 'huge'\n",
+            "[models.purpose]\ndreaming = 'mid'\n",
+        ] {
+            let models = toml::from_str::<ModelsConfig>(wrong).unwrap().models;
+            assert!(
+                model_routing(&models, &agents, "default").is_err(),
+                "{wrong}"
+            );
+        }
     }
 
     #[test]

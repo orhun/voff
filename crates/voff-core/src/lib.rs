@@ -980,6 +980,9 @@ pub enum EscalationStep {
     StrongerModel,
     /// Another capable agent, in a new session with a short handoff.
     OtherAgent,
+    /// A root task's Planner again, in a new session that starts from a
+    /// short handoff instead of its earlier transcript.
+    NewSession,
     /// The Planner splits the item or withdraws it with a reason.
     Replan,
     /// A person decides.
@@ -987,18 +990,23 @@ pub enum EscalationStep {
 }
 
 impl EscalationStep {
+    /// The steps of a work item.
     pub const LADDER: [Self; 4] = [
         Self::StrongerModel,
         Self::OtherAgent,
         Self::Replan,
         Self::Person,
     ];
+    /// The steps of a root task: it has no other agent to move to and no
+    /// Planner above it.
+    pub const ROOT_LADDER: [Self; 3] = [Self::StrongerModel, Self::NewSession, Self::Person];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::StrongerModel => "stronger model",
             Self::OtherAgent => "another agent",
+            Self::NewSession => "a new session",
             Self::Replan => "Planner re-plans",
             Self::Person => "a person decides",
         }

@@ -133,10 +133,62 @@ fn escalation(events: &[CanonicalEvent], task: TaskId) -> Option<String> {
     })
 }
 
-fn repairs(events: &[CanonicalEvent], task: TaskId) -> usize {
-    count(events, task, |k| {
-        matches!(k, CanonicalEventKind::WorkRetrying { .. })
-    })
+/// Phase 4 (B): a root task that spends its budgets is not handed to a
+/// person at once. Without model tiers its stronger-model step is skipped,
+/// it runs once more in a new session with fresh budgets, and only then a
+/// person decides. The task's events before and after that new session:
+/// each part shows the Phase 0 budget on its own.
+fn root_ladder_halves(
+    events: &[CanonicalEvent],
+    task: TaskId,
+) -> (Vec<CanonicalEvent>, Vec<CanonicalEvent>) {
+    let own = events
+        .iter()
+        .filter(|e| e.task_id == Some(task))
+        .cloned()
+        .collect::<Vec<_>>();
+    let steps = own
+        .iter()
+        .filter_map(|e| match e.kind {
+            CanonicalEventKind::LadderStep { step, taken, .. } => Some((step, taken)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        steps,
+        [
+            (EscalationStep::StrongerModel, false),
+            (EscalationStep::NewSession, true),
+            (EscalationStep::Person, true),
+        ]
+    );
+    let at = own
+        .iter()
+        .position(|e| {
+            matches!(
+                e.kind,
+                CanonicalEventKind::LadderStep {
+                    step: EscalationStep::NewSession,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    (own[..at].to_vec(), own[at..].to_vec())
+}
+
+fn repairs_in(events: &[CanonicalEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e.kind, CanonicalEventKind::WorkRetrying { .. }))
+        .count()
+}
+
+fn turns(events: &[CanonicalEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e.kind, CanonicalEventKind::ProviderStarted))
+        .count()
 }
 
 /// EXP-8: a worker that reports the same blocker after every repair used to
@@ -163,7 +215,11 @@ async fn exp8_repeated_blockers_stop_at_the_repair_budget() {
         "{}",
         f.dump().await
     );
-    assert_eq!(repairs(&events, api.id), 3);
+    // Each step of the root's ladder has the repair budget on its own:
+    // three repairs, then the new session's three, then a person.
+    let (before, after) = root_ladder_halves(&events, api.id);
+    assert_eq!(repairs_in(&before), 3);
+    assert_eq!(repairs_in(&after), 3);
     assert!(
         escalation(&events, api.id)
             .is_some_and(|reason| reason.starts_with(voff_engine::REPAIR_BUDGET_PREFIX)),
@@ -171,7 +227,9 @@ async fn exp8_repeated_blockers_stop_at_the_repair_budget() {
         f.dump().await
     );
     // Four attempts of patch + blocker; the spent budget runs no fifth.
-    assert_eq!(f.team.task_calls(api.id, &Kind::Work).await, 8);
+    assert_eq!(turns(&before), 8);
+    // The new session: three attempts, its first repair being the step's.
+    assert_eq!(f.team.task_calls(api.id, &Kind::Work).await, 14);
     assert!(!f.engine.has_background_work().await.unwrap());
 }
 
@@ -221,10 +279,12 @@ async fn every_recovery_is_reviewed() {
             _ => {}
         }
     }
-    assert_eq!(repairs_seen, 3, "{}", f.dump().await);
+    // Three repairs before the root's new session and three in it, the
+    // step's own repair included: each after a review of its own.
+    assert_eq!(repairs_seen, 6, "{}", f.dump().await);
     assert_eq!(
         f.team.task_calls(api.id, &Kind::RecoveryReview).await,
-        3,
+        6,
         "{}",
         f.dump().await
     );
@@ -255,14 +315,18 @@ async fn exp3_rejected_revisions_stop_without_progress() {
         "{}",
         f.dump().await
     );
-    assert_eq!(repairs(&events, api.id), 2);
+    let (before, after) = root_ladder_halves(&events, api.id);
+    assert_eq!(repairs_in(&before), 2);
+    assert_eq!(turns(&before), 3);
+    // The new session gets three attempts of its own, then a person.
+    assert_eq!(repairs_in(&after), 3);
     assert!(
         escalation(&events, api.id)
             .is_some_and(|reason| reason.starts_with(voff_engine::NO_PROGRESS_PREFIX)),
         "{}",
         f.dump().await
     );
-    assert_eq!(f.team.task_calls(api.id, &Kind::Work).await, 3);
+    assert_eq!(f.team.task_calls(api.id, &Kind::Work).await, 6);
     assert!(!f.engine.has_background_work().await.unwrap());
 }
 
@@ -474,8 +538,11 @@ async fn distinct_failures_escalate_without_progress() {
         "{}",
         f.dump().await
     );
-    assert_eq!(f.team.task_calls(task.id, &Kind::Work).await, 3);
-    const { assert!(3 < voff_engine::DEFAULT_MAX_TURNS) };
+    let (before, _) = root_ladder_halves(&events, task.id);
+    assert_eq!(turns(&before), 3);
+    // Three more in the root's new session, still far below the budget.
+    assert_eq!(f.team.task_calls(task.id, &Kind::Work).await, 6);
+    const { assert!(6 < voff_engine::DEFAULT_MAX_TURNS) };
 }
 
 /// The same action proposed three times in a row is a loop even when every

@@ -23,6 +23,7 @@ fn routing() -> ModelRouting {
             (ModelTier::Mid, route("mid-model")),
         ]),
         pins: HashMap::new(),
+        purposes: HashMap::new(),
     }
 }
 
@@ -403,4 +404,100 @@ async fn the_other_agent_step_creates_an_agent_when_the_team_has_none() {
                 && agent == "Backend developer 1"
                 && *kind == Kind::Work)
     );
+}
+
+/// Phase 4 (B): a root task that keeps failing does not go to a person at
+/// once. Its Planner retries on a stronger model, then in a new session that
+/// starts from a handoff, and only then a person decides; all driven by the
+/// heartbeat.
+#[tokio::test]
+async fn a_failing_root_retries_stronger_then_fresh_before_a_person() {
+    let mut routing = routing();
+    // Planning on the mid tier, so a stronger model exists for the root.
+    routing
+        .purposes
+        .insert(voff_engine::CallPurpose::Planning, ModelTier::Mid);
+    let ladder = run(
+        Options {
+            max_repairs: Some(1),
+            model_routing: routing,
+            ..Options::default()
+        },
+        |c| match (&c.kind, c.agent) {
+            (Kind::Work, "Lead") => Some(blocked("The whole plan is still unclear to me.")),
+            _ => None,
+        },
+    )
+    .await;
+    let root = ladder.root;
+    let dump = ladder.dump().await;
+    assert_eq!(
+        ladder.steps(root).await,
+        [
+            (EscalationStep::StrongerModel, true),
+            (EscalationStep::NewSession, true),
+            (EscalationStep::Person, true),
+        ],
+        "{dump}"
+    );
+    let requests = ladder.work_requests(root).await;
+    let models = requests
+        .iter()
+        .map(|r| r.model.as_str())
+        .collect::<Vec<_>>();
+    let first_strong = models.iter().position(|m| *m == "strong-model").unwrap();
+    assert!(first_strong >= 1, "{models:?}");
+    assert!(models[..first_strong].iter().all(|m| *m == "mid-model"));
+    let fresh = requests
+        .iter()
+        .position(|r| text(r).contains("Voff restarted this task in a new session"))
+        .unwrap_or_else(|| panic!("no new session\n{dump}"));
+    assert!(fresh > first_strong, "{models:?}");
+    // The new session keeps the stronger model and starts without the
+    // earlier transcript.
+    assert_eq!(requests[fresh].model, "strong-model");
+    assert!(!text(&requests[fresh]).contains("The whole plan is still unclear to me."));
+    let events = ladder.repo.events(ladder.session).await.unwrap();
+    assert_eq!(
+        ladder.repo.task(root).await.unwrap().unwrap().status,
+        TaskStatus::Failed
+    );
+    let waits = events
+        .iter()
+        .position(|e| {
+            e.task_id == Some(root)
+                && matches!(e.kind, CanonicalEventKind::AwaitingHumanDecision { .. })
+        })
+        .unwrap_or_else(|| panic!("no human decision awaited\n{dump}"));
+    let person = events
+        .iter()
+        .position(|e| {
+            e.task_id == Some(root)
+                && matches!(
+                    e.kind,
+                    CanonicalEventKind::LadderStep {
+                        step: EscalationStep::Person,
+                        ..
+                    }
+                )
+        })
+        .unwrap();
+    assert!(person < waits);
+    // Every repair of the root, the steps' included, followed a review.
+    let mut reviewed = false;
+    for event in events.iter().filter(|e| e.task_id == Some(root)) {
+        match &event.kind {
+            CanonicalEventKind::WorkRecoveryRequested { .. } => reviewed = false,
+            CanonicalEventKind::LeadReviewFinished {
+                approval_id: None,
+                approved: true,
+                ..
+            } => reviewed = true,
+            CanonicalEventKind::WorkRetrying { .. } => {
+                assert!(reviewed, "a repair without its review\n{dump}");
+                reviewed = false;
+            }
+            _ => {}
+        }
+    }
 }

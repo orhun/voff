@@ -861,6 +861,13 @@ async fn automatic_repairs_reuse_the_task_and_record_retry_attempts() {
             error(ProviderErrorKind::InvalidResponse),
             verdict(true),
             error(ProviderErrorKind::InvalidResponse),
+            // The root's new session (Phase 4): reviewed like every repair.
+            verdict(true),
+            error(ProviderErrorKind::InvalidResponse),
+            verdict(true),
+            error(ProviderErrorKind::InvalidResponse),
+            verdict(true),
+            error(ProviderErrorKind::InvalidResponse),
         ],
         false,
     )
@@ -872,8 +879,10 @@ async fn automatic_repairs_reuse_the_task_and_record_retry_attempts() {
     assert_eq!(repo.tasks().await.unwrap().len(), 1);
     // Three failed attempts without new evidence: the third escalates
     // instead of being repaired. Each of the two repairs follows its own
-    // recovery review (attempt, review, attempt, review, attempt).
-    assert_eq!(provider.requests.lock().await.len(), 5);
+    // recovery review (attempt, review, attempt, review, attempt). The root
+    // then gets the same three attempts in a new session, the first after
+    // the step's own review, before a person decides.
+    assert_eq!(provider.requests.lock().await.len(), 11);
     assert!(repo.events(session).await.unwrap().iter().any(
         |event| matches!(&event.kind, CanonicalEventKind::Escalated { reason }
                 if reason.starts_with(voff_engine::NO_PROGRESS_PREFIX))
@@ -885,7 +894,7 @@ async fn automatic_repairs_reuse_the_task_and_record_retry_attempts() {
             .iter()
             .filter(|event| matches!(event.kind, CanonicalEventKind::WorkRetrying { .. }))
             .count(),
-        2
+        5
     );
 }
 
