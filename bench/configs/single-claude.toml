@@ -1,0 +1,8 @@
+# One agent with a worker's tools (read, search, patch, test) and no
+# delegation, on the same model and provider as the team. The team is
+# only worth its tokens if it beats this.
+name = "single-claude"
+mode = "single"
+provider = "claude"
+model = "default"
+max_minutes = 60
