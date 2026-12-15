@@ -3918,6 +3918,32 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(())
     }
 
+    /// Reopen a completed root for a rejected assumption: the only way a
+    /// completed task runs again (see [`Task::reopen_for_correction`]).
+    pub(crate) async fn reopen_completed_root(&self, id: TaskId) -> Result<Task, EngineError> {
+        let event = CanonicalEvent {
+            id: EventId::new(),
+            session_id: self.session,
+            task_id: Some(id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::TaskTransition {
+                from: TaskStatus::Completed,
+                to: TaskStatus::Running,
+            },
+        };
+        let task = self.repo.reopen_task_with_event(id, event.clone()).await?;
+        self.activity.notify_one();
+        self.events
+            .send(EngineEvent::Canonical(event))
+            .await
+            .map_err(|_| EngineError::ChannelClosed)?;
+        self.events
+            .send(EngineEvent::TaskUpdated(Box::new(task.clone())))
+            .await
+            .map_err(|_| EngineError::ChannelClosed)?;
+        Ok(task)
+    }
+
     async fn transition(&self, id: TaskId, to: TaskStatus) -> Result<Task, EngineError> {
         let old = self
             .repo
