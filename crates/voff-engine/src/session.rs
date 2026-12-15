@@ -137,6 +137,12 @@ impl<R: Repository + 'static> Engine<R> {
         self
     }
 
+    /// Whether condensing also asks a model for a summary.
+    #[must_use]
+    pub fn condenses_with_model(&self) -> bool {
+        self.model_condense
+    }
+
     /// Context limits, in tokens, that the configuration sets per model.
     /// They come before anything a provider reports.
     #[must_use]

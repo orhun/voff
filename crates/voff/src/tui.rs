@@ -2888,6 +2888,20 @@ pub(crate) enum TuiExit {
     Workspace(PathBuf),
 }
 
+/// The configuration's model settings: context limits, how many agents may
+/// work at once, and whether condensing asks a model for a summary.
+fn with_model_settings<R: voff_storage::Repository + 'static>(
+    engine: Engine<R>,
+    context_limits: HashMap<String, u64>,
+    max_agents: usize,
+    model_condense: bool,
+) -> Engine<R> {
+    engine
+        .with_context_limits(context_limits)
+        .with_max_agents(max_agents)
+        .with_model_condense(model_condense)
+}
+
 pub(crate) async fn run_configured(config: ConfiguredRun) -> Result<Option<TuiExit>, TuiError> {
     let (event_tx, event_rx) = mpsc::channel(config.capacity);
     let credential_repository = Arc::clone(&config.repo);
@@ -2902,23 +2916,26 @@ pub(crate) async fn run_configured(config: ConfiguredRun) -> Result<Option<TuiEx
     } else {
         config.setup_prompts.scan_workspace.clone()
     };
+    let engine = Engine::new(config.repo, config.provider, config.session, event_tx)
+        .with_provider_registry(config.providers, config.default_provider)
+        .with_formation_agents(&agent_profiles)
+        .with_team_lead(config.team_lead)
+        .with_automatic_review(config.automatic_review)
+        .with_verified_workflow()
+        .with_runtime(config.model_name, config.system_prompt)
+        .with_workspace_context(config.workspace_context);
     let engine = Arc::new(
-        Engine::new(config.repo, config.provider, config.session, event_tx)
-            .with_provider_registry(config.providers, config.default_provider)
-            .with_formation_agents(&agent_profiles)
-            .with_team_lead(config.team_lead)
-            .with_automatic_review(config.automatic_review)
-            .with_verified_workflow()
-            .with_runtime(config.model_name, config.system_prompt)
-            .with_context_limits(config.context_limits)
-            .with_workspace_context(config.workspace_context)
-            .with_max_agents(config.max_agents)
-            .with_model_condense(config.model_condense)
-            .with_model_routing(config.model_routing)
-            .and_then(|engine| engine.with_safe_workflow(&config.workspace_root))
-            // Every delegated item works in its own git worktree.
-            .and_then(Engine::with_worktrees)
-            .map_err(|e| TuiError::Io(io::Error::other(e)))?,
+        with_model_settings(
+            engine,
+            config.context_limits,
+            config.max_agents,
+            config.model_condense,
+        )
+        .with_model_routing(config.model_routing)
+        .and_then(|engine| engine.with_safe_workflow(&config.workspace_root))
+        // Every delegated item works in its own git worktree.
+        .and_then(Engine::with_worktrees)
+        .map_err(|e| TuiError::Io(io::Error::other(e)))?,
     );
     let (input_tx, input_rx) = mpsc::channel(32);
     let mut app = AppModel::new(config.session);
@@ -7071,6 +7088,23 @@ impl Drop for TerminalGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The configuration's condense_with_model reaches the engine, on and
+    /// off.
+    #[tokio::test]
+    async fn condensing_with_a_model_reaches_the_engine_as_configured() {
+        for enabled in [true, false] {
+            let (tx, _rx) = mpsc::channel(8);
+            let engine = Engine::new(
+                Arc::new(voff_storage::InMemoryRepository::default()),
+                Arc::new(voff_provider::MockProvider::success("")),
+                SessionId::new(),
+                tx,
+            );
+            let engine = with_model_settings(engine, HashMap::new(), 2, enabled);
+            assert_eq!(engine.condenses_with_model(), enabled);
+        }
+    }
     use crossterm::event::KeyModifiers;
     use ratatui::backend::TestBackend;
 
