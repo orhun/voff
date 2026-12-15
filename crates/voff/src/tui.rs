@@ -164,6 +164,8 @@ pub struct AppModel {
     /// Tasks that wait for a person, with the engine's reason. Cleared when
     /// the task moves, is retried or is cancelled.
     human_waits: HashMap<voff_core::TaskId, String>,
+    /// Approvals only a person may decide: the policy rule and category.
+    person_gates: HashMap<voff_core::ApprovalId, (String, voff_core::ActionCategory)>,
     /// The blocking question each task waits on a person to answer.
     person_questions: HashMap<voff_core::TaskId, voff_core::AgentMessageId>,
     /// The latest Planner assumption each task was given, not rejected.
@@ -284,6 +286,7 @@ impl AppModel {
             automatic_review: false,
             lead_reviews: HashMap::new(),
             human_waits: HashMap::new(),
+            person_gates: HashMap::new(),
             person_questions: HashMap::new(),
             token_entries: Vec::new(),
             assumptions: HashMap::new(),
@@ -1516,6 +1519,20 @@ impl AppModel {
                         CanonicalEventKind::RevisionStopped(reason) => {
                             self.warn(&format!("Revision stopped: {}", sanitize(reason)));
                         }
+                        CanonicalEventKind::PersonApprovalRequested { rule, category, .. } => {
+                            let _ = self.notify(
+                                "Needs your approval",
+                                &format!(
+                                    "{} · {} ({}) · y approve / n deny",
+                                    short_task_id(task_id),
+                                    category_label(*category),
+                                    sanitize(rule)
+                                ),
+                                Level::Warn,
+                                theme::YELLOW,
+                                true,
+                            );
+                        }
                         CanonicalEventKind::AwaitingHumanDecision { reason } => {
                             let _ = self.notify(
                                 "Awaiting human decision",
@@ -1662,16 +1679,33 @@ impl AppModel {
             .iter()
             .filter(|approval| {
                 approval.decision == ApprovalDecision::Pending
-                    && (!self.automatic_review || approval.action == "provider.continue")
+                    && (!self.automatic_review
+                        || approval.action == "provider.continue"
+                        || self.person_gates.contains_key(&approval.id))
             })
             .nth(selected)
+    }
+    /// The approval `y` or `n` decides now, and how.
+    fn approval_decision(
+        &self,
+        action: Action,
+    ) -> Option<(voff_core::ApprovalId, ApprovalDecision)> {
+        let decision = match action {
+            Action::Approve => ApprovalDecision::ApprovedOnce,
+            Action::Deny => ApprovalDecision::Denied,
+            _ => return None,
+        };
+        self.pending_approval()
+            .map(|approval| (approval.id, decision))
     }
     fn pending_approval_count(&self) -> usize {
         self.approvals
             .iter()
             .filter(|approval| {
                 approval.decision == ApprovalDecision::Pending
-                    && (!self.automatic_review || approval.action == "provider.continue")
+                    && (!self.automatic_review
+                        || approval.action == "provider.continue"
+                        || self.person_gates.contains_key(&approval.id))
             })
             .count()
     }
@@ -1761,6 +1795,14 @@ impl AppModel {
     /// Keep [`AppModel::human_waits`] in step with the task's events.
     fn track_human_wait(&mut self, task_id: voff_core::TaskId, kind: &CanonicalEventKind) {
         match kind {
+            CanonicalEventKind::PersonApprovalRequested {
+                approval,
+                rule,
+                category,
+            } => {
+                self.person_gates
+                    .insert(*approval, (sanitize(rule), *category));
+            }
             CanonicalEventKind::AwaitingHumanDecision { reason } => {
                 self.human_waits.insert(task_id, sanitize(reason));
             }
@@ -2349,12 +2391,18 @@ fn activity_headline(kind: &CanonicalEventKind) -> Option<&'static str> {
         } => Some("? Awaiting answer"),
         CanonicalEventKind::TaskCancelled => Some("× Cancelled"),
         CanonicalEventKind::AwaitingHumanDecision { .. } => Some("? Awaiting decision"),
+        CanonicalEventKind::PersonApprovalRequested { .. } => Some("? Needs your approval"),
         _ => None,
     }
 }
 
 fn format_event(kind: &CanonicalEventKind) -> String {
     match kind {
+        CanonicalEventKind::PersonApprovalRequested { rule, category, .. } => format!(
+            "needs your approval · {} · policy rule {} · y approve / n deny",
+            category_label(*category),
+            sanitize(rule)
+        ),
         CanonicalEventKind::TaskCreated => "task created".into(),
         CanonicalEventKind::TaskRetried {
             previous,
@@ -3484,13 +3532,8 @@ async fn terminal_loop<R: Repository + 'static>(
                                     }
                                 }
                                 Action::Approve | Action::Deny => {
-                                    if let Some(id) = model.pending_approval().map(|value| value.id) {
+                                    if let Some((id, decision)) = model.approval_decision(action) {
                                         let engine = Arc::clone(&engine);
-                                        let decision = if action == Action::Approve {
-                                            ApprovalDecision::ApprovedOnce
-                                        } else {
-                                            ApprovalDecision::Denied
-                                        };
                                         tokio::spawn(async move {
                                             if engine
                                                 .decide_approval(id, decision)
@@ -6570,6 +6613,8 @@ fn render_compact_approval(frame: &mut ratatui::Frame<'_>, app: &AppModel, appro
     };
     let subtitle = if approval.action == "provider.continue" {
         "Regenerate output? y continue / n cancel".to_owned()
+    } else if let Some((_, category)) = app.person_gates.get(&approval.id) {
+        format!("Needs your approval · {}", category_label(*category))
     } else {
         let summary = serde_json::from_str::<serde_json::Value>(&approval.reason)
             .ok()
@@ -6605,6 +6650,18 @@ fn render_compact_approval(frame: &mut ratatui::Frame<'_>, app: &AppModel, appro
                 &subtitle,
                 usize::from(popup.width.saturating_sub(2)),
             )),
+            // The rule that asks for a person; `d` shows it whole.
+            Line::from(
+                app.person_gates
+                    .get(&approval.id)
+                    .map(|(rule, _)| {
+                        truncate_text(
+                            &format!("Rule: {rule}"),
+                            usize::from(popup.width.saturating_sub(2)),
+                        )
+                    })
+                    .unwrap_or_default(),
+            ),
         ])
         .style(theme::surface())
         .block(
@@ -6633,6 +6690,11 @@ fn render_compact_approval(frame: &mut ratatui::Frame<'_>, app: &AppModel, appro
         ),
         popup,
     );
+}
+
+/// A person-only category in words (never a color alone).
+fn category_label(category: voff_core::ActionCategory) -> &'static str {
+    category.topic().unwrap_or("no category")
 }
 
 fn approval_patch_artifact_ids(reason: &str) -> Vec<String> {
@@ -6711,8 +6773,22 @@ fn render_approval_popup(frame: &mut ratatui::Frame<'_>, app: &AppModel, approva
             Style::default().fg(theme::TEXT),
         )),
         Line::from(""),
-        popup_section("REQUEST"),
     ];
+    if let Some((rule, category)) = app.person_gates.get(&approval.id) {
+        lines.extend([
+            popup_section("NEEDS YOUR APPROVAL"),
+            Line::from(Span::styled(
+                format!("  Category  {}", category_label(*category)),
+                Style::default().fg(theme::YELLOW),
+            )),
+            Line::from(Span::styled(
+                format!("  Policy rule  {rule}"),
+                Style::default().fg(theme::TEXT),
+            )),
+            Line::from(""),
+        ]);
+    }
+    lines.push(popup_section("REQUEST"));
     if let Some(proposal) = delegation {
         lines.push(Line::from(vec![
             Span::styled("  Target: ", Style::default().fg(theme::TEXT)),
@@ -7078,6 +7154,88 @@ mod tests {
             })
             .unwrap()
         );
+    }
+
+    #[test]
+    fn every_person_category_asks_with_its_rule_and_y_or_n_decides() {
+        let categories = voff_core::ActionCategory::ALL
+            .into_iter()
+            .filter(|category| *category != voff_core::ActionCategory::None)
+            .collect::<Vec<_>>();
+        assert_eq!(categories.len(), 7);
+        for category in categories {
+            let mut app = AppModel::new(SessionId::new());
+            app.automatic_review = true;
+            let task = Task::root(AgentId::new(), "tidy", vec![], Default::default());
+            app.apply_event(EngineEvent::TaskUpdated(Box::new(task.clone())));
+            let approval = Approval {
+                id: voff_core::ApprovalId::new(),
+                task_id: task.id,
+                tool_call_id: voff_core::ToolCallId::new(),
+                action: "process.test".into(),
+                working_directory: ".".into(),
+                reason: r#"{"command":"rm old.txt"}"#.into(),
+                decision: ApprovalDecision::Pending,
+                created_at: chrono::Utc::now(),
+            };
+            app.apply_event(EngineEvent::ApprovalUpdated(approval.clone()));
+            // A routine approval the policy or a review decides: no prompt.
+            assert!(app.pending_approval().is_none());
+            let rule = format!("person: rule for {}", category.name());
+            app.apply_event(EngineEvent::Canonical(CanonicalEvent {
+                id: voff_core::EventId::new(),
+                session_id: app.session,
+                task_id: Some(task.id),
+                created_at: chrono::Utc::now(),
+                kind: CanonicalEventKind::PersonApprovalRequested {
+                    approval: approval.id,
+                    rule: rule.clone(),
+                    category,
+                },
+            }));
+            assert_eq!(app.pending_approval().map(|a| a.id), Some(approval.id));
+            assert!(app.notifications.has_notification());
+            // The prompt names the rule and the category in words.
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            let screen = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>();
+            let label = category.topic().unwrap();
+            assert!(screen.contains("Needs your approval"), "{category:?}");
+            assert!(screen.contains(label), "{label}");
+            assert!(screen.contains("Rule: person:"), "{rule}");
+            app.approval_details = true;
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            let details = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>();
+            assert!(details.contains("NEEDS YOUR APPROVAL"), "{category:?}");
+            assert!(details.contains(&rule));
+            // y approves it once, n denies it.
+            assert_eq!(
+                app.approval_decision(action_for_key(KeyCode::Char('y'))),
+                Some((approval.id, ApprovalDecision::ApprovedOnce))
+            );
+            assert_eq!(
+                app.approval_decision(action_for_key(KeyCode::Char('n'))),
+                Some((approval.id, ApprovalDecision::Denied))
+            );
+            // Once decided, the prompt goes.
+            app.apply_event(EngineEvent::ApprovalUpdated(Approval {
+                decision: ApprovalDecision::Denied,
+                ..approval
+            }));
+            assert!(app.pending_approval().is_none());
+        }
     }
 
     #[test]

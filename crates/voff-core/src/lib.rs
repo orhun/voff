@@ -565,6 +565,14 @@ pub enum CanonicalEventKind {
     AwaitingHumanDecision {
         reason: String,
     },
+    /// An action only a person may approve is waiting for one: the policy
+    /// rule that sent it to a person and its category. The person approves
+    /// or denies the approval.
+    PersonApprovalRequested {
+        approval: ApprovalId,
+        rule: String,
+        category: ActionCategory,
+    },
     /// A typed message from one task's agent to another task. The body is
     /// data from a model: it is shown to the recipient as untrusted and
     /// never changes anyone's tools, paths or permissions.
