@@ -1,8 +1,15 @@
 # The team: a Team Lead that plans in milestones and delegates, a Backend
 # Agent, and any agent voff creates from its templates for a capability
 # the team lacks. Every agent uses the Claude CLI the user is signed in to.
+# Calls are routed by purpose as voff routes them (Phase 4): Planner turns
+# and gate decisions on the strong tier, implementation and review on mid;
+# condensing falls back to mid.
 name = "team-claude"
 mode = "team"
 provider = "claude"
-model = "default"
+model = "claude-sonnet-5-5"
 max_minutes = 60
+
+[models]
+strong = "claude-opus-5-5"
+mid = "claude-sonnet-5-5"
