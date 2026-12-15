@@ -140,6 +140,10 @@ struct FileModels {
     /// condense, status) → the tier it uses instead of its default.
     #[serde(default)]
     purpose: std::collections::BTreeMap<String, String>,
+    /// Condense long sessions with a summary from the small tier as well;
+    /// off unless set.
+    #[serde(default)]
+    condense_with_model: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -1325,11 +1329,8 @@ async fn run_session(
         .find(|a| a.id == owner)
         .map(|a| a.model.clone())
         .unwrap_or_else(|| model_name(&config.provider));
-    let routing = model_routing(
-        &load_workspace_models(&config.workspace.root)?,
-        &agent_profiles,
-        &default_provider,
-    )?;
+    let models = load_workspace_models(&config.workspace.root)?;
+    let routing = model_routing(&models, &agent_profiles, &default_provider)?;
     let organization = load_workspace_organization(&config.workspace.root)?;
     let workspace_root = std::fs::canonicalize(&config.workspace.root).with_context(|| {
         format!(
@@ -1359,6 +1360,7 @@ async fn run_session(
         model_name: owner_model,
         context_limits: config.context_limits.clone(),
         model_routing: routing,
+        model_condense: models.condense_with_model,
         max_agents: organization
             .max_agents
             .unwrap_or(voff_engine::DEFAULT_MAX_AGENTS),
@@ -1721,6 +1723,19 @@ mod tests {
                 && notice.contains("until you move it to allowed_commands"),
             "{notice}"
         );
+    }
+
+    #[test]
+    fn condensing_with_a_model_is_off_unless_set() {
+        let off = toml::from_str::<ModelsConfig>("[models]\nsmall = 'Api'\n")
+            .unwrap()
+            .models;
+        assert!(!off.condense_with_model);
+        assert!(!ModelsConfig::default().models.condense_with_model);
+        let on = toml::from_str::<ModelsConfig>("[models]\ncondense_with_model = true\n")
+            .unwrap()
+            .models;
+        assert!(on.condense_with_model);
     }
 
     #[test]

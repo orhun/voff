@@ -2848,6 +2848,8 @@ pub(crate) struct ConfiguredRun {
     pub context_limits: HashMap<String, u64>,
     /// Model tiers and pinned roles from the configuration.
     pub model_routing: voff_engine::ModelRouting,
+    /// Condense long sessions with a small-tier summary as well.
+    pub model_condense: bool,
     /// Agents that may work at once.
     pub max_agents: usize,
     pub repo: Arc<SqliteRepository>,
@@ -2911,6 +2913,7 @@ pub(crate) async fn run_configured(config: ConfiguredRun) -> Result<Option<TuiEx
             .with_context_limits(config.context_limits)
             .with_workspace_context(config.workspace_context)
             .with_max_agents(config.max_agents)
+            .with_model_condense(config.model_condense)
             .with_model_routing(config.model_routing)
             .and_then(|engine| engine.with_safe_workflow(&config.workspace_root))
             // Every delegated item works in its own git worktree.

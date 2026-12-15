@@ -45,7 +45,7 @@ pub use policy::{
 };
 pub use routing::{CallPurpose, ModelRoute, ModelRouting, ModelTier, RouteSource};
 use serde::{Deserialize, Serialize};
-pub use session::{CONDENSED_MARKER, DEFAULT_CONTEXT_WINDOW_CHARS};
+pub use session::{CONDENSED_MARKER, CONDENSED_SUMMARY_MARKER, DEFAULT_CONTEXT_WINDOW_CHARS};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -192,6 +192,9 @@ pub struct Engine<R: Repository> {
     context_windows: std::sync::Mutex<HashMap<(String, String), usize>>,
     /// Context limits in tokens set by the configuration, by model.
     configured_context_limits: HashMap<String, u64>,
+    /// Whether condensing also asks the small tier for a summary of what it
+    /// shortens; off by default.
+    model_condense: bool,
     /// The session's task IDs and the event cursor they were read up to.
     /// Events are append-only, so each pass reads only newer events.
     /// State derived from the session's event log; see `projection`.
@@ -592,6 +595,7 @@ impl<R: Repository + 'static> Engine<R> {
             context_window_override: None,
             context_windows: std::sync::Mutex::new(HashMap::new()),
             configured_context_limits: HashMap::new(),
+            model_condense: false,
             projection: std::sync::Mutex::new(projection::SessionProjection::default()),
         }
     }
@@ -1392,7 +1396,7 @@ impl<R: Repository + 'static> Engine<R> {
         let continuing = if session::uses_session(&task, mode) {
             let window =
                 Box::pin(self.context_window_chars(&provider, provider_route, &routed_model)).await;
-            Box::pin(self.continue_session(&task, window)).await?
+            Box::pin(self.continue_session(&task, &agent, window)).await?
         } else {
             None
         };
