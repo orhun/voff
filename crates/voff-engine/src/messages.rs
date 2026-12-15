@@ -1266,7 +1266,7 @@ impl<R: Repository + 'static> Engine<R> {
             gate_checks,
         ))
         .await?;
-        self.transition(root, TaskStatus::Running).await?;
+        self.reopen_completed_root(root).await?;
         Ok(())
     }
 

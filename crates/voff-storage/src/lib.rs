@@ -100,6 +100,13 @@ pub trait Repository: Send + Sync {
         to: TaskStatus,
         event: CanonicalEvent,
     ) -> Result<Task, RepositoryError>;
+    /// Reopen a completed root for a rejected assumption
+    /// ([`Task::reopen_for_correction`]) and append `event`, atomically.
+    async fn reopen_task_with_event(
+        &self,
+        id: TaskId,
+        event: CanonicalEvent,
+    ) -> Result<Task, RepositoryError>;
     async fn save_milestone(&self, v: Milestone) -> Result<(), RepositoryError>;
     async fn milestone(&self, id: MilestoneId) -> Result<Option<Milestone>, RepositoryError>;
     /// A root task's milestones, by `order`.
@@ -285,6 +292,18 @@ impl Repository for InMemoryRepository {
         let mut state = self.state.write().await;
         let task = state.tasks.get_mut(&id).ok_or(RepositoryError::NotFound)?;
         task.transition(to).map_err(invariant)?;
+        let result = task.clone();
+        state.append(event);
+        Ok(result)
+    }
+    async fn reopen_task_with_event(
+        &self,
+        id: TaskId,
+        event: CanonicalEvent,
+    ) -> Result<Task, RepositoryError> {
+        let mut state = self.state.write().await;
+        let task = state.tasks.get_mut(&id).ok_or(RepositoryError::NotFound)?;
+        task.reopen_for_correction().map_err(invariant)?;
         let result = task.clone();
         state.append(event);
         Ok(result)
@@ -1083,6 +1102,28 @@ impl Repository for SqliteRepository {
             let transaction = connection.transaction().map_err(db)?;
             let mut task = load_task(&transaction, id)?;
             task.transition(to).map_err(invariant)?;
+            transaction
+                .execute(
+                    "UPDATE tasks SET data=?2 WHERE id=?1",
+                    rusqlite::params![id.to_string(), Self::encode(&task)?],
+                )
+                .map_err(db)?;
+            insert_event(&transaction, &event)?;
+            transaction.commit().map_err(db)?;
+            Ok(task)
+        })
+        .await
+    }
+
+    async fn reopen_task_with_event(
+        &self,
+        id: TaskId,
+        event: CanonicalEvent,
+    ) -> Result<Task, RepositoryError> {
+        self.call(move |connection| {
+            let transaction = connection.transaction().map_err(db)?;
+            let mut task = load_task(&transaction, id)?;
+            task.reopen_for_correction().map_err(invariant)?;
             transaction
                 .execute(
                     "UPDATE tasks SET data=?2 WHERE id=?1",
