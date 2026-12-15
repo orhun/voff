@@ -798,6 +798,13 @@ pub struct ActionFacts {
     /// A root's completion whose work was all delegated, each part
     /// reviewed, checked by Voff against its criteria and gates.
     pub delegated_acceptance: bool,
+    /// Manifests the patch writes whose dependency fields were read and
+    /// change nothing a person must approve. A manifest not listed here is
+    /// a dependency change.
+    pub clean_manifests: Vec<PathBuf>,
+    /// What makes the patch a dependency change, file by file (e.g.
+    /// `package.json adds express ^4.18.2 to dependencies`).
+    pub dependency_causes: Vec<String>,
 }
 
 const DEPENDENCY_MANIFESTS: &[&str] = &[
@@ -869,10 +876,10 @@ fn touches_secrets(facts: &ActionFacts) -> bool {
 }
 
 fn changes_dependencies(facts: &ActionFacts) -> bool {
-    let manifest = facts
-        .paths
-        .iter()
-        .any(|path| DEPENDENCY_MANIFESTS.contains(&file_name(path).as_str()));
+    let manifest = facts.paths.iter().any(|path| {
+        DEPENDENCY_MANIFESTS.contains(&file_name(path).as_str())
+            && !facts.clean_manifests.contains(path)
+    });
     let words = facts.argv.iter().map(String::as_str).collect::<Vec<_>>();
     let command = matches!(
         words.as_slice(),
@@ -1411,6 +1418,9 @@ impl<R: Repository + 'static> Engine<R> {
                         && patches
                             .iter()
                             .all(|patch| self.project_policy.checks_path(&patch.path));
+                    for patch in &patches {
+                        self.read_manifest(patch, workspace, &mut facts);
+                    }
                     for patch in patches {
                         let empties = patch
                             .replacement
@@ -1440,6 +1450,69 @@ impl<R: Repository + 'static> Engine<R> {
             _ => {}
         }
         facts
+    }
+
+    /// Read the dependency fields a patch to `package.json`, `Cargo.toml`
+    /// or `pyproject.toml` changes. The manifest is clean when they do not
+    /// change; one that cannot be read (no
+    /// workspace, a file or edit that does not apply, a file that does not
+    /// parse) stays a dependency change.
+    fn read_manifest(
+        &self,
+        patch: &SinglePatchArguments,
+        workspace: Option<&ScopedWorkspace>,
+        facts: &mut ActionFacts,
+    ) {
+        let Some(ecosystem) = crate::manifests::manifest_ecosystem(&patch.path) else {
+            return;
+        };
+        let name = patch.path.display();
+        let Some(workspace) = workspace else {
+            facts
+                .dependency_causes
+                .push(format!("{name} could not be read"));
+            return;
+        };
+        let before = match workspace.existing_len(&patch.path) {
+            Ok(None) => Ok(None),
+            Ok(Some(_)) => workspace.read_text(&patch.path).map(Some),
+            Err(error) => Err(error),
+        };
+        let Ok(before) = before else {
+            facts
+                .dependency_causes
+                .push(format!("{name} could not be read"));
+            return;
+        };
+        let after = match (&patch.replacement, &patch.edits, &before) {
+            (Some(text), _, _) => Some(text.clone()),
+            (None, Some(edits), Some(current)) => voff_tools::apply_edits(current, edits)
+                .ok()
+                .map(|(text, _)| text),
+            _ => None,
+        };
+        let Some(after) = after else {
+            facts
+                .dependency_causes
+                .push(format!("{name}: the edit does not apply"));
+            return;
+        };
+        match crate::manifests::dependency_changes(ecosystem, before.as_deref(), &after) {
+            Err(error) => facts
+                .dependency_causes
+                .push(format!("{name} could not be parsed ({error})")),
+            Ok(changes) => {
+                let needs_person = changes
+                    .iter()
+                    .map(|change| format!("{name} {}", change.describe()))
+                    .collect::<Vec<_>>();
+                if needs_person.is_empty() {
+                    facts.clean_manifests.push(patch.path.clone());
+                } else {
+                    facts.dependency_causes.extend(needs_person);
+                }
+            }
+        }
     }
 
     /// Who approves this approval, by the rule table.
