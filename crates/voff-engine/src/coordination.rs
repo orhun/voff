@@ -469,6 +469,9 @@ impl<R: Repository + 'static> Engine<R> {
             // automatic step below can reach it.
             let (route, rule) = self.approval_route(&approval).await;
             if route == policy::Route::Person {
+                if Box::pin(self.stop_repeated_person_request(&task, &approval)).await? {
+                    continue;
+                }
                 Box::pin(self.announce_person_approval(&task, &approval, rule)).await?;
                 continue;
             }
