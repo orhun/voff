@@ -116,6 +116,7 @@ impl<R: Repository + 'static> Engine<R> {
                 cwd: cwd.clone(),
                 timeout_seconds: milestones::GATE_TIMEOUT_SECONDS,
                 output_limit: 64 * 1024,
+                network: false,
             };
             let (exit_code, output, truncated) = match executor
                 .execute(&spec, ExecutionGrant::project_check())

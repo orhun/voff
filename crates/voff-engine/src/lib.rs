@@ -2927,8 +2927,13 @@ impl<R: Repository + 'static> Engine<R> {
             "process.test" => {
                 let args: TestArguments = serde_json::from_str(&approval.reason)?;
                 let workspace = self.workspace_of(approval.task_id).await?;
-                let (spec, purpose, verification) =
+                let (mut spec, purpose, verification) =
                     command_spec(&args, &workspace.root().join(&approval.working_directory))?;
+                // Only a command the user's policy names reaches the network.
+                let argv = std::iter::once(spec.program.clone())
+                    .chain(spec.args.iter().cloned())
+                    .collect::<Vec<_>>();
+                spec.network = self.project_policy.allows_network(&argv);
                 let command = format!("{} {}", spec.program, spec.args.join(" "));
                 let grant = ExecutionGrant::from_approval(approval)?;
                 let executor = self.executor_of(approval.task_id).await?;
@@ -4212,6 +4217,8 @@ fn command_spec(
             cwd: cwd.into(),
             timeout_seconds: 300,
             output_limit: 256 * 1024,
+            // The project policy may open it for this command.
+            network: false,
         },
         purpose,
         verification,

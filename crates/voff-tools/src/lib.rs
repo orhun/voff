@@ -5,8 +5,8 @@ pub mod git;
 pub use edit::{Edit, EditError, MatchKind, apply_edits};
 
 pub use executor::{
-    CommandSpec, ControlledExecutor, ExecutionGrant, ExecutorError, ProcessResult,
-    validate_process_argv,
+    CommandSpec, ControlledExecutor, ExecutionGrant, ExecutorError, MACOS_NO_NETWORK_PROFILE,
+    NetworkIsolation, ProcessResult, isolated_argv, network_isolation, validate_process_argv,
 };
 
 /// Reduce repetitive command output before it is added to model context.
