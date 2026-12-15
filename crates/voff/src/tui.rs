@@ -3265,8 +3265,13 @@ async fn terminal_loop<R: Repository + 'static>(
                     let credential_tx = credential_tx.clone();
                     let repository = Arc::clone(&credential_repository);
                     tokio::spawn(async move {
-                        let result = crate::credential::store(&reference, &token, &repository)
-                            .await
+                        let result = crate::credential::store(
+                            &reference,
+                            &token,
+                            &repository,
+                            Arc::new(crate::credential::OsKeychain),
+                        )
+                        .await
                             .map(|()| slot.set(token))
                             .map_err(|error| error.to_string());
                         let _ = credential_tx.send(result).await;
