@@ -917,7 +917,13 @@ async fn store_setup_credentials(
             &config.providers[index].config
         };
         if let Some(reference) = provider_api_key_env(configured) {
-            credential::store(reference, developer.api_token.trim(), repository).await?;
+            credential::store(
+                reference,
+                developer.api_token.trim(),
+                repository,
+                Arc::new(credential::OsKeychain),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -1117,12 +1123,21 @@ async fn run_session(
     config: RuntimeTeam,
     state_path: &Path,
     selected_session: Option<SessionId>,
-    startup_notice: Option<String>,
+    mut startup_notice: Option<String>,
     startup: StartupState,
     startup_terminal_handoff: Option<onboarding::TerminalHandoff>,
 ) -> Result<Option<(tui::TuiExit, SessionId)>> {
     let default_provider = default_provider_id(&config);
     let repo = Arc::new(SqliteRepository::open(state_path).await?);
+    // Move provider keys an older version kept in the database to the
+    // system keychain; whatever cannot be moved stays, and the user is told.
+    let migration = credential::migrate(repo.as_ref(), Arc::new(credential::OsKeychain)).await?;
+    if let Some(notice) = migration.notice() {
+        startup_notice = Some(match startup_notice {
+            Some(earlier) => format!("{earlier}\n{notice}"),
+            None => notice,
+        });
+    }
     let sessions = repo.sessions().await?;
     let session = if let Some(id) = selected_session {
         sessions
@@ -1423,7 +1438,10 @@ async fn credential_slots(
         if let Some(api_key_env) = provider_api_key_env(configured)
             && !slots.contains_key(api_key_env)
         {
-            let secret = credential::resolve(api_key_env, repository).await.ok();
+            let secret =
+                credential::resolve(api_key_env, repository, Arc::new(credential::OsKeychain))
+                    .await
+                    .ok();
             slots.insert(
                 api_key_env.to_owned(),
                 credential::CredentialSlot::new(secret),
