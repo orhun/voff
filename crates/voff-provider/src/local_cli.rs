@@ -512,6 +512,9 @@ async fn read_claude_stream<R: tokio::io::AsyncRead + Unpin>(
                     ));
                 }
                 if value["is_error"] == true || value["subtype"] != "success" {
+                    if let Some(error) = claude_account_failure(&value) {
+                        return Err(error);
+                    }
                     // The subtype names the kind of failure (for example
                     // error_max_turns); it carries no account data.
                     let subtype = value["subtype"]
@@ -560,6 +563,51 @@ pub(super) async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(
     Ok(bytes)
 }
 
+/// Words a CLI uses when the account's usage limit or quota is spent.
+fn mentions_usage_limit(text: &str) -> bool {
+    [
+        "usage limit",
+        "limit reached",
+        "hit your limit",
+        "quota",
+        "credit balance",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+/// A failed Claude result whose text says the account cannot go on for
+/// now: its usage limit is spent or rate limited, or it is not logged in.
+/// Only the kind is kept; the text itself is never repeated.
+fn claude_account_failure(result: &Value) -> Option<ProviderError> {
+    let text = result["result"].as_str()?.to_ascii_lowercase();
+    if mentions_usage_limit(&text)
+        || text.contains("rate limit")
+        || text.contains("rate_limit")
+        || text.contains("429")
+    {
+        Some(ProviderError {
+            kind: ProviderErrorKind::RateLimit,
+            message: "Claude CLI reached the account's usage or rate limit; retry after it resets"
+                .into(),
+            retryable: true,
+        })
+    } else if text.contains("not logged in")
+        || text.contains("/login")
+        || text.contains("authentication")
+        || text.contains("oauth")
+        || text.contains("401")
+    {
+        Some(ProviderError {
+            kind: ProviderErrorKind::Authentication,
+            message: "Claude CLI is not logged in; authenticate with the CLI and retry".into(),
+            retryable: false,
+        })
+    } else {
+        None
+    }
+}
+
 fn classify_process_failure(
     program: &str,
     status: std::process::ExitStatus,
@@ -587,6 +635,7 @@ fn classify_process_failure(
             || diagnostic.contains("rate limit")
             || diagnostic.contains("status: 429")
             || diagnostic.contains("too many requests")
+            || mentions_usage_limit(&diagnostic)
         {
             (
                 ProviderErrorKind::RateLimit,
@@ -963,6 +1012,48 @@ mod tests {
         let rate = classify_process_failure("codex", status, b"status: 429 rate_limit");
         assert_eq!(rate.kind, ProviderErrorKind::RateLimit);
         assert!(rate.retryable);
+
+        let quota = classify_process_failure(
+            "claude",
+            status,
+            b"Claude AI usage limit reached|1765900000 secret prompt contents",
+        );
+        assert_eq!(quota.kind, ProviderErrorKind::RateLimit);
+        assert!(!quota.message.contains("secret prompt contents"));
+    }
+
+    /// A Claude result that reports a spent usage limit, a rate limit or a
+    /// missing login is classified as such, without its text; any other
+    /// failed result stays an invalid response.
+    #[test]
+    fn claude_account_failures_are_told_apart_without_their_text() {
+        for (text, kind) in [
+            (
+                "Claude AI usage limit reached|1765900000 private",
+                Some(ProviderErrorKind::RateLimit),
+            ),
+            (
+                "You've hit your limit · resets 3pm private",
+                Some(ProviderErrorKind::RateLimit),
+            ),
+            (
+                "API Error: 429 rate_limit_error private",
+                Some(ProviderErrorKind::RateLimit),
+            ),
+            (
+                "Not logged in · Please run /login private",
+                Some(ProviderErrorKind::Authentication),
+            ),
+            ("The model produced no JSON private", None),
+        ] {
+            let result = json!({"type":"result","subtype":"success","is_error":true,"result":text});
+            let error = claude_account_failure(&result);
+            assert_eq!(error.as_ref().map(|e| e.kind), kind, "{text}");
+            if let Some(error) = error {
+                assert!(!error.message.contains("private"));
+            }
+        }
+        assert!(claude_account_failure(&json!({"is_error":true})).is_none());
     }
 
     #[test]
@@ -1133,6 +1224,40 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"usage":{{
                 assert!(call.lines().any(|arg| arg == "--no-session-persistence"));
             }
         }
+    }
+
+    /// A CLI whose account limit is spent ends with a failed result; Voff
+    /// reports it as a rate limit, so it can be told from a bad answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spent_usage_limit_reaches_voff_as_a_rate_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("claude");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+if [ "$1" = '--help' ]; then
+  printf '%s\n' '--json-schema --restricted --safe-mode --permission-prompts --no-session-persistence --include-partial-messages'
+  exit 0
+fi
+cat >/dev/null
+printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"result":"Claude AI usage limit reached|1765900000"}'
+"#,
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&executable, permissions).unwrap();
+        let mut provider = LocalCliProvider::new(LocalCliKind::Claude, directory.path()).unwrap();
+        provider.executable = executable;
+        let provider: std::sync::Arc<dyn ModelProvider> = std::sync::Arc::new(provider);
+        let (_, result) = crate::contract::run(
+            provider,
+            request(ToolChoice::Auto),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind, ProviderErrorKind::RateLimit);
     }
 
     #[test]
