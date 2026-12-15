@@ -39,7 +39,7 @@ use voff_core::{
     AgentId, AgentProfile, ApprovalDecision, CanonicalEvent, CanonicalEventKind, FormationId,
     Session, SessionId, Task, TaskId, TaskLimits, TaskStatus, TokenCategory, ToolCallId,
 };
-use voff_engine::{Engine, EngineEvent};
+use voff_engine::{AllowedDependency, Engine, EngineEvent};
 use voff_provider::{
     CanonicalRequest, ModelDescriptor, ModelProvider, ProviderCompletion, ProviderDescriptor,
     ProviderError, ProviderErrorKind, ProviderEvent, ProviderEventSink, ResiliencePolicy,
@@ -524,6 +524,10 @@ pub struct RunRecord {
     pub contaminated: bool,
     pub contamination: Vec<String>,
     pub workspace: Option<String>,
+    /// The packages allowed before the run (the specification's "Allowed
+    /// packages"), written to `.voff/policy.json`: the approval a person
+    /// gives at the start of a project, not counted as an intervention.
+    pub allowed_dependencies: Vec<AllowedDependency>,
 }
 
 /// What one run needs; the provider is injected so tests can script it.
@@ -534,6 +538,8 @@ pub struct RunSetup {
     pub provider: Arc<dyn ModelProvider>,
     pub provider_version: Option<String>,
     pub spec: String,
+    /// The specification's allowed packages.
+    pub allowed_dependencies: Vec<AllowedDependency>,
     /// `bench/hidden`: the tier's tests are in `<hidden>/<tier>`.
     pub hidden: PathBuf,
     /// Strings no agent should ever see or write (the hidden tests' and
@@ -656,8 +662,43 @@ fn git(dir: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// An empty repository with one commit, as a new project starts.
-pub fn prepare_workspace(workspace: &Path) -> Result<()> {
+/// The packages a person allowed before the run: the specification's
+/// "## Allowed packages" section, one `- <ecosystem> <name> [<range>]` per
+/// line (backticks ignored). A specification must state it, if only as
+/// "None.".
+///
+/// # Errors
+/// The section is missing, or a line names no known ecosystem or package.
+pub fn allowed_packages(spec: &str) -> Result<Vec<AllowedDependency>> {
+    let mut lines = spec.lines();
+    if !lines.any(|line| line.trim() == "## Allowed packages") {
+        bail!("the specification has no \"## Allowed packages\" section");
+    }
+    let mut allowed = Vec::new();
+    for line in lines.take_while(|line| !line.starts_with("## ")) {
+        let Some(entry) = line.trim().strip_prefix("- ") else {
+            continue;
+        };
+        let entry = entry.replace('`', "");
+        let mut words = entry.split_whitespace();
+        let (Some(ecosystem), Some(name)) = (words.next(), words.next()) else {
+            bail!("an allowed package needs an ecosystem and a name: {line}");
+        };
+        let ecosystem = serde_json::from_value(serde_json::Value::String(ecosystem.into()))
+            .with_context(|| format!("unknown ecosystem in allowed package: {line}"))?;
+        let version = words.collect::<Vec<_>>().join(" ");
+        allowed.push(AllowedDependency {
+            ecosystem,
+            name: name.into(),
+            version: (!version.is_empty()).then_some(version),
+        });
+    }
+    Ok(allowed)
+}
+
+/// An empty repository with one commit, as a new project starts, with the
+/// bench policy and the packages allowed before the run.
+pub fn prepare_workspace(workspace: &Path, allowed: &[AllowedDependency]) -> Result<()> {
     std::fs::create_dir_all(workspace)?;
     git(workspace, &["init", "-q", "-b", "main"])?;
     git(workspace, &["config", "user.name", "voff bench"])?;
@@ -669,7 +710,14 @@ pub fn prepare_workspace(workspace: &Path) -> Result<()> {
     git(workspace, &["add", ".gitignore"])?;
     git(workspace, &["commit", "-q", "-m", "Start the project"])?;
     std::fs::create_dir_all(workspace.join(".voff"))?;
-    std::fs::write(workspace.join(".voff/policy.json"), BENCH_POLICY)?;
+    let mut policy: serde_json::Value = serde_json::from_str(BENCH_POLICY)?;
+    if !allowed.is_empty() {
+        policy["allowed_dependencies"] = serde_json::to_value(allowed)?;
+    }
+    std::fs::write(
+        workspace.join(".voff/policy.json"),
+        serde_json::to_string_pretty(&policy)?,
+    )?;
     Ok(())
 }
 
@@ -827,7 +875,7 @@ pub async fn run_once(setup: RunSetup) -> Result<RunRecord> {
         .tempdir()
         .context("could not create a run directory")?;
     let workspace = root_dir.path().join("workspace");
-    prepare_workspace(&workspace)?;
+    prepare_workspace(&workspace, &setup.allowed_dependencies)?;
 
     let faults = (!setup.faults.is_empty())
         .then(|| Arc::new(FaultProxy::new(Arc::clone(&setup.provider), &setup.faults)));
@@ -1083,6 +1131,7 @@ pub async fn run_once(setup: RunSetup) -> Result<RunRecord> {
     };
     let full_delivery = hidden.expected > 0 && hidden.passed == hidden.expected;
     let record = RunRecord {
+        allowed_dependencies: setup.allowed_dependencies.clone(),
         tier: setup.tier.name().into(),
         config: setup.config.name.clone(),
         mode: setup.config.mode,
@@ -1149,6 +1198,7 @@ pub async fn main(cli: BenchCli) -> Result<()> {
     .with_context(|| format!("invalid bench config {}", cli.config.display()))?;
     let spec = std::fs::read_to_string(bench.join("specs").join(cli.tier.name()).join("spec.md"))
         .context("could not read the tier's specification")?;
+    let allowed_dependencies = allowed_packages(&spec)?;
     let prices = Prices::load(&bench.join(&config.prices))?;
     let repository = bench.parent().unwrap_or(&bench).to_path_buf();
     let hidden = bench.join("hidden");
@@ -1193,6 +1243,7 @@ pub async fn main(cli: BenchCli) -> Result<()> {
             provider,
             provider_version: provider_version.clone(),
             spec: spec.clone(),
+            allowed_dependencies: allowed_dependencies.clone(),
             hidden: hidden.clone(),
             secrets_of_the_bench: secrets_of_the_bench.clone(),
             prices: prices.clone(),
@@ -1356,6 +1407,7 @@ mod tests {
             provider,
             provider_version: None,
             spec: "# Notes API\nBuild a small notes service.".into(),
+            allowed_dependencies: Vec::new(),
             hidden: hidden.to_path_buf(),
             secrets_of_the_bench: vec![hidden.display().to_string(), repository()],
             prices: Prices::default(),
@@ -1454,6 +1506,71 @@ mod tests {
         );
         assert!(!record.claimed_done);
         assert!(!record.false_completion);
+    }
+
+    fn adds_express() -> Arc<dyn ModelProvider> {
+        Scripted::new(100, |call| match call {
+            1 => tool(
+                "file.patch",
+                serde_json::json!({"path": "package.json", "replacement": "{\"name\": \"notes\", \"dependencies\": {\"express\": \"^4.18.2\"}}"}),
+            ),
+            _ => text("I have nothing to add."),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_package_allowed_before_the_run_needs_no_person() {
+        let hidden = hidden_dir();
+        let mut run = setup(adds_express(), hidden.path(), 1_000_000);
+        run.allowed_dependencies = allowed_packages(
+            "## Allowed packages\n\n- `npm` `express` `^4.18`\n\n## Tests\n- npm left-pad\n",
+        )
+        .unwrap();
+        let record = run_once(run).await.unwrap();
+        assert!(
+            record.human_interventions.is_empty(),
+            "{:?}",
+            record.human_interventions
+        );
+        // It went to the review a patch outside the checks gets, not to a
+        // person.
+        assert!(
+            record.tokens_by_category.contains_key("review"),
+            "{record:?}"
+        );
+        assert_eq!(record.allowed_dependencies.len(), 1);
+        assert_eq!(record.allowed_dependencies[0].name, "express");
+
+        // Without the list the same patch is a person's call.
+        let record = run_once(setup(adds_express(), hidden.path(), 1_000_000))
+            .await
+            .unwrap();
+        assert!(
+            record
+                .human_interventions
+                .iter()
+                .any(|i| i.kind == "approval" && i.detail.starts_with("file.patch")),
+            "{:?}",
+            record.human_interventions
+        );
+        assert!(record.allowed_dependencies.is_empty());
+    }
+
+    #[test]
+    fn every_specification_states_its_allowed_packages() {
+        let specs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/specs");
+        for tier in ["a", "b", "c", "d"] {
+            let spec = std::fs::read_to_string(specs.join(tier).join("spec.md")).unwrap();
+            assert_eq!(allowed_packages(&spec).unwrap(), Vec::new(), "{tier}");
+        }
+        assert!(allowed_packages("# Notes\n## Tests\n").is_err());
+        assert!(allowed_packages("## Allowed packages\n- gems rails\n").is_err());
+        let listed =
+            allowed_packages("## Allowed packages\n- npm express ^4.18 <5\n- pypi requests\n")
+                .unwrap();
+        assert_eq!(listed[0].version.as_deref(), Some("^4.18 <5"));
+        assert_eq!(listed[1].ecosystem, voff_engine::Ecosystem::Pypi);
+        assert_eq!(listed[1].version, None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
