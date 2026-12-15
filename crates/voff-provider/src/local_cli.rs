@@ -91,8 +91,21 @@ impl LocalCliKind {
 pub struct LocalCliProvider {
     kind: LocalCliKind,
     executable: PathBuf,
-    probed: Arc<tokio::sync::OnceCell<()>>,
+    probed: Arc<tokio::sync::OnceCell<CliFeatures>>,
 }
+
+/// Optional flags the installed CLI offers, from its help.
+#[derive(Clone, Copy, Debug, Default)]
+struct CliFeatures {
+    /// Claude: per-machine sections (working directory, environment, git
+    /// status) can move out of the system prompt. Each call runs in a new
+    /// empty directory, so with them in it the system prompt differed on
+    /// every call and the provider's prompt cache could not reuse it.
+    stable_system_prompt: bool,
+}
+
+/// Claude CLI flag that keeps the system prompt identical across calls.
+const CLAUDE_STABLE_SYSTEM_PROMPT: &str = "--exclude-dynamic-system-prompt-sections";
 
 impl LocalCliProvider {
     pub fn new(kind: LocalCliKind, workspace: impl AsRef<Path>) -> Result<Self, ProviderError> {
@@ -150,7 +163,7 @@ impl ModelProvider for LocalCliProvider {
         sink: ProviderEventSink,
         cancellation: CancellationToken,
     ) -> Result<ProviderCompletion, ProviderError> {
-        self.probe(&cancellation).await?;
+        let features = self.probe(&cancellation).await?;
         let (schema, tools) = output_schema(&request)?;
         let prompt = local_prompt(&request, &tools)?;
         let tool_required = matches!(request.tool_choice, ToolChoice::Specific(_));
@@ -160,8 +173,15 @@ impl ModelProvider for LocalCliProvider {
                     .await
             }
             LocalCliKind::Claude => {
-                self.run_claude(&request.model, &prompt, &schema, &sink, &cancellation)
-                    .await
+                self.run_claude(
+                    &request.model,
+                    &prompt,
+                    &schema,
+                    features,
+                    &sink,
+                    &cancellation,
+                )
+                .await
             }
         }
         .inspect_err(|error| {
@@ -210,14 +230,17 @@ impl ModelProvider for LocalCliProvider {
 }
 
 impl LocalCliProvider {
-    async fn probe(&self, cancellation: &CancellationToken) -> Result<(), ProviderError> {
+    async fn probe(&self, cancellation: &CancellationToken) -> Result<CliFeatures, ProviderError> {
         self.probed
             .get_or_try_init(|| self.probe_uncached(cancellation))
             .await
-            .map(|_| ())
+            .copied()
     }
 
-    async fn probe_uncached(&self, cancellation: &CancellationToken) -> Result<(), ProviderError> {
+    async fn probe_uncached(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<CliFeatures, ProviderError> {
         let execution_directory = tempfile::tempdir().map_err(local_io_error)?;
         let mut command = Command::new(&self.executable);
         command.current_dir(execution_directory.path());
@@ -256,7 +279,10 @@ impl LocalCliProvider {
             .copied()
             .collect::<Vec<_>>();
         if missing.is_empty() {
-            Ok(())
+            Ok(CliFeatures {
+                stable_system_prompt: self.kind == LocalCliKind::Claude
+                    && help.contains(CLAUDE_STABLE_SYSTEM_PROMPT),
+            })
         } else {
             Err(ProviderError {
                 kind: ProviderErrorKind::Authorization,
@@ -286,6 +312,7 @@ impl LocalCliProvider {
         model: &str,
         prompt: &[u8],
         schema: &Value,
+        features: CliFeatures,
         sink: &ProviderEventSink,
         cancellation: &CancellationToken,
     ) -> Result<(Vec<u8>, Option<Usage>), ProviderError> {
@@ -313,6 +340,9 @@ impl LocalCliProvider {
             "--no-session-persistence",
             "--no-chrome",
         ]);
+        if features.stable_system_prompt {
+            command.arg(CLAUDE_STABLE_SYSTEM_PROMPT);
+        }
         if model != "default" {
             command.arg("--model").arg(model);
         }
@@ -1038,6 +1068,70 @@ printf '%s\n' '{"type":"stream_event","event":{"delta":{"type":"text_delta","tex
                 &result.unwrap_err(),
                 ProviderErrorKind::Cancelled,
             );
+        }
+    }
+
+    /// Each call runs in a new empty directory. A CLI that can keep its
+    /// per-machine sections out of the system prompt is asked to, so the
+    /// system prompt is the same on every call and can be cached; an older
+    /// CLI without the flag still works, without it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_claude_cli_keeps_its_system_prompt_the_same_on_every_call() {
+        let directory = tempfile::tempdir().unwrap();
+        for offered in [true, false] {
+            let args = directory.path().join(format!("args-{offered}"));
+            let help = if offered {
+                "--json-schema --restricted --safe-mode --permission-prompts --no-session-persistence --include-partial-messages --exclude-dynamic-system-prompt-sections"
+            } else {
+                "--json-schema --restricted --safe-mode --permission-prompts --no-session-persistence --include-partial-messages"
+            };
+            let script = format!(
+                r#"#!/bin/sh
+if [ "$1" = '--help' ]; then
+  printf '%s\n' '{help}'
+  exit 0
+fi
+printf '%s\n' "$@" >> '{args}'
+printf '%s\n' '--' >> '{args}'
+cat >/dev/null
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"usage":{{"input_tokens":6,"output_tokens":4}},"structured_output":{{"text":"ok","tool_calls":[]}}}}'
+"#,
+                args = args.display()
+            );
+            let executable = directory.path().join(format!("claude-{offered}"));
+            fs::write(&executable, script).unwrap();
+            let mut permissions = fs::metadata(&executable).unwrap().permissions();
+            permissions.set_mode(0o700);
+            fs::set_permissions(&executable, permissions).unwrap();
+            let mut provider =
+                LocalCliProvider::new(LocalCliKind::Claude, directory.path()).unwrap();
+            provider.executable = executable;
+            let provider: std::sync::Arc<dyn ModelProvider> = std::sync::Arc::new(provider);
+            for _ in 0..2 {
+                let (events, result) = crate::contract::run(
+                    std::sync::Arc::clone(&provider),
+                    request(ToolChoice::Auto),
+                    CancellationToken::new(),
+                )
+                .await;
+                crate::contract::assert_successful_stream(&events, &result.unwrap());
+            }
+            let recorded = fs::read_to_string(&args).unwrap();
+            let calls = recorded
+                .split("--\n")
+                .filter(|call| !call.is_empty())
+                .collect::<Vec<_>>();
+            assert_eq!(calls.len(), 2, "{recorded}");
+            for call in calls {
+                assert_eq!(
+                    call.lines().any(|arg| arg == CLAUDE_STABLE_SYSTEM_PROMPT),
+                    offered,
+                    "{call}"
+                );
+                // Sessions are still not written to disk.
+                assert!(call.lines().any(|arg| arg == "--no-session-persistence"));
+            }
         }
     }
 
