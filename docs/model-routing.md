@@ -55,8 +55,19 @@ certificates or TLS, an `.env` file, a key or certificate file (`.pem`,
 `.key`, `.p12`, `.pfx`, `.crt`, `.jks`), or a CI workflow under
 `.github/workflows`.
 
-Condensing and status summaries are done without a model today; the tier
-is there for when they use one.
+Condensing shortens old tool results in place without a model. With
+`condense_with_model = true` under `[models]` (off by default), it also asks
+the small tier once, each time it condenses, for a summary of the entries it
+shortened. The summary is kept in the first of those entries, marked as
+model-written data, and the call is in the token ledger as `condense`. If
+the call fails, condensing goes on without a summary. Status summaries are
+still done without a model.
+
+```toml
+[models]
+small = "Helper"
+condense_with_model = true
+```
 
 ## Fallbacks and pins
 

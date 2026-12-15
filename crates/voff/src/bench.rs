@@ -120,6 +120,10 @@ pub struct BenchConfig {
     /// tier falls back to the nearest. Empty: every call uses `model`.
     #[serde(default)]
     pub models: BTreeMap<ModelTier, String>,
+    /// Condense long sessions with a small-tier summary as well (voff's
+    /// `condense_with_model`); off unless set.
+    #[serde(default)]
+    pub condense_with_model: bool,
 }
 
 impl BenchConfig {
@@ -579,6 +583,9 @@ pub struct RunRecord {
     pub configured_model: String,
     /// The configured model tiers, by tier.
     pub configured_tiers: BTreeMap<ModelTier, String>,
+    /// Whether condensing also asked the small tier for a summary.
+    #[serde(default)]
+    pub condense_with_model: bool,
     /// Models the provider reported, with how many calls each answered.
     pub reported_models: BTreeMap<String, u64>,
     pub voff_commit: Option<String>,
@@ -1008,6 +1015,7 @@ pub async fn run_once(setup: RunSetup) -> Result<RunRecord> {
             .with_automatic_review(true)
             .with_verified_workflow()
             .with_runtime(setup.config.model.clone(), String::new())
+            .with_model_condense(setup.config.condense_with_model)
             .with_model_routing(setup.config.routing(&provider_id))
             .and_then(|engine| engine.with_safe_workflow(&workspace))
             .and_then(Engine::with_worktrees)
@@ -1235,6 +1243,7 @@ pub async fn run_once(setup: RunSetup) -> Result<RunRecord> {
         provider_version: setup.provider_version.clone(),
         configured_model: setup.config.model.clone(),
         configured_tiers: setup.config.models.clone(),
+        condense_with_model: setup.config.condense_with_model,
         reported_models,
         voff_commit: setup.voff_commit.clone(),
         ending,
@@ -1500,6 +1509,7 @@ mod tests {
                 prices: "prices.toml".into(),
                 max_output_tokens: 4096,
                 models: BTreeMap::new(),
+                condense_with_model: false,
             },
             run: 1,
             provider,
@@ -1719,6 +1729,24 @@ mod tests {
             ["sonnet-x"],
             "{record:?}"
         );
+    }
+
+    #[test]
+    fn the_shipped_bench_configurations_condense_without_a_model() {
+        let configs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/configs");
+        for entry in std::fs::read_dir(&configs).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                let config: BenchConfig =
+                    toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                assert!(!config.condense_with_model, "{}", path.display());
+            }
+        }
+        let on: BenchConfig = toml::from_str(
+            "name = 'x'\nmode = 'team'\nprovider = 'claude'\ncondense_with_model = true\n",
+        )
+        .unwrap();
+        assert!(on.condense_with_model);
     }
 
     #[test]
