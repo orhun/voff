@@ -183,6 +183,51 @@ impl Prices {
         toml::from_str(&text).with_context(|| format!("invalid prices {}", path.display()))
     }
 
+    /// The cost of a run's calls, each model's usage at its own price
+    /// (`""`: the model was not reported, billed as `fallback`). Tokens the
+    /// ledger counted beyond the reported usage (estimated calls) are
+    /// billed at the dearest model used, never below. None if a model has
+    /// no price.
+    #[must_use]
+    pub fn run_cost(
+        &self,
+        by_model: &BTreeMap<String, TokenTotals>,
+        total: &TokenTotals,
+        fallback: &str,
+    ) -> Option<(f64, BTreeMap<String, f64>)> {
+        let mut costs = BTreeMap::new();
+        let mut reported = TokenTotals::default();
+        for (model, usage) in by_model {
+            let model = if model.is_empty() { fallback } else { model };
+            let cost = self.cost(model, usage.input, usage.cached_input, usage.output)?;
+            *costs.entry(model.to_string()).or_insert(0.0) += cost;
+            reported.input += usage.input;
+            reported.cached_input += usage.cached_input;
+            reported.output += usage.output;
+        }
+        let rest = TokenTotals {
+            input: total.input.saturating_sub(reported.input),
+            cached_input: total.cached_input.saturating_sub(reported.cached_input),
+            output: total.output.saturating_sub(reported.output),
+        };
+        if rest.input + rest.output > 0 {
+            let models = if costs.is_empty() {
+                vec![fallback.to_string()]
+            } else {
+                costs.keys().cloned().collect()
+            };
+            let dearest = models
+                .iter()
+                .map(|model| self.cost(model, rest.input, rest.cached_input, rest.output))
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .zip(models)
+                .max_by(|a, b| a.0.total_cmp(&b.0))?;
+            *costs.entry(dearest.1).or_insert(0.0) += dearest.0;
+        }
+        Some((costs.values().sum(), costs))
+    }
+
     /// Billed USD of these tokens at `model`'s price, if it has one.
     #[must_use]
     pub fn cost(&self, model: &str, input: u64, cached_input: u64, output: u64) -> Option<f64> {
@@ -381,6 +426,9 @@ pub struct Meter {
     pub in_flight: AtomicUsize,
     pub calls: AtomicUsize,
     pub models: Mutex<BTreeMap<String, u64>>,
+    /// Reported usage by the model that answered: each call is billed at
+    /// its own model's price.
+    pub usage_by_model: Mutex<BTreeMap<String, TokenTotals>>,
     pub failures: Mutex<Vec<String>>,
     /// Every request's text, kept only to audit what agents were shown.
     pub shown: Mutex<Vec<String>>,
@@ -396,6 +444,7 @@ impl Meter {
             in_flight: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
             models: Mutex::new(BTreeMap::new()),
+            usage_by_model: Mutex::new(BTreeMap::new()),
             failures: Mutex::new(Vec::new()),
             shown: Mutex::new(Vec::new()),
             asked: Arc::new(Mutex::new(Vec::new())),
@@ -448,8 +497,17 @@ impl ModelProvider for Meter {
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         match &result {
             Ok(completion) => {
-                if let Some(model) = completion.usage.as_ref().and_then(|u| u.model.clone()) {
-                    *self.models.lock().await.entry(model).or_default() += 1;
+                if let Some(usage) = &completion.usage {
+                    if let Some(model) = &usage.model {
+                        *self.models.lock().await.entry(model.clone()).or_default() += 1;
+                    }
+                    let mut by_model = self.usage_by_model.lock().await;
+                    let totals = by_model
+                        .entry(usage.model.clone().unwrap_or_default())
+                        .or_default();
+                    totals.input += usage.input_tokens;
+                    totals.cached_input += usage.cached_input_tokens;
+                    totals.output += usage.output_tokens;
                 }
             }
             Err(error) => self.failures.lock().await.push(format!(
@@ -544,6 +602,9 @@ pub struct RunRecord {
     /// Calls the ledger estimated because no usage was reported.
     pub estimated_calls: usize,
     pub billed_cost_usd: Option<f64>,
+    /// The billed cost by model, each at its own price.
+    pub cost_by_model: BTreeMap<String, f64>,
+    /// The models billed, comma-separated.
     pub priced_as: Option<String>,
     /// Where the prices came from.
     pub price_source: String,
@@ -1129,20 +1190,20 @@ pub async fn run_once(setup: RunSetup) -> Result<RunRecord> {
         );
     }
     let reported_models = meter.models.lock().await.clone();
-    let priced_as = reported_models
-        .iter()
-        .max_by_key(|(_, calls)| **calls)
-        .map(|(model, _)| model.clone())
-        .or_else(|| Some(setup.config.model.clone()))
-        .filter(|model| setup.prices.models.contains_key(model));
-    let billed_cost_usd = priced_as.as_ref().and_then(|model| {
-        setup.prices.cost(
-            model,
-            summary.total.input,
-            summary.total.cached_input,
-            summary.total.output,
-        )
-    });
+    let usage_by_model = meter.usage_by_model.lock().await.clone();
+    let priced = setup.prices.run_cost(
+        &usage_by_model,
+        &TokenTotals {
+            input: summary.total.input,
+            cached_input: summary.total.cached_input,
+            output: summary.total.output,
+        },
+        &setup.config.model,
+    );
+    let billed_cost_usd = priced.as_ref().map(|(cost, _)| *cost);
+    let cost_by_model = priced.map(|(_, costs)| costs).unwrap_or_default();
+    let priced_as = (!cost_by_model.is_empty())
+        .then(|| cost_by_model.keys().cloned().collect::<Vec<_>>().join(", "));
 
     let events = repo.events(session).await?;
     let events_text = serde_json::to_string(&events).unwrap_or_default();
@@ -1193,6 +1254,7 @@ pub async fn run_once(setup: RunSetup) -> Result<RunRecord> {
         tokens_by_category: by_category,
         estimated_calls: summary.estimated_calls,
         billed_cost_usd,
+        cost_by_model,
         priced_as,
         price_source: setup.prices.source.clone(),
         model_calls: meter.calls.load(Ordering::SeqCst),
@@ -1613,7 +1675,23 @@ mod tests {
             (ModelTier::Strong, "opus-x".to_string()),
             (ModelTier::Mid, "sonnet-x".to_string()),
         ]);
+        run.prices = toml::from_str(
+            "[models.opus-x]\ninput = 4.0\ncached_input = 0.2\noutput = 20.0\n[models.sonnet-x]\ninput = 2.0\ncached_input = 0.1\noutput = 10.0\n",
+        )
+        .unwrap();
         let record = run_once(run).await.unwrap();
+        // Each model's calls are billed at its own price.
+        assert_eq!(
+            record.cost_by_model.keys().collect::<Vec<_>>(),
+            ["opus-x", "sonnet-x"],
+            "{record:?}"
+        );
+        let opus_calls = record.reported_models["opus-x"] as f64;
+        assert!(
+            (record.cost_by_model["opus-x"] - opus_calls * (100.0 * 4.0 + 10.0 * 20.0) / 1e6).abs()
+                < 1e-12,
+            "{record:?}"
+        );
         // The Team Lead's planning turns ran on opus, the review on sonnet.
         assert!(
             record
@@ -1831,6 +1909,43 @@ mod tests {
         let cost = prices.cost("m", 1_000_000, 500_000, 100_000).unwrap();
         assert!((cost - (2.0 + 0.1 + 2.0)).abs() < 1e-9, "{cost}");
         assert!(prices.cost("unknown", 1, 0, 1).is_none());
+    }
+
+    #[test]
+    fn each_model_is_billed_at_its_own_price() {
+        let prices: Prices = toml::from_str(
+            "[models.opus]\ninput = 4.0\ncached_input = 0.2\noutput = 20.0\n[models.sonnet]\ninput = 2.0\ncached_input = 0.1\noutput = 10.0\n",
+        )
+        .unwrap();
+        let usage = |input, output| TokenTotals {
+            input,
+            cached_input: 0,
+            output,
+        };
+        let by_model = BTreeMap::from([
+            ("opus".to_string(), usage(1_000_000, 0)),
+            ("sonnet".to_string(), usage(1_000_000, 0)),
+        ]);
+        let (cost, costs) = prices
+            .run_cost(&by_model, &usage(2_000_000, 0), "sonnet")
+            .unwrap();
+        assert!((cost - 6.0).abs() < 1e-9, "{cost}");
+        assert!((costs["opus"] - 4.0).abs() < 1e-9);
+        // Tokens the ledger estimated beyond the reported usage are billed
+        // at the dearest model used.
+        let (cost, _) = prices
+            .run_cost(&by_model, &usage(3_000_000, 0), "sonnet")
+            .unwrap();
+        assert!((cost - 10.0).abs() < 1e-9, "{cost}");
+        // Unreported models are billed as the configured one.
+        let unnamed = BTreeMap::from([(String::new(), usage(1_000_000, 0))]);
+        let (cost, _) = prices
+            .run_cost(&unnamed, &usage(1_000_000, 0), "opus")
+            .unwrap();
+        assert!((cost - 4.0).abs() < 1e-9, "{cost}");
+        // A model with no price leaves the cost unknown.
+        let unknown = BTreeMap::from([("haiku".to_string(), usage(1, 1))]);
+        assert!(prices.run_cost(&unknown, &usage(1, 1), "opus").is_none());
     }
 
     #[test]
