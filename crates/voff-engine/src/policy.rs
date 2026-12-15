@@ -118,6 +118,11 @@ pub struct ProjectPolicy {
     /// this file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suggested_commands: Vec<SuggestedCommand>,
+    /// Packages a person allowed: a manifest change that only adds or
+    /// changes these, from the registry and inside their version ranges,
+    /// is not a dependency change. Nothing a model writes reaches this file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_dependencies: Vec<crate::manifests::AllowedDependency>,
 }
 
 /// A build or test command found in a project file, waiting for a person.
@@ -163,6 +168,7 @@ impl Default for ProjectPolicy {
             allowed_commands: Vec::new(),
             questions: None,
             suggested_commands: Vec::new(),
+            allowed_dependencies: Vec::new(),
         }
     }
 }
@@ -1453,8 +1459,8 @@ impl<R: Repository + 'static> Engine<R> {
     }
 
     /// Read the dependency fields a patch to `package.json`, `Cargo.toml`
-    /// or `pyproject.toml` changes. The manifest is clean when they do not
-    /// change; one that cannot be read (no
+    /// or `pyproject.toml` changes. The manifest is clean when every change
+    /// is to a package a person allowed; one that cannot be read (no
     /// workspace, a file or edit that does not apply, a file that does not
     /// parse) stays a dependency change.
     fn read_manifest(
@@ -1504,6 +1510,13 @@ impl<R: Repository + 'static> Engine<R> {
             Ok(changes) => {
                 let needs_person = changes
                     .iter()
+                    .filter(|change| {
+                        !self
+                            .project_policy
+                            .allowed_dependencies
+                            .iter()
+                            .any(|allowed| allowed.covers(change))
+                    })
                     .map(|change| format!("{name} {}", change.describe()))
                     .collect::<Vec<_>>();
                 if needs_person.is_empty() {

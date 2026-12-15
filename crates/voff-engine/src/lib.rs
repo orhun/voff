@@ -31,7 +31,7 @@ pub use ledger::{
     summarize,
 };
 pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
-pub use manifests::Ecosystem;
+pub use manifests::{AllowedDependency, Ecosystem};
 pub use messages::{
     CORRECTION_MILESTONE, DEADLOCK_PREFIX, DEFAULT_MAX_EXCHANGES, DEFAULT_MAX_MESSAGES,
     DEFAULT_MESSAGE_TIMEOUT, DEFAULT_QUESTION_HANDOFFS, PERSON_MESSAGE_NOTE, PING_PONG_PREFIX,

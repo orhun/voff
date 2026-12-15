@@ -3580,6 +3580,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures-util",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml_ng",
