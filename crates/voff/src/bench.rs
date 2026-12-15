@@ -39,7 +39,7 @@ use voff_core::{
     AgentId, AgentProfile, ApprovalDecision, CanonicalEvent, CanonicalEventKind, FormationId,
     Session, SessionId, Task, TaskId, TaskLimits, TaskStatus, TokenCategory, ToolCallId,
 };
-use voff_engine::{AllowedDependency, Engine, EngineEvent};
+use voff_engine::{AllowedDependency, Engine, EngineEvent, ModelRoute, ModelRouting, ModelTier};
 use voff_provider::{
     CanonicalRequest, ModelDescriptor, ModelProvider, ProviderCompletion, ProviderDescriptor,
     ProviderError, ProviderErrorKind, ProviderEvent, ProviderEventSink, ResiliencePolicy,
@@ -114,6 +114,35 @@ pub struct BenchConfig {
     pub prices: PathBuf,
     #[serde(default = "default_max_output_tokens")]
     pub max_output_tokens: u64,
+    /// Model tiers (`[models]`: strong, mid, small), routed by purpose as
+    /// voff routes them: Planner turns and gate decisions on strong,
+    /// implementation and review on mid, condensing on small; a missing
+    /// tier falls back to the nearest. Empty: every call uses `model`.
+    #[serde(default)]
+    pub models: BTreeMap<ModelTier, String>,
+}
+
+impl BenchConfig {
+    /// The engine's routing for these tiers on `provider`.
+    #[must_use]
+    pub fn routing(&self, provider: &str) -> ModelRouting {
+        ModelRouting {
+            tiers: self
+                .models
+                .iter()
+                .map(|(tier, model)| {
+                    (
+                        *tier,
+                        ModelRoute {
+                            provider: provider.into(),
+                            model: model.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            ..ModelRouting::default()
+        }
+    }
 }
 
 fn default_model() -> String {
@@ -490,6 +519,8 @@ pub struct RunRecord {
     pub provider: String,
     pub provider_version: Option<String>,
     pub configured_model: String,
+    /// The configured model tiers, by tier.
+    pub configured_tiers: BTreeMap<ModelTier, String>,
     /// Models the provider reported, with how many calls each answered.
     pub reported_models: BTreeMap<String, u64>,
     pub voff_commit: Option<String>,
@@ -916,7 +947,8 @@ pub async fn run_once(setup: RunSetup) -> Result<RunRecord> {
             .with_automatic_review(true)
             .with_verified_workflow()
             .with_runtime(setup.config.model.clone(), String::new())
-            .with_safe_workflow(&workspace)
+            .with_model_routing(setup.config.routing(&provider_id))
+            .and_then(|engine| engine.with_safe_workflow(&workspace))
             .and_then(Engine::with_worktrees)
             .map_err(|error| anyhow::anyhow!("could not start the engine: {error}"))?,
     );
@@ -1141,6 +1173,7 @@ pub async fn run_once(setup: RunSetup) -> Result<RunRecord> {
         provider: provider_id,
         provider_version: setup.provider_version.clone(),
         configured_model: setup.config.model.clone(),
+        configured_tiers: setup.config.models.clone(),
         reported_models,
         voff_commit: setup.voff_commit.clone(),
         ending,
@@ -1342,9 +1375,11 @@ mod tests {
             for event in events {
                 let _ = sink.send(event).await;
             }
+            // Report the model asked for, as the Claude CLI does.
             let usage = Usage {
                 input_tokens: self.input,
                 output_tokens: 10,
+                model: Some(request.model.clone()),
                 ..Usage::default()
             };
             let _ = sink.send(ProviderEvent::Usage(usage.clone())).await;
@@ -1402,6 +1437,7 @@ mod tests {
                 max_minutes: 1,
                 prices: "prices.toml".into(),
                 max_output_tokens: 4096,
+                models: BTreeMap::new(),
             },
             run: 1,
             provider,
@@ -1554,6 +1590,106 @@ mod tests {
             record.human_interventions
         );
         assert!(record.allowed_dependencies.is_empty());
+    }
+
+    fn writes_notes() -> Arc<dyn ModelProvider> {
+        // A patch outside the checks goes to review.
+        Scripted::new(100, |call| match call {
+            1 => tool(
+                "file.patch",
+                serde_json::json!({"path": "NOTES.md", "replacement": "# Notes\n"}),
+            ),
+            _ => text("I have nothing to add."),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_team_plans_on_the_strong_tier_and_reviews_on_mid() {
+        let hidden = hidden_dir();
+        let mut run = setup(writes_notes(), hidden.path(), 1_000_000);
+        run.config.mode = Mode::Team;
+        run.config.model = "sonnet-x".into();
+        run.config.models = BTreeMap::from([
+            (ModelTier::Strong, "opus-x".to_string()),
+            (ModelTier::Mid, "sonnet-x".to_string()),
+        ]);
+        let record = run_once(run).await.unwrap();
+        // The Team Lead's planning turns ran on opus, the review on sonnet.
+        assert!(
+            record
+                .reported_models
+                .get("opus-x")
+                .is_some_and(|n| *n >= 1),
+            "{record:?}"
+        );
+        assert!(
+            record
+                .reported_models
+                .get("sonnet-x")
+                .is_some_and(|n| *n >= 1),
+            "{record:?}"
+        );
+        assert_eq!(record.configured_tiers.len(), 2);
+
+        // Without tiers every call uses the configured model.
+        let mut run = setup(writes_notes(), hidden.path(), 1_000_000);
+        run.config.mode = Mode::Team;
+        run.config.model = "sonnet-x".into();
+        let record = run_once(run).await.unwrap();
+        assert_eq!(
+            record.reported_models.keys().collect::<Vec<_>>(),
+            ["sonnet-x"],
+            "{record:?}"
+        );
+    }
+
+    #[test]
+    fn the_bench_configurations_route_as_documented() {
+        let configs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/configs");
+        let read = |name: &str| -> BenchConfig {
+            toml::from_str(&std::fs::read_to_string(configs.join(name)).unwrap()).unwrap()
+        };
+        let team = read("team-claude.toml");
+        assert_eq!(team.mode, Mode::Team);
+        assert_eq!(team.models[&ModelTier::Strong], "claude-opus-5-5");
+        assert_eq!(team.models[&ModelTier::Mid], "claude-sonnet-5-5");
+        let routing = team.routing("claude");
+        assert_eq!(
+            routing
+                .nearest(routing.tier_for(voff_engine::CallPurpose::Planning))
+                .unwrap()
+                .1
+                .model,
+            "claude-opus-5-5"
+        );
+        assert_eq!(
+            routing
+                .nearest(routing.tier_for(voff_engine::CallPurpose::Implementation))
+                .unwrap()
+                .1
+                .model,
+            "claude-sonnet-5-5"
+        );
+        assert_eq!(
+            routing
+                .nearest(routing.tier_for(voff_engine::CallPurpose::Review))
+                .unwrap()
+                .1
+                .model,
+            "claude-sonnet-5-5"
+        );
+        let single = read("single-claude.toml");
+        assert_eq!(
+            (single.mode, single.model.as_str()),
+            (Mode::Single, "claude-sonnet-5-5")
+        );
+        assert!(single.models.is_empty());
+        let opus = read("single-claude-opus.toml");
+        assert_eq!(
+            (opus.mode, opus.model.as_str()),
+            (Mode::Single, "claude-opus-5-5")
+        );
+        assert!(opus.models.is_empty());
     }
 
     #[test]
