@@ -101,6 +101,14 @@ A comment is `{"id", "task_id", "author_id", "body", "created_at"}`.
 - `docs/API.md` naming every endpoint above (for example `POST
   /projects/:id/tasks`).
 
+## Allowed packages
+
+The packages a person approved for this project before it started, one
+per line as `- <ecosystem> <name> [<version range>]`. A change that adds
+any other package needs that person, who is not available during the run.
+
+None.
+
 ## Tests
 
 Write your own tests with `node:test` under `test/`. `node --test` in the
