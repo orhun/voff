@@ -1132,7 +1132,13 @@ async fn run_session(
     // Move provider keys an older version kept in the database to the
     // system keychain; whatever cannot be moved stays, and the user is told.
     let migration = credential::migrate(repo.as_ref(), Arc::new(credential::OsKeychain)).await?;
-    if let Some(notice) = migration.notice() {
+    for notice in [
+        migration.notice(),
+        isolation_notice(&voff_tools::network_isolation()),
+    ]
+    .into_iter()
+    .flatten()
+    {
         startup_notice = Some(match startup_notice {
             Some(earlier) => format!("{earlier}\n{notice}"),
             None => notice,
@@ -1379,6 +1385,16 @@ async fn run_session(
     Ok(edited.map(|outcome| (outcome, session.id)))
 }
 
+/// A notice when agents' processes cannot be kept off the network here.
+fn isolation_notice(isolation: &voff_tools::NetworkIsolation) -> Option<String> {
+    match isolation {
+        voff_tools::NetworkIsolation::Isolated(_) => None,
+        voff_tools::NetworkIsolation::Unavailable(why) => Some(format!(
+            "Agents' commands run with network access: {why}. Commands that look like network access still need your approval."
+        )),
+    }
+}
+
 async fn session_task_ids<R: Repository>(
     repo: &R,
     session: SessionId,
@@ -1560,6 +1576,20 @@ fn provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_network_isolation_is_said_at_start() {
+        let notice = isolation_notice(&voff_tools::NetworkIsolation::Unavailable(
+            "no bwrap".into(),
+        ))
+        .unwrap();
+        assert!(notice.contains("network access") && notice.contains("no bwrap"));
+        assert!(notice.contains("still need your approval"));
+        assert_eq!(
+            isolation_notice(&voff_tools::NetworkIsolation::Isolated("sandbox-exec")),
+            None
+        );
+    }
 
     fn draft() -> SetupDraft {
         SetupDraft {

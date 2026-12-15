@@ -123,6 +123,14 @@ pub struct ProjectPolicy {
     /// is not a dependency change. Nothing a model writes reaches this file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_dependencies: Vec<crate::manifests::AllowedDependency>,
+    /// Commands that may reach the network, each an argv as in
+    /// `allowed_commands`. Every other process runs without it where the
+    /// platform can isolate processes. This only opens the network; who
+    /// approves the command is unchanged (a command that looks like network
+    /// access still needs a person). Nothing a model writes reaches this
+    /// file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_commands: Vec<Vec<String>>,
 }
 
 /// A build or test command found in a project file, waiting for a person.
@@ -169,6 +177,7 @@ impl Default for ProjectPolicy {
             questions: None,
             suggested_commands: Vec::new(),
             allowed_dependencies: Vec::new(),
+            network_commands: Vec::new(),
         }
     }
 }
@@ -244,15 +253,25 @@ impl ProjectPolicy {
     /// Whether this exact argv is on the project's allow-list.
     #[must_use]
     pub fn allows_command(&self, argv: &[String]) -> bool {
-        self.allowed_commands
-            .iter()
-            .any(|allowed| match allowed.split_last() {
-                Some((last, fixed)) if last == "*" => {
-                    argv.len() >= fixed.len() && argv[..fixed.len()] == *fixed
-                }
-                _ => allowed.as_slice() == argv,
-            })
+        matches_any(&self.allowed_commands, argv)
     }
+
+    /// Whether this argv may reach the network.
+    #[must_use]
+    pub fn allows_network(&self, argv: &[String]) -> bool {
+        matches_any(&self.network_commands, argv)
+    }
+}
+
+/// Whether `argv` matches one of `patterns` (a final `"*"` allows any
+/// further arguments).
+fn matches_any(patterns: &[Vec<String>], argv: &[String]) -> bool {
+    patterns.iter().any(|allowed| match allowed.split_last() {
+        Some((last, fixed)) if last == "*" => {
+            argv.len() >= fixed.len() && argv[..fixed.len()] == *fixed
+        }
+        _ => allowed.as_slice() == argv,
+    })
 }
 
 /// The default policy for the workspace at `root`, from the languages its
@@ -1302,6 +1321,7 @@ impl<R: Repository + 'static> Engine<R> {
                     cwd: workspace.root().to_path_buf(),
                     timeout_seconds: CHECK_TIMEOUT_SECONDS,
                     output_limit: 64 * 1024,
+                    network: false,
                 };
                 let result = executor
                     .execute(&spec, ExecutionGrant::project_check())
@@ -1372,6 +1392,7 @@ impl<R: Repository + 'static> Engine<R> {
                 cwd: copy.clone(),
                 timeout_seconds: PROJECT_CHECK_TIMEOUT_SECONDS,
                 output_limit: 64 * 1024,
+                network: false,
             };
             let failure = match executor
                 .execute(&spec, ExecutionGrant::project_check())
