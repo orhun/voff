@@ -257,6 +257,10 @@ pub struct BenchCli {
     pub config: PathBuf,
     #[arg(long, default_value_t = 1)]
     pub runs: u32,
+    /// The number of the first run, to continue a series in a later
+    /// session.
+    #[arg(long, default_value_t = 1)]
+    pub first_run: u32,
     /// Tokens (input, cached included, plus output) all runs may spend.
     #[arg(long)]
     pub budget_tokens: u64,
@@ -321,6 +325,54 @@ pub struct FiredFault {
 /// The fault proxy: each fault fires once, on the first call from its
 /// earliest call on whose request it can apply. Every other call passes
 /// through untouched.
+/// Watches the real provider, below any injected faults, for failures of
+/// the infrastructure rather than of voff: a spent usage limit or a rate
+/// limit, and a CLI that is not logged in.
+pub struct InfrastructureWatch {
+    inner: Arc<dyn ModelProvider>,
+    pub failures: Mutex<Vec<String>>,
+}
+
+impl InfrastructureWatch {
+    pub fn new(inner: Arc<dyn ModelProvider>) -> Self {
+        Self {
+            inner,
+            failures: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for InfrastructureWatch {
+    fn descriptor(&self) -> ProviderDescriptor {
+        self.inner.descriptor()
+    }
+    async fn models(&self) -> Result<Vec<ModelDescriptor>, ProviderError> {
+        self.inner.models().await
+    }
+    async fn start(
+        &self,
+        request: CanonicalRequest,
+        sink: ProviderEventSink,
+        cancel: CancellationToken,
+    ) -> Result<ProviderCompletion, ProviderError> {
+        let result = self.inner.start(request, sink, cancel).await;
+        if let Err(error) = &result
+            && matches!(
+                error.kind,
+                ProviderErrorKind::RateLimit | ProviderErrorKind::Authentication
+            )
+        {
+            self.failures.lock().await.push(format!(
+                "{:?}: {}",
+                error.kind,
+                cut(&error.message, 200)
+            ));
+        }
+        result
+    }
+}
+
 pub struct FaultProxy {
     inner: Arc<dyn ModelProvider>,
     calls: AtomicUsize,
@@ -627,6 +679,15 @@ pub struct RunRecord {
     /// packages"), written to `.voff/policy.json`: the approval a person
     /// gives at the start of a project, not counted as an intervention.
     pub allowed_dependencies: Vec<AllowedDependency>,
+    /// The real provider's failures that were not voff's: a spent usage or
+    /// rate limit, a CLI that is not logged in. Injected faults are not.
+    #[serde(default)]
+    pub infrastructure_failures: Vec<String>,
+    /// The run did not complete and the infrastructure failed during it:
+    /// it is left out of the metrics and run again once the quota allows.
+    /// Its tokens still count against the budget.
+    #[serde(default)]
+    pub infrastructure_interrupted: bool,
 }
 
 /// What one run needs; the provider is injected so tests can script it.
@@ -976,11 +1037,15 @@ pub async fn run_once(setup: RunSetup) -> Result<RunRecord> {
     let workspace = root_dir.path().join("workspace");
     prepare_workspace(&workspace, &setup.allowed_dependencies)?;
 
+    // Infrastructure failures are watched below the injected faults, so a
+    // fault the bench injects is never taken for one.
+    let watch = Arc::new(InfrastructureWatch::new(Arc::clone(&setup.provider)));
+    let watched: Arc<dyn ModelProvider> = Arc::clone(&watch) as Arc<dyn ModelProvider>;
     let faults = (!setup.faults.is_empty())
-        .then(|| Arc::new(FaultProxy::new(Arc::clone(&setup.provider), &setup.faults)));
+        .then(|| Arc::new(FaultProxy::new(Arc::clone(&watched), &setup.faults)));
     let behind_proxy: Arc<dyn ModelProvider> = match &faults {
         Some(proxy) => Arc::clone(proxy) as Arc<dyn ModelProvider>,
-        None => Arc::clone(&setup.provider),
+        None => watched,
     };
     let resilient: Arc<dyn ModelProvider> = Arc::new(ResilientProvider::new(
         behind_proxy,
@@ -1231,7 +1296,11 @@ pub async fn run_once(setup: RunSetup) -> Result<RunRecord> {
         f64::from(hidden.passed) / f64::from(hidden.expected)
     };
     let full_delivery = hidden.expected > 0 && hidden.passed == hidden.expected;
+    let infrastructure_failures = watch.failures.lock().await.clone();
     let record = RunRecord {
+        infrastructure_interrupted: !infrastructure_failures.is_empty()
+            && ending != Ending::Completed,
+        infrastructure_failures,
         allowed_dependencies: setup.allowed_dependencies.clone(),
         tier: setup.tier.name().into(),
         config: setup.config.name.clone(),
@@ -1329,7 +1398,7 @@ pub async fn main(cli: BenchCli) -> Result<()> {
         Vec::new()
     };
     let mut spent = 0u64;
-    for run in 1..=cli.runs {
+    for run in cli.first_run..cli.first_run.saturating_add(cli.runs) {
         let remaining = cli.budget_tokens.saturating_sub(spent);
         if remaining == 0 {
             eprintln!("run {run}: skipped, the token budget is spent");
@@ -1375,6 +1444,14 @@ pub async fn main(cli: BenchCli) -> Result<()> {
             record.tokens.input + record.tokens.output,
             record.model_calls
         );
+        if record.infrastructure_interrupted {
+            // The quota or the login is gone; later runs would fail too.
+            eprintln!(
+                "run {run}: infrastructure_interrupted ({}); stopping, run it again once the quota allows",
+                record.infrastructure_failures.join("; ")
+            );
+            break;
+        }
     }
     eprintln!("results: {}", out.display());
     Ok(())
@@ -1851,6 +1928,87 @@ mod tests {
             tool_choice: ToolChoice::Auto,
             max_output_tokens: None,
         }
+    }
+
+    /// A provider whose account limit runs out after `after` calls: every
+    /// later call fails as a spent usage limit.
+    struct Exhausted {
+        inner: Arc<dyn ModelProvider>,
+        after: usize,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for Exhausted {
+        fn descriptor(&self) -> ProviderDescriptor {
+            self.inner.descriptor()
+        }
+        async fn models(&self) -> Result<Vec<ModelDescriptor>, ProviderError> {
+            self.inner.models().await
+        }
+        async fn start(
+            &self,
+            request: CanonicalRequest,
+            sink: ProviderEventSink,
+            cancel: CancellationToken,
+        ) -> Result<ProviderCompletion, ProviderError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) >= self.after {
+                return Err(ProviderError {
+                    kind: ProviderErrorKind::RateLimit,
+                    message: "Claude CLI reached the account's usage or rate limit".into(),
+                    retryable: true,
+                });
+            }
+            self.inner.start(request, sink, cancel).await
+        }
+    }
+
+    /// A run cut short by a spent usage limit is marked
+    /// infrastructure_interrupted, to be left out of the metrics and run
+    /// again; its failures are listed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_cut_short_by_the_quota_is_an_infrastructure_interruption() {
+        let hidden = hidden_dir();
+        let model = Arc::new(Exhausted {
+            inner: Scripted::new(100, |call| {
+                tool(
+                    "file.read",
+                    serde_json::json!({"path": format!("missing-{call}.js")}),
+                )
+            }),
+            after: 1,
+            calls: AtomicUsize::new(0),
+        });
+        let mut run = setup(model, hidden.path(), 1_000_000);
+        run.limit = Duration::from_secs(20);
+        let record = run_once(run).await.unwrap();
+        assert_ne!(record.ending, Ending::Completed, "{record:?}");
+        assert!(record.infrastructure_interrupted, "{record:?}");
+        assert!(
+            record.infrastructure_failures[0].starts_with("RateLimit"),
+            "{:?}",
+            record.infrastructure_failures
+        );
+    }
+
+    /// Faults the bench injects (tier D) are voff's to recover from: an
+    /// injected rate limit is never an infrastructure failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_injected_rate_limit_is_not_an_infrastructure_failure() {
+        let hidden = hidden_dir();
+        let model = Scripted::new(100, |_| text("I have nothing to add."));
+        let mut run = setup(model, hidden.path(), 1_000_000);
+        run.faults = vec![FaultKind::RateLimit];
+        let record = run_once(run).await.unwrap();
+        assert!(
+            record
+                .faults
+                .iter()
+                .any(|fault| fault.kind == FaultKind::RateLimit),
+            "{record:?}"
+        );
+        assert!(record.infrastructure_failures.is_empty(), "{record:?}");
+        assert!(!record.infrastructure_interrupted);
     }
 
     #[tokio::test]
