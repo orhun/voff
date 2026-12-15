@@ -2596,6 +2596,8 @@ impl<R: Repository + 'static> Engine<R> {
             return Ok(approval);
         }
         if decision == ApprovalDecision::Denied {
+            // Tell the agent which rule asked for a person and why.
+            Box::pin(self.explain_person_denial(&approval, false)).await?;
             self.transition(approval.task_id, TaskStatus::Blocked)
                 .await?;
             self.close_pending_approvals(approval.task_id).await?;
