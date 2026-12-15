@@ -463,6 +463,83 @@ fn pypi(text: &str) -> Result<Declared, String> {
     Ok(declared)
 }
 
+/// One package a person allowed in `.voff/policy.json`
+/// (`allowed_dependencies`): a change that adds or changes only allowed
+/// packages, from the registry and inside their version ranges, needs no
+/// person. Nothing a model writes reaches that file.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowedDependency {
+    pub ecosystem: Ecosystem,
+    pub name: String,
+    /// A version range (`^4.18`, `>=2.0, <3`); any version without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+impl AllowedDependency {
+    /// Whether this entry covers `change`. Removals, overrides, patches and
+    /// sources other than the registry are never covered.
+    #[must_use]
+    pub fn covers(&self, change: &DependencyChange) -> bool {
+        let Some(after) = &change.after else {
+            return false;
+        };
+        let same_name = match self.ecosystem {
+            Ecosystem::Pypi => normalize_python_name(&self.name) == change.name,
+            Ecosystem::Npm | Ecosystem::Cargo => self.name == change.name,
+        };
+        self.ecosystem == change.ecosystem
+            && same_name
+            && after.registry
+            && self
+                .version
+                .as_deref()
+                .is_none_or(|range| within_range(range, &after.text))
+    }
+}
+
+/// Whether every version `requested` admits is inside `allowed`: its
+/// lowest version must match, and it must have an upper bound unless it is
+/// a caret, tilde, bare or exact requirement (which are bounded).
+#[must_use]
+pub fn within_range(allowed: &str, requested: &str) -> bool {
+    let Ok(range) = semver::VersionReq::parse(allowed) else {
+        return false;
+    };
+    let requested = requested.trim();
+    if requested.is_empty() || requested.contains("||") || requested.contains('*') {
+        return false;
+    }
+    if requested.contains('>') && !requested.contains('<') {
+        return false;
+    }
+    // The first version in the requirement, before which only operators
+    // may stand.
+    let Some(start) = requested.find(|c: char| c.is_ascii_digit()) else {
+        return false;
+    };
+    if !requested[..start]
+        .chars()
+        .all(|c| matches!(c, '^' | '~' | '=' | '>' | 'v' | ' '))
+    {
+        return false;
+    }
+    let digits = requested[start..]
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('.');
+    let mut parts = digits.split('.').collect::<Vec<_>>();
+    if parts.len() > 3 || parts.iter().any(|part| part.is_empty()) {
+        return false;
+    }
+    while parts.len() < 3 {
+        parts.push("0");
+    }
+    semver::Version::parse(&parts.join(".")).is_ok_and(|lowest| range.matches(&lowest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,5 +690,57 @@ hypothesis = { version = "^6.0" }
         );
         // An unreadable old file is as unreadable as a new one.
         assert!(dependency_changes(Ecosystem::Npm, Some("{"), "{}").is_err());
+    }
+
+    fn change(ecosystem: Ecosystem, name: &str, text: &str) -> DependencyChange {
+        DependencyChange {
+            ecosystem,
+            section: "dependencies".into(),
+            name: name.into(),
+            before: None,
+            after: Some(Requirement {
+                text: text.into(),
+                registry: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn an_allowed_entry_covers_its_package_inside_its_range_only() {
+        let express = AllowedDependency {
+            ecosystem: Ecosystem::Npm,
+            name: "express".into(),
+            version: Some("^4.18".into()),
+        };
+        assert!(express.covers(&change(Ecosystem::Npm, "express", "^4.18.2")));
+        assert!(express.covers(&change(Ecosystem::Npm, "express", "4.19.0")));
+        assert!(!express.covers(&change(Ecosystem::Npm, "express", "^5.0.0")));
+        assert!(!express.covers(&change(Ecosystem::Npm, "express", "^4.0.0")));
+        assert!(!express.covers(&change(Ecosystem::Npm, "express", ">=4.18.0")));
+        assert!(!express.covers(&change(Ecosystem::Npm, "express", "latest")));
+        assert!(!express.covers(&change(Ecosystem::Npm, "express", "*")));
+        assert!(!express.covers(&change(Ecosystem::Npm, "koa", "^4.18.2")));
+        assert!(!express.covers(&change(Ecosystem::Cargo, "express", "4.18.2")));
+        let mut removal = change(Ecosystem::Npm, "express", "^4.18.2");
+        removal.after = None;
+        assert!(!express.covers(&removal));
+        let mut git = change(Ecosystem::Npm, "express", "^4.18.2");
+        git.after.as_mut().unwrap().registry = false;
+        assert!(!express.covers(&git));
+
+        let any = AllowedDependency {
+            ecosystem: Ecosystem::Pypi,
+            name: "Flask_Login".into(),
+            version: None,
+        };
+        assert!(any.covers(&change(Ecosystem::Pypi, "flask-login", ">=0.6")));
+        let ranged = AllowedDependency {
+            ecosystem: Ecosystem::Pypi,
+            name: "requests".into(),
+            version: Some(">=2.28, <3".into()),
+        };
+        assert!(ranged.covers(&change(Ecosystem::Pypi, "requests", ">=2.31,<3")));
+        assert!(!ranged.covers(&change(Ecosystem::Pypi, "requests", ">=2.0,<3")));
+        assert!(!ranged.covers(&change(Ecosystem::Pypi, "requests", ">=2.31")));
     }
 }
