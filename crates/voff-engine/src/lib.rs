@@ -3962,6 +3962,7 @@ impl<R: Repository + 'static> Engine<R> {
             CanonicalEventKind::ProviderStarted => "provider_started",
             CanonicalEventKind::Escalated { .. } => "escalated",
             CanonicalEventKind::AwaitingHumanDecision { .. } => "awaiting_human_decision",
+            CanonicalEventKind::PersonApprovalRequested { .. } => "person_approval_requested",
             CanonicalEventKind::ActionsQueued { .. } => "actions_queued",
             CanonicalEventKind::ProviderCompleted => "provider_completed",
             CanonicalEventKind::ProviderFailed(_) => "request_or_task_failed",

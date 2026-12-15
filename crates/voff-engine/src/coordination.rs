@@ -386,6 +386,23 @@ impl<R: Repository + 'static> Engine<R> {
         rule: &str,
     ) -> Result<(), EngineError> {
         let events = self.session_log().await?;
+        // Say which rule and category, once per approval, so the person can
+        // decide it where approvals are shown.
+        let requested = events.iter().any(|event| {
+            matches!(&event.kind, CanonicalEventKind::PersonApprovalRequested { approval: id, .. }
+                if *id == approval.id)
+        });
+        if !requested {
+            self.record(
+                Some(task.id),
+                CanonicalEventKind::PersonApprovalRequested {
+                    approval: approval.id,
+                    rule: rule.to_string(),
+                    category: policy::rule_category(rule),
+                },
+            )
+            .await?;
+        }
         let announced = events
             .iter()
             .rev()

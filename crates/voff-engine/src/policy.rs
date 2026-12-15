@@ -1061,7 +1061,7 @@ pub fn person_category(facts: &ActionFacts) -> Option<ActionCategory> {
 /// The category of a person-only rule. Rules without a category of their
 /// own (an action Voff cannot read or does not know, repository setup,
 /// weakening a started milestone's gates) count as irreversible changes.
-fn rule_category(rule: &str) -> ActionCategory {
+pub(super) fn rule_category(rule: &str) -> ActionCategory {
     match rule {
         "person: writes outside the workspace" => ActionCategory::OutsideWorkspace,
         "person: secrets" => ActionCategory::Secrets,
@@ -1679,6 +1679,40 @@ fn person_advice(rule: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_person_rule_names_a_category() {
+        let person_rules = RULES
+            .iter()
+            .filter(|(_, _, route)| *route == Route::Person)
+            .map(|(rule, _, _)| *rule)
+            .collect::<Vec<_>>();
+        assert_eq!(person_rules.len(), 8);
+        for rule in person_rules {
+            assert_ne!(rule_category(rule), ActionCategory::None, "{rule}");
+        }
+        for (rule, category) in [
+            (
+                "person: writes outside the workspace",
+                ActionCategory::OutsideWorkspace,
+            ),
+            ("person: secrets", ActionCategory::Secrets),
+            ("person: dependency change", ActionCategory::Dependency),
+            ("person: network access", ActionCategory::Network),
+            ("person: deletion", ActionCategory::Deletion),
+            (
+                "person: repository setup or delivery to the user's branch",
+                ActionCategory::Deploy,
+            ),
+            ("person: unreadable action", ActionCategory::Irreversible),
+            (
+                "person: removes or changes a gate check of a started milestone",
+                ActionCategory::Irreversible,
+            ),
+        ] {
+            assert_eq!(rule_category(rule), category, "{rule}");
+        }
+    }
 
     #[test]
     fn security_sensitive_paths_are_recognized() {
