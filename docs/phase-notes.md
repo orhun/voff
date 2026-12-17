@@ -242,7 +242,7 @@ has not run against a real provider (Phase 5, item 2).
 
 ## Carried from Phase 4 to Phase 5
 
-### 1. Measure billed cost, not raw characters
+### 1. Measure billed cost, not raw characters — closed in Phase 5
 
 The token limits compare raw input characters (and tokens estimated from
 them). The static prompt and tool schemas are a prefix providers can cache,
@@ -253,7 +253,7 @@ cached tool schema, and its limit was raised to 1.5% for it.
 - **Phase 5:** the token measure should be the billed cost, with cached
   input priced separately, measured with a real provider's usage.
 
-### 2. A real provider for the three-milestone project
+### 2. A real provider for the three-milestone project — open
 
 Only EXP-6 has run against a real provider. The Claude CLI started a
 fresh process per call with no session persistence, so it reported no
@@ -265,7 +265,7 @@ adds its own instructions to every call.
   that caches prompts (an API provider), and compare billed cost per
   milestone with the scripted estimate.
 
-### 3. The small tier has no caller yet
+### 3. The small tier has no caller yet — partly closed in Phase 5
 
 Model routing sends condensing and status summaries to the small tier, but
 neither makes a model call today: condensing is mechanical and status
@@ -273,4 +273,87 @@ summaries are written by Voff.
 
 - **Phase 5:** decide whether condensing should summarize with a model;
   if it does, route it to the small tier and add it to the ledger.
+
+## Phase 5: closed as partial (tag `phase-5-partial`)
+
+Phase 5 was closed before its benchmark was complete, so that every phase
+could be proposed to main in one pull request. Its acceptance criteria are
+not all met.
+
+### Done
+
+- **Benchmark infrastructure (A1–A4).**
+  - Specifications for tiers A to D (`bench/specs`), with hidden
+    acceptance tests (`bench/hidden`) committed before any run. They are
+    kept outside the run's workspace, and tests prove agents cannot see
+    or read them.
+  - `voff bench <tier>` runs voff with no person in the loop and judges
+    the result with the hidden tests.
+  - Each run records completion, full delivery, false completion, silent
+    stalls, interventions, tokens by category, model calls and duration.
+  - Billed cost uses prices from `bench/prices.toml`, with cached input
+    and each model at its own price (Phase 4, item 1).
+  - Single-agent and team configurations, routed by model tier.
+- **Package policy.**
+  - A manifest change counts as a dependency change only when its
+    dependency fields change.
+  - `allowed_dependencies` in `.voff/policy.json` lets a person approve
+    packages up front.
+  - A person's denial tells the agent the rule, the subject and how to
+    avoid it, and the same request sent again is stopped.
+- **Security (B1–B4).**
+  - Provider keys move from SQLite to the system keychain, verified
+    before the SQLite copy is removed.
+  - Agents' processes run without the network by default (`sandbox-exec`
+    on macOS, `bwrap` on Linux), except commands named in
+    `network_commands`.
+  - Actions only a person may approve are shown in the TUI with their
+    rule and category.
+  - Only a rejected assumption can reopen a completed root.
+- **Small tier (B5).** Condensing can ask the small tier for a summary
+  (`condense_with_model`, off by default).
+- **CLI prompt cache (B6).** The Claude CLI is asked to keep per-machine
+  sections out of its system prompt, so that prompt is the same on every
+  call. Resuming CLI sessions was not turned on. See
+  `docs/design/cli-prompt-cache.md`.
+- **Infrastructure interruptions.**
+  - A spent usage limit or a lost CLI login is reported as such.
+  - A bench run cut short by one is marked `infrastructure_interrupted`,
+    left out of the metrics and run again.
+- **Trial runs.**
+  - Tier A, single agent and team, all hidden tests passing
+    (`bench/results/a-*.jsonl`).
+  - Tier C, team and single agent, once each (`bench/results/c-*.jsonl`).
+
+### Not done
+
+- **The full benchmark (C1–C3) did not run.**
+  - Missing: five runs per tier and configuration, the B5 comparison
+    (`condense_with_model` on and off), the Opus-only single agent,
+    `bench/phase5-result.json` and `docs/benchmark-results.md`.
+- **The tier C results are not valid.**
+  - Both runs say they completed, with all 17 structure tests passing
+    and every server test failing (team 105/200, single 17/200).
+  - The single agent's code, copied during the run, passes all 200
+    hidden tests when run by hand, also in a copy of the delivered
+    workspace. The hidden tests evidently never connected to the server
+    during the run, and the cause was not found.
+  - Next step: record each failing hidden test with its message and the
+    server's stderr, keep the workspace of any false completion, and run
+    one tier C run again.
+- **Root acceptance is still structural.**
+  - Each criterion needs a cited artifact and an explanation; nothing
+    checks "every requirement of the specification is implemented"
+    against the specification.
+  - Next step: an independent verifier and traceability from
+    requirements to evidence.
+- **The effect of B6 on caching is not measured.**
+  - Tier C runs with the flag on read 17.6% (team) and 21.8% (single) of
+    their input from the cache.
+  - The tier A trial without the flag read 16–17%.
+  - The tiers differ, so this is not a measurement of B6.
+- **No acceptance criterion of the benchmark is proven:**
+  - no false completions;
+  - the team beating the single agent on tier C;
+  - recovery from most injected faults on tier D.
 
