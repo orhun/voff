@@ -267,7 +267,8 @@ pub struct BenchCli {
     /// The bench directory: specs, hidden tests, prices and results.
     #[arg(long, default_value = "bench")]
     pub bench_dir: PathBuf,
-    /// Keep each run's workspace instead of deleting it.
+    /// Keep each run's workspace instead of deleting it. A falsely
+    /// completed run's workspace is always kept.
     #[arg(long)]
     pub keep: bool,
 }
@@ -1296,6 +1297,8 @@ pub async fn run_once(setup: RunSetup) -> Result<RunRecord> {
         f64::from(hidden.passed) / f64::from(hidden.expected)
     };
     let full_delivery = hidden.expected > 0 && hidden.passed == hidden.expected;
+    let false_completion = claimed_done && !full_delivery;
+    let keep_workspace = keeps_workspace(setup.keep, false_completion);
     let infrastructure_failures = watch.failures.lock().await.clone();
     let record = RunRecord {
         infrastructure_interrupted: !infrastructure_failures.is_empty()
@@ -1319,7 +1322,7 @@ pub async fn run_once(setup: RunSetup) -> Result<RunRecord> {
         completion_rate,
         full_delivery,
         claimed_done,
-        false_completion: claimed_done && !full_delivery,
+        false_completion,
         hidden,
         silent_stalls,
         max_idle_seconds: max_idle.as_secs_f64(),
@@ -1341,12 +1344,20 @@ pub async fn run_once(setup: RunSetup) -> Result<RunRecord> {
         recovery_rate,
         contaminated: !contamination.is_empty(),
         contamination,
-        workspace: setup.keep.then(|| workspace.display().to_string()),
+        workspace: keep_workspace.then(|| workspace.display().to_string()),
     };
-    if setup.keep {
+    if keep_workspace {
         let _ = root_dir.keep();
     }
     Ok(record)
+}
+
+/// Whether a run's workspace outlives it: when `--keep` asks for it, and
+/// after a false completion, so it can be inspected. Only then is its path
+/// written to the results; a deleted workspace's path says nothing and
+/// names this machine.
+fn keeps_workspace(keep: bool, false_completion: bool) -> bool {
+    keep || false_completion
 }
 
 fn command_line(program: &str, args: &[&str]) -> Option<String> {
@@ -1602,6 +1613,34 @@ mod tests {
             voff_commit: None,
             poll: Duration::from_millis(50),
             limit: Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn a_workspace_is_kept_only_when_asked_or_after_a_false_completion() {
+        assert!(!keeps_workspace(false, false));
+        assert!(keeps_workspace(true, false));
+        assert!(keeps_workspace(false, true));
+        assert!(keeps_workspace(true, true));
+    }
+
+    /// The results name a workspace only when it is kept: a deleted one's
+    /// path would only name this machine.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_results_name_the_workspace_only_when_it_is_kept() {
+        let hidden = hidden_dir();
+        for keep in [false, true] {
+            let model = Scripted::new(100, |_| text("I have nothing to add."));
+            let mut run = setup(model, hidden.path(), 1_000_000);
+            run.keep = keep;
+            let record = run_once(run).await.unwrap();
+            assert!(!record.false_completion);
+            assert_eq!(record.workspace.is_some(), keep, "{:?}", record.workspace);
+            if let Some(workspace) = record.workspace {
+                let workspace = PathBuf::from(workspace);
+                assert!(workspace.is_dir());
+                std::fs::remove_dir_all(workspace.parent().unwrap()).unwrap();
+            }
         }
     }
 
