@@ -191,6 +191,13 @@ impl<R: Repository> Repository for Counting<R> {
     ) -> Result<Task, RepositoryError> {
         self.inner.transition_task_with_event(id, to, event).await
     }
+    async fn reopen_task_with_event(
+        &self,
+        id: TaskId,
+        event: CanonicalEvent,
+    ) -> Result<Task, RepositoryError> {
+        self.inner.reopen_task_with_event(id, event).await
+    }
     async fn append_transcript(&self, entry: TranscriptEntry) -> Result<(), RepositoryError> {
         self.inner.append_transcript(entry).await
     }

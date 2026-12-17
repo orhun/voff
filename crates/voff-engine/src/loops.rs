@@ -195,6 +195,112 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(true)
     }
 
+    /// Tell the task why a person's approval was needed and what to do
+    /// instead, once per approval. `repeat`: Voff stopped the proposal itself
+    /// because it repeats a request a person already denied in this run.
+    pub(super) async fn explain_person_denial(
+        &self,
+        approval: &Approval,
+        repeat: bool,
+    ) -> Result<(), EngineError> {
+        let location = format!("person.denied:{}", approval.id);
+        if self
+            .session_artifacts()
+            .await?
+            .iter()
+            .any(|artifact| artifact.location == location)
+        {
+            return Ok(());
+        }
+        let Some(reason) = Box::pin(self.person_reason(approval)).await else {
+            return Ok(());
+        };
+        let feedback = if repeat {
+            format!(
+                "Voff stopped this {action}: it repeats a request a person already denied in this run. It needs a person's approval under the policy rule \"{rule}\" because {cause}. Nothing was executed and no person was asked again. {advice}\n{marker}",
+                action = approval.action,
+                rule = reason.rule,
+                cause = reason.cause,
+                advice = reason.advice,
+                marker = reason.marker(),
+            )
+        } else {
+            format!(
+                "A person denied this {action}. It needed a person's approval under the policy rule \"{rule}\" because {cause}. {advice} Do not propose the same change again: Voff stops a repeat without asking.\n{marker}",
+                action = approval.action,
+                rule = reason.rule,
+                cause = reason.cause,
+                advice = reason.advice,
+                marker = reason.marker(),
+            )
+        };
+        Box::pin(self.publish_artifact(Artifact {
+            id: ArtifactId::new(),
+            producer: approval.task_id,
+            kind: "workflow_feedback".into(),
+            location,
+            digest: String::new(),
+            preview: feedback.clone(),
+        }))
+        .await?;
+        Box::pin(self.record(
+            Some(approval.task_id),
+            CanonicalEventKind::ProviderWarning(feedback),
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// Stop, without asking anyone, an action only a person may approve
+    /// when a person already denied the same request (the same rule, for
+    /// the same files or command) in this run, by any of its tasks: a
+    /// reworded patch or another task's attempt is the same request. The
+    /// reporting lead decides the next step. True if stopped.
+    pub(super) async fn stop_repeated_person_request(
+        &self,
+        task: &Task,
+        approval: &Approval,
+    ) -> Result<bool, EngineError> {
+        let Some(reason) = Box::pin(self.person_reason(approval)).await else {
+            return Ok(false);
+        };
+        let marker = reason.marker();
+        let tasks = self.session_tasks().await?;
+        let run = run_root(task.id, &tasks);
+        let denied_before = self.session_artifacts().await?.iter().any(|artifact| {
+            artifact.kind == "workflow_feedback"
+                && artifact.location.starts_with("person.denied:")
+                && artifact.preview.contains(&marker)
+                && run_root(artifact.producer, &tasks) == run
+        });
+        if !denied_before {
+            return Ok(false);
+        }
+        Box::pin(self.explain_person_denial(approval, true)).await?;
+        Box::pin(self.decide_approval(approval.id, ApprovalDecision::Denied)).await?;
+        Box::pin(self.record(
+            Some(task.id),
+            CanonicalEventKind::RevisionStopped(format!(
+                "The proposal repeats a request a person already denied ({}). Nothing was executed.",
+                reason.rule
+            )),
+        ))
+        .await?;
+        if self.automatic_review {
+            Box::pin(self.record(
+                Some(task.id),
+                CanonicalEventKind::WorkRecoveryRequested {
+                    reason: format!(
+                        "The {} proposal repeats a request a person already denied in this run: {} because {}. Nothing was executed. {}",
+                        approval.action, reason.rule, reason.cause, reason.advice
+                    ),
+                },
+            ))
+            .await?;
+        }
+        Ok(true)
+    }
+
     /// Whether this task's action was already rejected, either with the same
     /// arguments or for the same reason: rewording a rejected proposal does
     /// not make it a different step.
@@ -297,4 +403,20 @@ impl<R: Repository + 'static> Engine<R> {
         }
         Ok(())
     }
+}
+
+/// The root task of `task`'s run.
+fn run_root(task: TaskId, tasks: &[Task]) -> TaskId {
+    let mut current = task;
+    for _ in 0..=tasks.len() {
+        let Some(found) = tasks.iter().find(|candidate| candidate.id == current) else {
+            break;
+        };
+        match (found.parent, found.retry_of) {
+            (Some(parent), _) => current = parent,
+            (None, Some(previous)) => current = previous,
+            (None, None) => break,
+        }
+    }
+    current
 }

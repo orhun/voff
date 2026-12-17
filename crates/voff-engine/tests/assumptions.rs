@@ -606,6 +606,116 @@ async fn a_rejected_assumption_reopens_a_completed_root_for_the_affected_work_on
     );
 }
 
+/// Phase 5 B4: nothing but a rejected assumption reopens a completed
+/// root. Every other way to start, retry, schedule or move a task leaves it
+/// Completed; the rejection then reopens it.
+#[tokio::test]
+async fn only_a_rejected_assumption_reopens_a_completed_root() {
+    let f = fixture(Options::default(), move |c| match (&c.kind, c.agent) {
+        (Kind::Work, "Api") if objective(c.task).starts_with("Re-verify") => {
+            Some(match own_artifacts(c, "test_report").last() {
+                None => test_call(c),
+                Some(report) => complete(c, &[report.id]),
+            })
+        }
+        (Kind::Work, "Api") if c.nth == 0 => Some(send(serde_json::json!({
+            "kind": "question",
+            "body": "Should value be a number or a string?",
+            "blocking": true
+        }))),
+        (Kind::Work, "Lead") if c.nth > 0 => unanswered(c).map(|id| {
+            send(assume(
+                &id,
+                "Use a number.",
+                "The shared contract writes value=1, a number.",
+            ))
+        }),
+        _ => None,
+    })
+    .await;
+    let root = f.start("Build the app").await;
+    f.settle().await;
+    assert_eq!(
+        f.status(root.id).await,
+        TaskStatus::Completed,
+        "{}",
+        f.dump().await
+    );
+    let reopened = |events: &[CanonicalEvent]| {
+        events.iter().any(|e| {
+            e.task_id == Some(root.id)
+                && matches!(
+                    e.kind,
+                    CanonicalEventKind::TaskTransition {
+                        from: TaskStatus::Completed,
+                        ..
+                    }
+                )
+        })
+    };
+
+    // Every other way in. A retry is a new attempt: the completed root
+    // itself does not move.
+    let retry = f.engine.retry_task(root.id).await.unwrap();
+    assert_ne!(retry.id, root.id);
+    f.engine.cancel_task(retry.id).await.unwrap();
+    assert_eq!(f.status(root.id).await, TaskStatus::Completed);
+    assert!(f.engine.mark_ready(root.id).await.is_err());
+    let _ = f.engine.run_task(root.id).await;
+    let _ = f.engine.run_task_and_schedule(root.id, 3).await;
+    let _ = f.engine.cancel_task(root.id).await;
+    f.engine.coordinate_pending().await.unwrap();
+    let _ = f.engine.run_until_idle_bounded(3).await;
+    f.settle().await;
+    // Nor the store's own transition, whatever the status asked for.
+    for to in [
+        TaskStatus::Queued,
+        TaskStatus::Ready,
+        TaskStatus::Running,
+        TaskStatus::WaitingApproval,
+        TaskStatus::WaitingMessage,
+        TaskStatus::Blocked,
+        TaskStatus::Failed,
+        TaskStatus::Cancelled,
+    ] {
+        let event = CanonicalEvent {
+            id: EventId::new(),
+            session_id: f.session,
+            task_id: Some(root.id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::TaskTransition {
+                from: TaskStatus::Completed,
+                to,
+            },
+        };
+        assert!(
+            f.repo
+                .transition_task_with_event(root.id, to, event)
+                .await
+                .is_err(),
+            "{to:?}"
+        );
+    }
+    assert_eq!(f.status(root.id).await, TaskStatus::Completed);
+    assert!(!reopened(&f.events().await), "{}", f.dump().await);
+
+    // The rejected assumption does.
+    let decision = f
+        .events()
+        .await
+        .into_iter()
+        .find_map(|e| match e.kind {
+            CanonicalEventKind::MessageSent { message } if message.assumption => Some(message.id),
+            _ => None,
+        })
+        .expect("no assumption was made");
+    f.engine
+        .reject_assumption(decision, "value is a string.")
+        .await
+        .unwrap();
+    assert!(reopened(&f.events().await));
+}
+
 /// A stopped plan does not reopen: rejecting its assumption is refused.
 #[tokio::test]
 async fn an_assumption_of_a_cancelled_plan_cannot_be_rejected() {

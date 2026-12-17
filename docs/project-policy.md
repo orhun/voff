@@ -30,6 +30,21 @@ neither read nor change it, and nothing in it comes from a model.
   arguments.
 - **`max_patch_lines`**: The most changed lines one patch set may contain.
   The default is 400.
+- **`network_commands`**: Commands that may reach the network, each an
+  argv as in `allowed_commands`. Every other process an agent runs, and
+  every check and gate, runs without the network: on macOS under
+  `sandbox-exec`, on Linux under `bwrap --unshare-net`. Loopback and
+  local sockets stay open, so a project's own test server works. Listing
+  a command here only opens the network for it; who approves it does not
+  change (a command that looks like network access still needs you). If
+  the platform cannot isolate processes (no `bwrap` on Linux, another
+  operating system), Voff says so at start and processes run with the
+  network; network-looking commands still go to you.
+- **`allowed_dependencies`**: Packages you allowed: a manifest change that
+  only adds or changes these, from the registry and inside their version
+  ranges, needs no approval. Each entry is
+  `{"ecosystem": "npm" | "cargo" | "pypi", "name": "...", "version": "^4.18"}`;
+  `version` is optional.
 
 Checks run before the approval lock is taken, so a slow check does
 not hold up other agents' approvals. Under the lock Voff only compares

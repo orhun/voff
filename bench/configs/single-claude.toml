@@ -1,0 +1,9 @@
+# One agent with a worker's tools (read, search, patch, test) and no
+# delegation, on the team's implementation tier (Sonnet) and provider, so
+# the two compare fairly. The team is only worth its tokens if it beats
+# this.
+name = "single-claude"
+mode = "single"
+provider = "claude"
+model = "claude-sonnet-5-5"
+max_minutes = 60

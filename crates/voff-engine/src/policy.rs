@@ -118,6 +118,19 @@ pub struct ProjectPolicy {
     /// this file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suggested_commands: Vec<SuggestedCommand>,
+    /// Packages a person allowed: a manifest change that only adds or
+    /// changes these, from the registry and inside their version ranges,
+    /// is not a dependency change. Nothing a model writes reaches this file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_dependencies: Vec<crate::manifests::AllowedDependency>,
+    /// Commands that may reach the network, each an argv as in
+    /// `allowed_commands`. Every other process runs without it where the
+    /// platform can isolate processes. This only opens the network; who
+    /// approves the command is unchanged (a command that looks like network
+    /// access still needs a person). Nothing a model writes reaches this
+    /// file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_commands: Vec<Vec<String>>,
 }
 
 /// A build or test command found in a project file, waiting for a person.
@@ -163,6 +176,8 @@ impl Default for ProjectPolicy {
             allowed_commands: Vec::new(),
             questions: None,
             suggested_commands: Vec::new(),
+            allowed_dependencies: Vec::new(),
+            network_commands: Vec::new(),
         }
     }
 }
@@ -238,15 +253,25 @@ impl ProjectPolicy {
     /// Whether this exact argv is on the project's allow-list.
     #[must_use]
     pub fn allows_command(&self, argv: &[String]) -> bool {
-        self.allowed_commands
-            .iter()
-            .any(|allowed| match allowed.split_last() {
-                Some((last, fixed)) if last == "*" => {
-                    argv.len() >= fixed.len() && argv[..fixed.len()] == *fixed
-                }
-                _ => allowed.as_slice() == argv,
-            })
+        matches_any(&self.allowed_commands, argv)
     }
+
+    /// Whether this argv may reach the network.
+    #[must_use]
+    pub fn allows_network(&self, argv: &[String]) -> bool {
+        matches_any(&self.network_commands, argv)
+    }
+}
+
+/// Whether `argv` matches one of `patterns` (a final `"*"` allows any
+/// further arguments).
+fn matches_any(patterns: &[Vec<String>], argv: &[String]) -> bool {
+    patterns.iter().any(|allowed| match allowed.split_last() {
+        Some((last, fixed)) if last == "*" => {
+            argv.len() >= fixed.len() && argv[..fixed.len()] == *fixed
+        }
+        _ => allowed.as_slice() == argv,
+    })
 }
 
 /// The default policy for the workspace at `root`, from the languages its
@@ -798,6 +823,16 @@ pub struct ActionFacts {
     /// A root's completion whose work was all delegated, each part
     /// reviewed, checked by Voff against its criteria and gates.
     pub delegated_acceptance: bool,
+    /// Manifests the patch writes whose dependency fields were read and
+    /// change nothing a person must approve. A manifest not listed here is
+    /// a dependency change.
+    pub clean_manifests: Vec<PathBuf>,
+    /// What makes the patch a dependency change, file by file (e.g.
+    /// `package.json adds express ^4.18.2 to dependencies`).
+    pub dependency_causes: Vec<String>,
+    /// The packages behind those causes, as `file package` (or `file` when
+    /// it could not be read): what a person's denial was about.
+    pub dependency_names: Vec<String>,
 }
 
 const DEPENDENCY_MANIFESTS: &[&str] = &[
@@ -869,10 +904,10 @@ fn touches_secrets(facts: &ActionFacts) -> bool {
 }
 
 fn changes_dependencies(facts: &ActionFacts) -> bool {
-    let manifest = facts
-        .paths
-        .iter()
-        .any(|path| DEPENDENCY_MANIFESTS.contains(&file_name(path).as_str()));
+    let manifest = facts.paths.iter().any(|path| {
+        DEPENDENCY_MANIFESTS.contains(&file_name(path).as_str())
+            && !facts.clean_manifests.contains(path)
+    });
     let words = facts.argv.iter().map(String::as_str).collect::<Vec<_>>();
     let command = matches!(
         words.as_slice(),
@@ -1026,7 +1061,7 @@ pub fn person_category(facts: &ActionFacts) -> Option<ActionCategory> {
 /// The category of a person-only rule. Rules without a category of their
 /// own (an action Voff cannot read or does not know, repository setup,
 /// weakening a started milestone's gates) count as irreversible changes.
-fn rule_category(rule: &str) -> ActionCategory {
+pub(super) fn rule_category(rule: &str) -> ActionCategory {
     match rule {
         "person: writes outside the workspace" => ActionCategory::OutsideWorkspace,
         "person: secrets" => ActionCategory::Secrets,
@@ -1286,6 +1321,7 @@ impl<R: Repository + 'static> Engine<R> {
                     cwd: workspace.root().to_path_buf(),
                     timeout_seconds: CHECK_TIMEOUT_SECONDS,
                     output_limit: 64 * 1024,
+                    network: false,
                 };
                 let result = executor
                     .execute(&spec, ExecutionGrant::project_check())
@@ -1356,6 +1392,7 @@ impl<R: Repository + 'static> Engine<R> {
                 cwd: copy.clone(),
                 timeout_seconds: PROJECT_CHECK_TIMEOUT_SECONDS,
                 output_limit: 64 * 1024,
+                network: false,
             };
             let failure = match executor
                 .execute(&spec, ExecutionGrant::project_check())
@@ -1411,6 +1448,9 @@ impl<R: Repository + 'static> Engine<R> {
                         && patches
                             .iter()
                             .all(|patch| self.project_policy.checks_path(&patch.path));
+                    for patch in &patches {
+                        self.read_manifest(patch, workspace, &mut facts);
+                    }
                     for patch in patches {
                         let empties = patch
                             .replacement
@@ -1442,6 +1482,87 @@ impl<R: Repository + 'static> Engine<R> {
         facts
     }
 
+    /// Read the dependency fields a patch to `package.json`, `Cargo.toml`
+    /// or `pyproject.toml` changes. The manifest is clean when every change
+    /// is to a package a person allowed; one that cannot be read (no
+    /// workspace, a file or edit that does not apply, a file that does not
+    /// parse) stays a dependency change.
+    fn read_manifest(
+        &self,
+        patch: &SinglePatchArguments,
+        workspace: Option<&ScopedWorkspace>,
+        facts: &mut ActionFacts,
+    ) {
+        let Some(ecosystem) = crate::manifests::manifest_ecosystem(&patch.path) else {
+            return;
+        };
+        let name = patch.path.display();
+        let Some(workspace) = workspace else {
+            facts
+                .dependency_causes
+                .push(format!("{name} could not be read"));
+            facts.dependency_names.push(name.to_string());
+            return;
+        };
+        let before = match workspace.existing_len(&patch.path) {
+            Ok(None) => Ok(None),
+            Ok(Some(_)) => workspace.read_text(&patch.path).map(Some),
+            Err(error) => Err(error),
+        };
+        let Ok(before) = before else {
+            facts
+                .dependency_causes
+                .push(format!("{name} could not be read"));
+            facts.dependency_names.push(name.to_string());
+            return;
+        };
+        let after = match (&patch.replacement, &patch.edits, &before) {
+            (Some(text), _, _) => Some(text.clone()),
+            (None, Some(edits), Some(current)) => voff_tools::apply_edits(current, edits)
+                .ok()
+                .map(|(text, _)| text),
+            _ => None,
+        };
+        let Some(after) = after else {
+            facts
+                .dependency_causes
+                .push(format!("{name}: the edit does not apply"));
+            facts.dependency_names.push(name.to_string());
+            return;
+        };
+        match crate::manifests::dependency_changes(ecosystem, before.as_deref(), &after) {
+            Err(error) => {
+                facts
+                    .dependency_causes
+                    .push(format!("{name} could not be parsed ({error})"));
+                facts.dependency_names.push(name.to_string());
+            }
+            Ok(changes) => {
+                let needs_person = changes
+                    .iter()
+                    .filter(|change| {
+                        !self
+                            .project_policy
+                            .allowed_dependencies
+                            .iter()
+                            .any(|allowed| allowed.covers(change))
+                    })
+                    .collect::<Vec<_>>();
+                if needs_person.is_empty() {
+                    facts.clean_manifests.push(patch.path.clone());
+                }
+                for change in needs_person {
+                    facts
+                        .dependency_causes
+                        .push(format!("{name} {}", change.describe()));
+                    facts
+                        .dependency_names
+                        .push(format!("{name} {}", change.name));
+                }
+            }
+        }
+    }
+
     /// Who approves this approval, by the rule table.
     /// Facts about files are read in the approval's own working tree.
     pub(super) async fn approval_route(&self, approval: &Approval) -> (Route, &'static str) {
@@ -1456,11 +1577,142 @@ impl<R: Repository + 'static> Engine<R> {
         }
         route(&facts)
     }
+
+    /// Why only a person may approve `approval`, in words for its agent;
+    /// None when a review or the policy decides it.
+    pub(super) async fn person_reason(&self, approval: &Approval) -> Option<PersonReason> {
+        let (route, rule) = self.approval_route(approval).await;
+        if route != Route::Person {
+            return None;
+        }
+        let workspace = self.workspace_of(approval.task_id).await.ok();
+        let facts = self.action_facts(approval, workspace.as_ref());
+        // A dependency denial is about its packages, not the whole file: a
+        // different package is a different request.
+        let subject = if rule == "person: dependency change" && !facts.dependency_names.is_empty() {
+            let mut names = facts.dependency_names.clone();
+            names.sort();
+            names.dedup();
+            names.join(", ")
+        } else if !facts.paths.is_empty() {
+            let mut paths = facts
+                .paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>();
+            paths.sort();
+            paths.join(", ")
+        } else if !facts.argv.is_empty() {
+            format!("`{}`", facts.argv.join(" "))
+        } else {
+            facts.action.clone()
+        };
+        let cause = if rule == "person: dependency change" && !facts.dependency_causes.is_empty() {
+            facts.dependency_causes.join("; ")
+        } else if !facts.paths.is_empty() {
+            format!("it writes {subject}")
+        } else if !facts.argv.is_empty() {
+            format!("it runs {subject}")
+        } else {
+            format!("of the {} action itself", facts.action)
+        };
+        Some(PersonReason {
+            rule,
+            subject,
+            cause,
+            advice: person_advice(rule),
+        })
+    }
+
+    pub async fn person_rule(&self, approval: &Approval) -> Option<&'static str> {
+        let (route, rule) = self.approval_route(approval).await;
+        (route == Route::Person).then_some(rule)
+    }
+}
+
+/// Why only a person may approve an action: the rule, the files or
+/// command it applies to, what in them triggered it, and how to avoid it.
+pub(super) struct PersonReason {
+    pub(super) rule: &'static str,
+    /// The files (sorted) or command; with the rule, what makes a later
+    /// proposal the same request to a person.
+    pub(super) subject: String,
+    pub(super) cause: String,
+    pub(super) advice: &'static str,
+}
+
+impl PersonReason {
+    /// The stable line that identifies a denied request in feedback.
+    pub(super) fn marker(&self) -> String {
+        format!("Person denial: {} | {}", self.rule, self.subject)
+    }
+}
+
+/// How an agent can reach its goal without the person a rule asks for.
+fn person_advice(rule: &str) -> &'static str {
+    match rule {
+        "person: dependency change" => {
+            "Do not change the dependency fields of package.json, Cargo.toml or pyproject.toml, and do not write lockfiles or other manifests: use the language's standard library and the packages already on the project's allowed list. A manifest that changes no dependencies (name, scripts, metadata) needs no person."
+        }
+        "person: network access" => {
+            "Do not run commands that reach the network (curl, wget, git push or fetch, package installs, URLs in arguments): work with the files in the workspace."
+        }
+        "person: deletion" => {
+            "Do not delete or empty files: change their contents instead, or leave them."
+        }
+        "person: writes outside the workspace" => {
+            "Write only inside the workspace, with paths relative to its root."
+        }
+        "person: secrets" => {
+            "Do not read or write secrets (.env files, keys, certificates, tokens in arguments): use placeholders or configuration read at run time."
+        }
+        "person: repository setup or delivery to the user's branch" => {
+            "Do not set up repositories or deliver to the user's branch: Voff delivers finished work itself."
+        }
+        "person: removes or changes a gate check of a started milestone" => {
+            "Do not remove or change a started milestone's gate checks: add work that makes them pass."
+        }
+        _ => "Choose a step that needs no person's approval, or report a blocker.",
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_person_rule_names_a_category() {
+        let person_rules = RULES
+            .iter()
+            .filter(|(_, _, route)| *route == Route::Person)
+            .map(|(rule, _, _)| *rule)
+            .collect::<Vec<_>>();
+        assert_eq!(person_rules.len(), 8);
+        for rule in person_rules {
+            assert_ne!(rule_category(rule), ActionCategory::None, "{rule}");
+        }
+        for (rule, category) in [
+            (
+                "person: writes outside the workspace",
+                ActionCategory::OutsideWorkspace,
+            ),
+            ("person: secrets", ActionCategory::Secrets),
+            ("person: dependency change", ActionCategory::Dependency),
+            ("person: network access", ActionCategory::Network),
+            ("person: deletion", ActionCategory::Deletion),
+            (
+                "person: repository setup or delivery to the user's branch",
+                ActionCategory::Deploy,
+            ),
+            ("person: unreadable action", ActionCategory::Irreversible),
+            (
+                "person: removes or changes a gate check of a started milestone",
+                ActionCategory::Irreversible,
+            ),
+        ] {
+            assert_eq!(rule_category(rule), category, "{rule}");
+        }
+    }
 
     #[test]
     fn security_sensitive_paths_are_recognized() {

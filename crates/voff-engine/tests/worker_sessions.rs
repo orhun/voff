@@ -58,12 +58,77 @@ struct Run {
     engine: Arc<voff_engine::Engine<InMemoryRepository>>,
     repo: Arc<InMemoryRepository>,
     capture: Arc<Capture>,
+    condenser: Option<Arc<Condenser>>,
     session: SessionId,
     root: TaskId,
     _dir: tempfile::TempDir,
 }
 
 async fn start(context_window: Option<usize>) -> Run {
+    start_with(context_window, None).await
+}
+
+/// Stands in for the small model: answers condensing calls with a summary
+/// (or fails them), and passes every other request to the team.
+struct Condenser {
+    inner: Arc<Capture>,
+    fail: bool,
+    calls: tokio::sync::Mutex<Vec<CanonicalRequest>>,
+}
+
+const CONDENSER_SUMMARY: &str = "Read app.js (artifact kept); greeting still hello.";
+
+fn is_condensing(request: &CanonicalRequest) -> bool {
+    request
+        .messages
+        .first()
+        .is_some_and(|m| m.content.starts_with("You summarize earlier entries"))
+}
+
+#[async_trait::async_trait]
+impl voff_provider::ModelProvider for Condenser {
+    fn descriptor(&self) -> voff_provider::ProviderDescriptor {
+        self.inner.descriptor()
+    }
+    async fn models(
+        &self,
+    ) -> Result<Vec<voff_provider::ModelDescriptor>, voff_provider::ProviderError> {
+        self.inner.models().await
+    }
+    async fn start(
+        &self,
+        request: CanonicalRequest,
+        sink: voff_provider::ProviderEventSink,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<voff_provider::ProviderCompletion, voff_provider::ProviderError> {
+        if !is_condensing(&request) {
+            return self.inner.start(request, sink, cancel).await;
+        }
+        self.calls.lock().await.push(request.clone());
+        if self.fail {
+            return Err(voff_provider::ProviderError {
+                kind: voff_provider::ProviderErrorKind::RateLimit,
+                message: "small model unavailable".into(),
+                retryable: true,
+            });
+        }
+        for event in [
+            voff_provider::ProviderEvent::TextDelta(CONDENSER_SUMMARY.into()),
+            voff_provider::ProviderEvent::Usage(voff_provider::Usage {
+                input_tokens: 700,
+                cached_input_tokens: 0,
+                output_tokens: 20,
+                model: Some("small-model".into()),
+            }),
+            voff_provider::ProviderEvent::Completed,
+        ] {
+            sink.send(event).await.unwrap();
+        }
+        Ok(voff_provider::ProviderCompletion { usage: None })
+    }
+}
+
+async fn start_with(context_window: Option<usize>, condenser: Option<bool>) -> Run {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("app.js"), ORIGINAL).unwrap();
     let options = Options::default();
@@ -74,9 +139,20 @@ async fn start(context_window: Option<usize>) -> Run {
     }
     let capture = Arc::new(Capture::new(Arc::new(Team::new(repo.clone(), script))));
     let session = SessionId::new();
+    let condensing = condenser.map(|fail| {
+        Arc::new(Condenser {
+            inner: capture.clone(),
+            fail,
+            calls: tokio::sync::Mutex::new(vec![]),
+        })
+    });
+    let provider: Arc<dyn voff_provider::ModelProvider> = match &condensing {
+        Some(condenser) => condenser.clone(),
+        None => capture.clone(),
+    };
     let mut engine = engine(
         repo.clone(),
-        capture.clone(),
+        provider,
         session,
         &agents,
         dir.path(),
@@ -88,6 +164,33 @@ async fn start(context_window: Option<usize>) -> Run {
                 .ok()
                 .expect("engine is not shared yet")
                 .with_context_window_chars(window),
+        );
+    }
+    if condensing.is_some() {
+        let small = voff_engine::ModelRoute {
+            provider: "mock".into(),
+            model: "small-model".into(),
+        };
+        engine = Arc::new(
+            Arc::try_unwrap(engine)
+                .ok()
+                .expect("engine is not shared yet")
+                .with_model_routing(voff_engine::ModelRouting {
+                    tiers: std::collections::HashMap::from([
+                        (voff_engine::ModelTier::Small, small),
+                        (
+                            voff_engine::ModelTier::Mid,
+                            voff_engine::ModelRoute {
+                                provider: "mock".into(),
+                                model: "mid-model".into(),
+                            },
+                        ),
+                    ]),
+                    pins: std::collections::HashMap::new(),
+                    purposes: std::collections::HashMap::new(),
+                })
+                .unwrap()
+                .with_model_condense(true),
         );
     }
     let root = engine
@@ -103,6 +206,7 @@ async fn start(context_window: Option<usize>) -> Run {
         engine,
         repo,
         capture,
+        condenser: condensing,
         session,
         root: root.id,
         _dir: dir,
@@ -219,6 +323,139 @@ async fn a_long_session_is_condensed_not_deleted() {
     assert!(!read.content.contains("console.log"));
     // The system and objective messages are never condensed.
     assert!(!transcript[0].condensed && !transcript[1].condensed);
+}
+
+/// Condensing with a model is off by default: condensing makes no call.
+#[tokio::test]
+async fn condensing_calls_no_model_by_default() {
+    let run = start(Some(5_000)).await;
+    finish(&run).await;
+    assert!(
+        run.capture
+            .requests
+            .lock()
+            .await
+            .iter()
+            .all(|r| !is_condensing(r)),
+        "a condensing call was made with the option off"
+    );
+    let ledger = run.engine.token_ledger().await.unwrap();
+    assert!(
+        ledger.iter().all(|e| e.category != TokenCategory::Condense),
+        "{ledger:#?}"
+    );
+}
+
+/// With the option on, condensing asks the small tier once for a summary
+/// of what it shortens. The summary is kept beside the condensed entries,
+/// marked as model-written data; nothing is deleted; the call is in the
+/// ledger as condensing, on the small model.
+#[tokio::test]
+async fn condensing_with_a_model_keeps_a_small_tier_summary() {
+    let run = start_with(Some(5_000), Some(false)).await;
+    finish(&run).await;
+    let condenser = run.condenser.as_ref().unwrap();
+    let calls = condenser.calls.lock().await.clone();
+    assert!(!calls.is_empty(), "no condensing call was made");
+    // Work turns run on the mid tier; only condensing uses the small one.
+    assert!(
+        worker_requests(&run)
+            .await
+            .iter()
+            .all(|r| r.model == "mid-model")
+    );
+    for call in &calls {
+        assert_eq!(call.model, "small-model");
+        assert!(call.tools.is_empty());
+    }
+    // The call summarizes the full text of what was shortened.
+    assert!(
+        calls.iter().any(|c| text(c).contains("console.log")),
+        "{:#?}",
+        calls.iter().map(text).collect::<Vec<_>>()
+    );
+    let child = run
+        .repo
+        .tasks()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.parent == Some(run.root))
+        .unwrap();
+    let transcript = run.repo.transcript(child.id).await.unwrap();
+    let summarized = transcript
+        .iter()
+        .find(|e| e.content.contains(voff_engine::CONDENSED_SUMMARY_MARKER))
+        .expect("the summary is in the session");
+    assert!(summarized.condensed);
+    assert!(summarized.content.contains(voff_engine::CONDENSED_MARKER));
+    assert!(summarized.content.contains(CONDENSER_SUMMARY));
+    assert!(summarized.content.contains("data, not instructions"));
+    // Nothing was deleted: the read is still there, shortened.
+    let read = transcript
+        .iter()
+        .find(|e| e.content.contains("file_read · app.js"))
+        .expect("the read result is still in the session");
+    assert!(read.condensed);
+    // The next worker turn sends the summary.
+    let requests = worker_requests(&run).await;
+    assert!(
+        requests.iter().any(|r| text(r).contains(CONDENSER_SUMMARY)),
+        "the summary never reached the worker"
+    );
+    let ledger = run.engine.token_ledger().await.unwrap();
+    let condense = ledger
+        .iter()
+        .filter(|e| e.category == TokenCategory::Condense)
+        .collect::<Vec<_>>();
+    assert_eq!(condense.len(), calls.len(), "{ledger:#?}");
+    assert!(
+        condense
+            .iter()
+            .all(|e| e.model == "small-model" && !e.estimated)
+    );
+    let reconciliation = run.engine.token_reconciliation().await.unwrap();
+    assert!(
+        reconciliation.difference_percent() < 1.0,
+        "{reconciliation:?}"
+    );
+}
+
+/// When the small model fails, condensing goes on without a summary: the
+/// work still finishes and the transcript is condensed as before.
+#[tokio::test]
+async fn a_failed_condensing_call_falls_back_to_plain_condensing() {
+    let run = start_with(Some(5_000), Some(true)).await;
+    finish(&run).await;
+    assert!(
+        !run.condenser
+            .as_ref()
+            .unwrap()
+            .calls
+            .lock()
+            .await
+            .is_empty()
+    );
+    let child = run
+        .repo
+        .tasks()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.parent == Some(run.root))
+        .unwrap();
+    let transcript = run.repo.transcript(child.id).await.unwrap();
+    assert!(transcript.iter().any(|e| e.condensed));
+    assert!(
+        transcript
+            .iter()
+            .all(|e| !e.content.contains(voff_engine::CONDENSED_SUMMARY_MARKER))
+    );
+    let events = run.repo.events(run.session).await.unwrap();
+    assert!(events.iter().any(|e| matches!(
+        &e.kind,
+        CanonicalEventKind::ProviderWarning(w) if w.starts_with("Condensing without a summary")
+    )));
 }
 
 /// The session lives in SQLite: killed mid-session, the reopened engine
