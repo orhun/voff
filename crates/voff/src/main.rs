@@ -1,3 +1,4 @@
+mod bench;
 mod credential;
 mod logging;
 mod model_catalog;
@@ -35,7 +36,16 @@ use voff_storage::{Repository, SqliteRepository};
 use voff_tools::ScopedWorkspace;
 
 fn main() -> Result<()> {
-    tokio::runtime::Runtime::new()?.block_on(application(Cli::parse()))
+    let runtime = tokio::runtime::Runtime::new()?;
+    // `voff bench` is its own command; anything else is a workspace.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|first| first == "bench")
+    {
+        let cli = bench::BenchCli::parse_from(std::env::args_os().skip(1));
+        return runtime.block_on(bench::main(cli));
+    }
+    runtime.block_on(application(Cli::parse()))
 }
 
 #[derive(Debug, Parser)]
@@ -130,6 +140,10 @@ struct FileModels {
     /// condense, status) → the tier it uses instead of its default.
     #[serde(default)]
     purpose: std::collections::BTreeMap<String, String>,
+    /// Condense long sessions with a summary from the small tier as well;
+    /// off unless set.
+    #[serde(default)]
+    condense_with_model: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -907,7 +921,13 @@ async fn store_setup_credentials(
             &config.providers[index].config
         };
         if let Some(reference) = provider_api_key_env(configured) {
-            credential::store(reference, developer.api_token.trim(), repository).await?;
+            credential::store(
+                reference,
+                developer.api_token.trim(),
+                repository,
+                Arc::new(credential::OsKeychain),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -1107,12 +1127,27 @@ async fn run_session(
     config: RuntimeTeam,
     state_path: &Path,
     selected_session: Option<SessionId>,
-    startup_notice: Option<String>,
+    mut startup_notice: Option<String>,
     startup: StartupState,
     startup_terminal_handoff: Option<onboarding::TerminalHandoff>,
 ) -> Result<Option<(tui::TuiExit, SessionId)>> {
     let default_provider = default_provider_id(&config);
     let repo = Arc::new(SqliteRepository::open(state_path).await?);
+    // Move provider keys an older version kept in the database to the
+    // system keychain; whatever cannot be moved stays, and the user is told.
+    let migration = credential::migrate(repo.as_ref(), Arc::new(credential::OsKeychain)).await?;
+    for notice in [
+        migration.notice(),
+        isolation_notice(&voff_tools::network_isolation()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        startup_notice = Some(match startup_notice {
+            Some(earlier) => format!("{earlier}\n{notice}"),
+            None => notice,
+        });
+    }
     let sessions = repo.sessions().await?;
     let session = if let Some(id) = selected_session {
         sessions
@@ -1294,11 +1329,8 @@ async fn run_session(
         .find(|a| a.id == owner)
         .map(|a| a.model.clone())
         .unwrap_or_else(|| model_name(&config.provider));
-    let routing = model_routing(
-        &load_workspace_models(&config.workspace.root)?,
-        &agent_profiles,
-        &default_provider,
-    )?;
+    let models = load_workspace_models(&config.workspace.root)?;
+    let routing = model_routing(&models, &agent_profiles, &default_provider)?;
     let organization = load_workspace_organization(&config.workspace.root)?;
     let workspace_root = std::fs::canonicalize(&config.workspace.root).with_context(|| {
         format!(
@@ -1328,6 +1360,7 @@ async fn run_session(
         model_name: owner_model,
         context_limits: config.context_limits.clone(),
         model_routing: routing,
+        model_condense: models.condense_with_model,
         max_agents: organization
             .max_agents
             .unwrap_or(voff_engine::DEFAULT_MAX_AGENTS),
@@ -1352,6 +1385,16 @@ async fn run_session(
     })
     .await?;
     Ok(edited.map(|outcome| (outcome, session.id)))
+}
+
+/// A notice when agents' processes cannot be kept off the network here.
+fn isolation_notice(isolation: &voff_tools::NetworkIsolation) -> Option<String> {
+    match isolation {
+        voff_tools::NetworkIsolation::Isolated(_) => None,
+        voff_tools::NetworkIsolation::Unavailable(why) => Some(format!(
+            "Agents' commands run with network access: {why}. Commands that look like network access still need your approval."
+        )),
+    }
 }
 
 async fn session_task_ids<R: Repository>(
@@ -1413,7 +1456,10 @@ async fn credential_slots(
         if let Some(api_key_env) = provider_api_key_env(configured)
             && !slots.contains_key(api_key_env)
         {
-            let secret = credential::resolve(api_key_env, repository).await.ok();
+            let secret =
+                credential::resolve(api_key_env, repository, Arc::new(credential::OsKeychain))
+                    .await
+                    .ok();
             slots.insert(
                 api_key_env.to_owned(),
                 credential::CredentialSlot::new(secret),
@@ -1532,6 +1578,20 @@ fn provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_network_isolation_is_said_at_start() {
+        let notice = isolation_notice(&voff_tools::NetworkIsolation::Unavailable(
+            "no bwrap".into(),
+        ))
+        .unwrap();
+        assert!(notice.contains("network access") && notice.contains("no bwrap"));
+        assert!(notice.contains("still need your approval"));
+        assert_eq!(
+            isolation_notice(&voff_tools::NetworkIsolation::Isolated("sandbox-exec")),
+            None
+        );
+    }
 
     fn draft() -> SetupDraft {
         SetupDraft {
@@ -1663,6 +1723,19 @@ mod tests {
                 && notice.contains("until you move it to allowed_commands"),
             "{notice}"
         );
+    }
+
+    #[test]
+    fn condensing_with_a_model_is_off_unless_set() {
+        let off = toml::from_str::<ModelsConfig>("[models]\nsmall = 'Api'\n")
+            .unwrap()
+            .models;
+        assert!(!off.condense_with_model);
+        assert!(!ModelsConfig::default().models.condense_with_model);
+        let on = toml::from_str::<ModelsConfig>("[models]\ncondense_with_model = true\n")
+            .unwrap()
+            .models;
+        assert!(on.condense_with_model);
     }
 
     #[test]

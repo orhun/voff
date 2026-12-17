@@ -283,6 +283,25 @@ impl WorkItem {
             budget: WorkBudget::default(),
         }
     }
+    /// Reopen a completed root when the user rejects one of its
+    /// assumptions: it runs again to wait for the corrected work, then is
+    /// accepted again. The only way back from Completed: [`Task::transition`]
+    /// never leaves it.
+    ///
+    /// # Errors
+    /// The task is not a completed root.
+    pub fn reopen_for_correction(&mut self) -> Result<(), DomainError> {
+        if self.status != TaskStatus::Completed || self.parent.is_some() {
+            return Err(DomainError::InvalidTransition {
+                from: self.status,
+                to: TaskStatus::Running,
+            });
+        }
+        self.status = TaskStatus::Running;
+        self.updated_at = Utc::now();
+        Ok(())
+    }
+
     pub fn transition(&mut self, to: TaskStatus) -> Result<(), DomainError> {
         let valid = matches!(
             (self.status, to),
@@ -328,12 +347,6 @@ impl WorkItem {
                 // once that prerequisite can complete.
                 TaskStatus::Failed,
                 TaskStatus::Queued
-            ) | (
-                // A completed root reopens when the user rejects one of its
-                // assumptions: it waits for the corrected work, then is
-                // accepted again.
-                TaskStatus::Completed,
-                TaskStatus::Running
             )
         );
         if !valid {
@@ -564,6 +577,14 @@ pub enum CanonicalEventKind {
     /// depends on). Recorded once each time a task comes to such a stop.
     AwaitingHumanDecision {
         reason: String,
+    },
+    /// An action only a person may approve is waiting for one: the policy
+    /// rule that sent it to a person and its category. The person approves
+    /// or denies the approval.
+    PersonApprovalRequested {
+        approval: ApprovalId,
+        rule: String,
+        category: ActionCategory,
     },
     /// A typed message from one task's agent to another task. The body is
     /// data from a model: it is shown to the recipient as untrusted and
@@ -1206,9 +1227,33 @@ mod tests {
                 to: TaskStatus::Ready
             })
         );
-        // A completed root reopens only to wait for corrected work, when
-        // the user rejects one of its assumptions.
-        assert!(t.transition(TaskStatus::Running).is_ok());
+        // Completed never leaves through a transition: only a rejected
+        // assumption reopens a completed root.
+        assert_eq!(
+            t.transition(TaskStatus::Running),
+            Err(DomainError::InvalidTransition {
+                from: TaskStatus::Completed,
+                to: TaskStatus::Running
+            })
+        );
+        assert!(t.clone().reopen_for_correction().is_ok());
+    }
+
+    #[test]
+    fn only_a_completed_root_reopens_for_a_correction() {
+        let mut root = Task::root(AgentId::new(), "x", vec![], TaskLimits::default());
+        for status in [TaskStatus::Queued, TaskStatus::Ready, TaskStatus::Running] {
+            if status != TaskStatus::Queued {
+                root.transition(status).unwrap();
+            }
+            assert!(root.clone().reopen_for_correction().is_err(), "{status:?}");
+        }
+        root.transition(TaskStatus::Completed).unwrap();
+        let mut child = root.clone();
+        child.parent = Some(TaskId::new());
+        assert!(child.reopen_for_correction().is_err());
+        root.reopen_for_correction().unwrap();
+        assert_eq!(root.status, TaskStatus::Running);
     }
     /// A task asking a blocking question waits, then continues, is
     /// cancelled, or fails when its budget is spent; it never finishes or
@@ -1427,10 +1472,7 @@ mod tests {
                         candidate,
                         TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Queued
                     );
-                // Completed -> Running: a completed root reopens for a
-                // rejected assumption.
-                let may_retry = may_retry
-                    || final_status == TaskStatus::Completed && candidate == TaskStatus::Running;
+
                 let mut attempt = task.clone();
                 assert_eq!(
                     attempt.transition(candidate).is_ok(),

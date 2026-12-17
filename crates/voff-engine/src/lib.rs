@@ -8,6 +8,7 @@ mod integrated;
 mod ladder;
 mod ledger;
 mod loops;
+mod manifests;
 mod messages;
 mod milestones;
 mod org;
@@ -30,6 +31,7 @@ pub use ledger::{
     summarize,
 };
 pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
+pub use manifests::{AllowedDependency, Ecosystem};
 pub use messages::{
     CORRECTION_MILESTONE, DEADLOCK_PREFIX, DEFAULT_MAX_EXCHANGES, DEFAULT_MAX_MESSAGES,
     DEFAULT_MESSAGE_TIMEOUT, DEFAULT_QUESTION_HANDOFFS, PERSON_MESSAGE_NOTE, PING_PONG_PREFIX,
@@ -43,7 +45,7 @@ pub use policy::{
 };
 pub use routing::{CallPurpose, ModelRoute, ModelRouting, ModelTier, RouteSource};
 use serde::{Deserialize, Serialize};
-pub use session::{CONDENSED_MARKER, DEFAULT_CONTEXT_WINDOW_CHARS};
+pub use session::{CONDENSED_MARKER, CONDENSED_SUMMARY_MARKER, DEFAULT_CONTEXT_WINDOW_CHARS};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -190,6 +192,9 @@ pub struct Engine<R: Repository> {
     context_windows: std::sync::Mutex<HashMap<(String, String), usize>>,
     /// Context limits in tokens set by the configuration, by model.
     configured_context_limits: HashMap<String, u64>,
+    /// Whether condensing also asks the small tier for a summary of what it
+    /// shortens; off by default.
+    model_condense: bool,
     /// The session's task IDs and the event cursor they were read up to.
     /// Events are append-only, so each pass reads only newer events.
     /// State derived from the session's event log; see `projection`.
@@ -590,6 +595,7 @@ impl<R: Repository + 'static> Engine<R> {
             context_window_override: None,
             context_windows: std::sync::Mutex::new(HashMap::new()),
             configured_context_limits: HashMap::new(),
+            model_condense: false,
             projection: std::sync::Mutex::new(projection::SessionProjection::default()),
         }
     }
@@ -1390,7 +1396,7 @@ impl<R: Repository + 'static> Engine<R> {
         let continuing = if session::uses_session(&task, mode) {
             let window =
                 Box::pin(self.context_window_chars(&provider, provider_route, &routed_model)).await;
-            Box::pin(self.continue_session(&task, window)).await?
+            Box::pin(self.continue_session(&task, &agent, window)).await?
         } else {
             None
         };
@@ -2594,6 +2600,8 @@ impl<R: Repository + 'static> Engine<R> {
             return Ok(approval);
         }
         if decision == ApprovalDecision::Denied {
+            // Tell the agent which rule asked for a person and why.
+            Box::pin(self.explain_person_denial(&approval, false)).await?;
             self.transition(approval.task_id, TaskStatus::Blocked)
                 .await?;
             self.close_pending_approvals(approval.task_id).await?;
@@ -2923,8 +2931,13 @@ impl<R: Repository + 'static> Engine<R> {
             "process.test" => {
                 let args: TestArguments = serde_json::from_str(&approval.reason)?;
                 let workspace = self.workspace_of(approval.task_id).await?;
-                let (spec, purpose, verification) =
+                let (mut spec, purpose, verification) =
                     command_spec(&args, &workspace.root().join(&approval.working_directory))?;
+                // Only a command the user's policy names reaches the network.
+                let argv = std::iter::once(spec.program.clone())
+                    .chain(spec.args.iter().cloned())
+                    .collect::<Vec<_>>();
+                spec.network = self.project_policy.allows_network(&argv);
                 let command = format!("{} {}", spec.program, spec.args.join(" "));
                 let grant = ExecutionGrant::from_approval(approval)?;
                 let executor = self.executor_of(approval.task_id).await?;
@@ -3909,6 +3922,32 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(())
     }
 
+    /// Reopen a completed root for a rejected assumption: the only way a
+    /// completed task runs again (see [`Task::reopen_for_correction`]).
+    pub(crate) async fn reopen_completed_root(&self, id: TaskId) -> Result<Task, EngineError> {
+        let event = CanonicalEvent {
+            id: EventId::new(),
+            session_id: self.session,
+            task_id: Some(id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::TaskTransition {
+                from: TaskStatus::Completed,
+                to: TaskStatus::Running,
+            },
+        };
+        let task = self.repo.reopen_task_with_event(id, event.clone()).await?;
+        self.activity.notify_one();
+        self.events
+            .send(EngineEvent::Canonical(event))
+            .await
+            .map_err(|_| EngineError::ChannelClosed)?;
+        self.events
+            .send(EngineEvent::TaskUpdated(Box::new(task.clone())))
+            .await
+            .map_err(|_| EngineError::ChannelClosed)?;
+        Ok(task)
+    }
+
     async fn transition(&self, id: TaskId, to: TaskStatus) -> Result<Task, EngineError> {
         let old = self
             .repo
@@ -3953,6 +3992,7 @@ impl<R: Repository + 'static> Engine<R> {
             CanonicalEventKind::ProviderStarted => "provider_started",
             CanonicalEventKind::Escalated { .. } => "escalated",
             CanonicalEventKind::AwaitingHumanDecision { .. } => "awaiting_human_decision",
+            CanonicalEventKind::PersonApprovalRequested { .. } => "person_approval_requested",
             CanonicalEventKind::ActionsQueued { .. } => "actions_queued",
             CanonicalEventKind::ProviderCompleted => "provider_completed",
             CanonicalEventKind::ProviderFailed(_) => "request_or_task_failed",
@@ -4208,6 +4248,8 @@ fn command_spec(
             cwd: cwd.into(),
             timeout_seconds: 300,
             output_limit: 256 * 1024,
+            // The project policy may open it for this command.
+            network: false,
         },
         purpose,
         verification,

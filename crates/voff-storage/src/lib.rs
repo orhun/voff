@@ -100,6 +100,13 @@ pub trait Repository: Send + Sync {
         to: TaskStatus,
         event: CanonicalEvent,
     ) -> Result<Task, RepositoryError>;
+    /// Reopen a completed root for a rejected assumption
+    /// ([`Task::reopen_for_correction`]) and append `event`, atomically.
+    async fn reopen_task_with_event(
+        &self,
+        id: TaskId,
+        event: CanonicalEvent,
+    ) -> Result<Task, RepositoryError>;
     async fn save_milestone(&self, v: Milestone) -> Result<(), RepositoryError>;
     async fn milestone(&self, id: MilestoneId) -> Result<Option<Milestone>, RepositoryError>;
     /// A root task's milestones, by `order`.
@@ -289,6 +296,18 @@ impl Repository for InMemoryRepository {
         state.append(event);
         Ok(result)
     }
+    async fn reopen_task_with_event(
+        &self,
+        id: TaskId,
+        event: CanonicalEvent,
+    ) -> Result<Task, RepositoryError> {
+        let mut state = self.state.write().await;
+        let task = state.tasks.get_mut(&id).ok_or(RepositoryError::NotFound)?;
+        task.reopen_for_correction().map_err(invariant)?;
+        let result = task.clone();
+        state.append(event);
+        Ok(result)
+    }
     async fn save_milestone(&self, v: Milestone) -> Result<(), RepositoryError> {
         self.state.write().await.milestones.insert(v.id, v);
         Ok(())
@@ -358,6 +377,8 @@ impl Repository for InMemoryRepository {
 #[derive(Clone)]
 pub struct SqliteRepository {
     connection: tokio_rusqlite::Connection,
+    /// The database file; None in memory.
+    path: Option<std::path::PathBuf>,
 }
 
 impl SqliteRepository {
@@ -482,21 +503,44 @@ impl SqliteRepository {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
                 .map_err(|error| RepositoryError::Invariant(error.to_string()))?;
         }
-        let repository = Self { connection };
+        let repository = Self {
+            connection,
+            path: Some(path.to_path_buf()),
+        };
         repository.initialize().await?;
         Ok(repository)
+    }
+
+    /// Close the database, writing its log into the file.
+    pub async fn close(self) -> Result<(), RepositoryError> {
+        self.connection
+            .close()
+            .await
+            .map_err(|error| RepositoryError::Invariant(error.to_string()))
+    }
+
+    /// The database file, or None for an in-memory database.
+    #[must_use]
+    pub fn path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
     }
 
     pub async fn open_in_memory() -> Result<Self, RepositoryError> {
         let connection = tokio_rusqlite::Connection::open_in_memory()
             .await
             .map_err(db)?;
-        let repository = Self { connection };
+        let repository = Self {
+            connection,
+            path: None,
+        };
         repository.initialize().await?;
         Ok(repository)
     }
 
     /// Store a provider credential in the workspace-local SQLite database.
+    ///
+    /// Legacy: voff keeps secrets in the operating system's keychain and
+    /// only reads this table to move what an older version left there.
     pub async fn save_credential(
         &self,
         reference: &str,
@@ -515,6 +559,44 @@ impl SqliteRepository {
                     "INSERT OR REPLACE INTO credentials(reference,secret) VALUES(?1,?2)",
                     rusqlite::params![reference, secret],
                 )
+                .map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// The references of the credentials still in this database.
+    pub async fn credential_references(&self) -> Result<Vec<String>, RepositoryError> {
+        self.call(|connection| {
+            let mut statement = connection
+                .prepare("SELECT reference FROM credentials ORDER BY reference")
+                .map_err(db)?;
+            let references = statement
+                .query_map([], |row| row.get(0))
+                .map_err(db)?
+                .collect::<Result<Vec<String>, _>>()
+                .map_err(db)?;
+            Ok(references)
+        })
+        .await
+    }
+
+    /// Remove a credential so that no copy of it stays in the database
+    /// files: the row is deleted with `secure_delete` on (SQLite zeroes the
+    /// deleted content, and the free space of the page it was on, where a
+    /// replaced value lay), then the write-ahead log is checkpointed and
+    /// truncated.
+    pub async fn forget_credential(&self, reference: &str) -> Result<(), RepositoryError> {
+        let reference = reference.to_owned();
+        self.call(move |connection| {
+            connection
+                .execute_batch("PRAGMA secure_delete=ON;")
+                .map_err(db)?;
+            connection
+                .execute("DELETE FROM credentials WHERE reference=?1", [reference])
+                .map_err(db)?;
+            connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
                 .map_err(db)?;
             Ok(())
         })
@@ -1020,6 +1102,28 @@ impl Repository for SqliteRepository {
             let transaction = connection.transaction().map_err(db)?;
             let mut task = load_task(&transaction, id)?;
             task.transition(to).map_err(invariant)?;
+            transaction
+                .execute(
+                    "UPDATE tasks SET data=?2 WHERE id=?1",
+                    rusqlite::params![id.to_string(), Self::encode(&task)?],
+                )
+                .map_err(db)?;
+            insert_event(&transaction, &event)?;
+            transaction.commit().map_err(db)?;
+            Ok(task)
+        })
+        .await
+    }
+
+    async fn reopen_task_with_event(
+        &self,
+        id: TaskId,
+        event: CanonicalEvent,
+    ) -> Result<Task, RepositoryError> {
+        self.call(move |connection| {
+            let transaction = connection.transaction().map_err(db)?;
+            let mut task = load_task(&transaction, id)?;
+            task.reopen_for_correction().map_err(invariant)?;
             transaction
                 .execute(
                     "UPDATE tasks SET data=?2 WHERE id=?1",
