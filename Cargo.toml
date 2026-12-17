@@ -36,3 +36,12 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# Debug builds give every await in a large async fn its own stack slot, so
+# the engine's coordinator path nests close to a 2 MB thread stack. A light
+# optimisation level for these two crates restores release-like frames.
+[profile.dev.package.voff-engine]
+opt-level = 1
+
+[profile.dev.package.voff-tools]
+opt-level = 1

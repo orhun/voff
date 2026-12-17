@@ -24,6 +24,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const ALLOWED_ENVIRONMENT: &[&str] = &[
     "PATH",
     "HOME",
+    // The account name: on macOS the Claude CLI reads its sign-in from the
+    // user's keychain, which it cannot find without it ("Not logged in").
+    "USER",
+    "LOGNAME",
     "CODEX_HOME",
     "CLAUDE_CONFIG_DIR",
     "XDG_CONFIG_HOME",
@@ -87,8 +91,21 @@ impl LocalCliKind {
 pub struct LocalCliProvider {
     kind: LocalCliKind,
     executable: PathBuf,
-    probed: Arc<tokio::sync::OnceCell<()>>,
+    probed: Arc<tokio::sync::OnceCell<CliFeatures>>,
 }
+
+/// Optional flags the installed CLI offers, from its help.
+#[derive(Clone, Copy, Debug, Default)]
+struct CliFeatures {
+    /// Claude: per-machine sections (working directory, environment, git
+    /// status) can move out of the system prompt. Each call runs in a new
+    /// empty directory, so with them in it the system prompt differed on
+    /// every call and the provider's prompt cache could not reuse it.
+    stable_system_prompt: bool,
+}
+
+/// Claude CLI flag that keeps the system prompt identical across calls.
+const CLAUDE_STABLE_SYSTEM_PROMPT: &str = "--exclude-dynamic-system-prompt-sections";
 
 impl LocalCliProvider {
     pub fn new(kind: LocalCliKind, workspace: impl AsRef<Path>) -> Result<Self, ProviderError> {
@@ -146,7 +163,7 @@ impl ModelProvider for LocalCliProvider {
         sink: ProviderEventSink,
         cancellation: CancellationToken,
     ) -> Result<ProviderCompletion, ProviderError> {
-        self.probe(&cancellation).await?;
+        let features = self.probe(&cancellation).await?;
         let (schema, tools) = output_schema(&request)?;
         let prompt = local_prompt(&request, &tools)?;
         let tool_required = matches!(request.tool_choice, ToolChoice::Specific(_));
@@ -156,8 +173,15 @@ impl ModelProvider for LocalCliProvider {
                     .await
             }
             LocalCliKind::Claude => {
-                self.run_claude(&request.model, &prompt, &schema, &sink, &cancellation)
-                    .await
+                self.run_claude(
+                    &request.model,
+                    &prompt,
+                    &schema,
+                    features,
+                    &sink,
+                    &cancellation,
+                )
+                .await
             }
         }
         .inspect_err(|error| {
@@ -206,14 +230,17 @@ impl ModelProvider for LocalCliProvider {
 }
 
 impl LocalCliProvider {
-    async fn probe(&self, cancellation: &CancellationToken) -> Result<(), ProviderError> {
+    async fn probe(&self, cancellation: &CancellationToken) -> Result<CliFeatures, ProviderError> {
         self.probed
             .get_or_try_init(|| self.probe_uncached(cancellation))
             .await
-            .map(|_| ())
+            .copied()
     }
 
-    async fn probe_uncached(&self, cancellation: &CancellationToken) -> Result<(), ProviderError> {
+    async fn probe_uncached(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<CliFeatures, ProviderError> {
         let execution_directory = tempfile::tempdir().map_err(local_io_error)?;
         let mut command = Command::new(&self.executable);
         command.current_dir(execution_directory.path());
@@ -252,7 +279,10 @@ impl LocalCliProvider {
             .copied()
             .collect::<Vec<_>>();
         if missing.is_empty() {
-            Ok(())
+            Ok(CliFeatures {
+                stable_system_prompt: self.kind == LocalCliKind::Claude
+                    && help.contains(CLAUDE_STABLE_SYSTEM_PROMPT),
+            })
         } else {
             Err(ProviderError {
                 kind: ProviderErrorKind::Authorization,
@@ -282,6 +312,7 @@ impl LocalCliProvider {
         model: &str,
         prompt: &[u8],
         schema: &Value,
+        features: CliFeatures,
         sink: &ProviderEventSink,
         cancellation: &CancellationToken,
     ) -> Result<(Vec<u8>, Option<Usage>), ProviderError> {
@@ -309,6 +340,9 @@ impl LocalCliProvider {
             "--no-session-persistence",
             "--no-chrome",
         ]);
+        if features.stable_system_prompt {
+            command.arg(CLAUDE_STABLE_SYSTEM_PROMPT);
+        }
         if model != "default" {
             command.arg("--model").arg(model);
         }
@@ -317,7 +351,7 @@ impl LocalCliProvider {
         let envelope: Value = serde_json::from_slice(&envelope).map_err(|error| {
             invalid_cli_response(&format!("Claude CLI returned invalid JSON: {error}"))
         })?;
-        let usage = claude_usage(&envelope["usage"]);
+        let usage = claude_usage(&envelope);
         let output = serde_json::to_vec(
             envelope
                 .get("structured_output")
@@ -328,7 +362,14 @@ impl LocalCliProvider {
     }
 }
 
-fn claude_usage(usage: &Value) -> Option<Usage> {
+/// Usage of one Claude CLI result. Cache writes and reads are input; the
+/// reads are also reported apart, since they are billed at a lower price.
+/// The model is the one the CLI reports having used.
+fn claude_usage(envelope: &Value) -> Option<Usage> {
+    let usage = &envelope["usage"];
+    let cache_read = usage["cache_read_input_tokens"]
+        .as_u64()
+        .unwrap_or_default();
     let input_tokens = usage["input_tokens"]
         .as_u64()
         .unwrap_or_default()
@@ -337,16 +378,21 @@ fn claude_usage(usage: &Value) -> Option<Usage> {
                 .as_u64()
                 .unwrap_or_default(),
         )
-        .saturating_add(
-            usage["cache_read_input_tokens"]
-                .as_u64()
-                .unwrap_or_default(),
-        );
+        .saturating_add(cache_read);
     let output_tokens = usage["output_tokens"].as_u64().unwrap_or_default();
+    let model = envelope["modelUsage"]
+        .as_object()
+        .and_then(|models| {
+            models
+                .iter()
+                .max_by_key(|(_, used)| used["outputTokens"].as_u64().unwrap_or_default())
+        })
+        .map(|(name, _)| name.clone());
     (input_tokens > 0 || output_tokens > 0).then_some(Usage {
         input_tokens,
+        cached_input_tokens: cache_read,
         output_tokens,
-        ..Usage::default()
+        model,
     })
 }
 
@@ -466,9 +512,23 @@ async fn read_claude_stream<R: tokio::io::AsyncRead + Unpin>(
                     ));
                 }
                 if value["is_error"] == true || value["subtype"] != "success" {
-                    return Err(invalid_cli_response(
-                        "Claude failed its structured turn; check login, model availability and limits",
-                    ));
+                    if let Some(error) = claude_account_failure(&value) {
+                        return Err(error);
+                    }
+                    // The subtype names the kind of failure (for example
+                    // error_max_turns); it carries no account data.
+                    let subtype = value["subtype"]
+                        .as_str()
+                        .filter(|subtype| {
+                            subtype.len() <= 64
+                                && subtype
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        })
+                        .unwrap_or("unknown");
+                    return Err(invalid_cli_response(&format!(
+                        "Claude failed its structured turn ({subtype}); check login, model availability and limits"
+                    )));
                 }
                 if value.get("structured_output").is_none() {
                     return Err(invalid_cli_response("Claude omitted structured_output"));
@@ -503,6 +563,51 @@ pub(super) async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(
     Ok(bytes)
 }
 
+/// Words a CLI uses when the account's usage limit or quota is spent.
+fn mentions_usage_limit(text: &str) -> bool {
+    [
+        "usage limit",
+        "limit reached",
+        "hit your limit",
+        "quota",
+        "credit balance",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+/// A failed Claude result whose text says the account cannot go on for
+/// now: its usage limit is spent or rate limited, or it is not logged in.
+/// Only the kind is kept; the text itself is never repeated.
+fn claude_account_failure(result: &Value) -> Option<ProviderError> {
+    let text = result["result"].as_str()?.to_ascii_lowercase();
+    if mentions_usage_limit(&text)
+        || text.contains("rate limit")
+        || text.contains("rate_limit")
+        || text.contains("429")
+    {
+        Some(ProviderError {
+            kind: ProviderErrorKind::RateLimit,
+            message: "Claude CLI reached the account's usage or rate limit; retry after it resets"
+                .into(),
+            retryable: true,
+        })
+    } else if text.contains("not logged in")
+        || text.contains("/login")
+        || text.contains("authentication")
+        || text.contains("oauth")
+        || text.contains("401")
+    {
+        Some(ProviderError {
+            kind: ProviderErrorKind::Authentication,
+            message: "Claude CLI is not logged in; authenticate with the CLI and retry".into(),
+            retryable: false,
+        })
+    } else {
+        None
+    }
+}
+
 fn classify_process_failure(
     program: &str,
     status: std::process::ExitStatus,
@@ -530,6 +635,7 @@ fn classify_process_failure(
             || diagnostic.contains("rate limit")
             || diagnostic.contains("status: 429")
             || diagnostic.contains("too many requests")
+            || mentions_usage_limit(&diagnostic)
         {
             (
                 ProviderErrorKind::RateLimit,
@@ -906,6 +1012,48 @@ mod tests {
         let rate = classify_process_failure("codex", status, b"status: 429 rate_limit");
         assert_eq!(rate.kind, ProviderErrorKind::RateLimit);
         assert!(rate.retryable);
+
+        let quota = classify_process_failure(
+            "claude",
+            status,
+            b"Claude AI usage limit reached|1765900000 secret prompt contents",
+        );
+        assert_eq!(quota.kind, ProviderErrorKind::RateLimit);
+        assert!(!quota.message.contains("secret prompt contents"));
+    }
+
+    /// A Claude result that reports a spent usage limit, a rate limit or a
+    /// missing login is classified as such, without its text; any other
+    /// failed result stays an invalid response.
+    #[test]
+    fn claude_account_failures_are_told_apart_without_their_text() {
+        for (text, kind) in [
+            (
+                "Claude AI usage limit reached|1765900000 private",
+                Some(ProviderErrorKind::RateLimit),
+            ),
+            (
+                "You've hit your limit · resets 3pm private",
+                Some(ProviderErrorKind::RateLimit),
+            ),
+            (
+                "API Error: 429 rate_limit_error private",
+                Some(ProviderErrorKind::RateLimit),
+            ),
+            (
+                "Not logged in · Please run /login private",
+                Some(ProviderErrorKind::Authentication),
+            ),
+            ("The model produced no JSON private", None),
+        ] {
+            let result = json!({"type":"result","subtype":"success","is_error":true,"result":text});
+            let error = claude_account_failure(&result);
+            assert_eq!(error.as_ref().map(|e| e.kind), kind, "{text}");
+            if let Some(error) = error {
+                assert!(!error.message.contains("private"));
+            }
+        }
+        assert!(claude_account_failure(&json!({"is_error":true})).is_none());
     }
 
     #[test]
@@ -916,6 +1064,23 @@ mod tests {
                 .any(|key| key.contains("API_KEY"))
         );
         assert!(!ALLOWED_ENVIRONMENT.contains(&"ANTHROPIC_AUTH_TOKEN"));
+    }
+
+    /// A CLI signed in through the system keychain needs the account
+    /// name; it is passed on, and nothing else of the environment is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_account_name_reaches_the_cli() {
+        assert!(ALLOWED_ENVIRONMENT.contains(&"USER"));
+        assert!(ALLOWED_ENVIRONMENT.contains(&"LOGNAME"));
+        let Some(user) = env::var_os("USER") else {
+            return;
+        };
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf '%s' \"$USER\""]);
+        configure_environment(&mut command);
+        let output = command.output().await.unwrap();
+        assert_eq!(output.stdout, user.to_string_lossy().as_bytes());
     }
 
     #[cfg(unix)]
@@ -995,5 +1160,120 @@ printf '%s\n' '{"type":"stream_event","event":{"delta":{"type":"text_delta","tex
                 ProviderErrorKind::Cancelled,
             );
         }
+    }
+
+    /// Each call runs in a new empty directory. A CLI that can keep its
+    /// per-machine sections out of the system prompt is asked to, so the
+    /// system prompt is the same on every call and can be cached; an older
+    /// CLI without the flag still works, without it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_claude_cli_keeps_its_system_prompt_the_same_on_every_call() {
+        let directory = tempfile::tempdir().unwrap();
+        for offered in [true, false] {
+            let args = directory.path().join(format!("args-{offered}"));
+            let help = if offered {
+                "--json-schema --restricted --safe-mode --permission-prompts --no-session-persistence --include-partial-messages --exclude-dynamic-system-prompt-sections"
+            } else {
+                "--json-schema --restricted --safe-mode --permission-prompts --no-session-persistence --include-partial-messages"
+            };
+            let script = format!(
+                r#"#!/bin/sh
+if [ "$1" = '--help' ]; then
+  printf '%s\n' '{help}'
+  exit 0
+fi
+printf '%s\n' "$@" >> '{args}'
+printf '%s\n' '--' >> '{args}'
+cat >/dev/null
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"usage":{{"input_tokens":6,"output_tokens":4}},"structured_output":{{"text":"ok","tool_calls":[]}}}}'
+"#,
+                args = args.display()
+            );
+            let executable = directory.path().join(format!("claude-{offered}"));
+            fs::write(&executable, script).unwrap();
+            let mut permissions = fs::metadata(&executable).unwrap().permissions();
+            permissions.set_mode(0o700);
+            fs::set_permissions(&executable, permissions).unwrap();
+            let mut provider =
+                LocalCliProvider::new(LocalCliKind::Claude, directory.path()).unwrap();
+            provider.executable = executable;
+            let provider: std::sync::Arc<dyn ModelProvider> = std::sync::Arc::new(provider);
+            for _ in 0..2 {
+                let (events, result) = crate::contract::run(
+                    std::sync::Arc::clone(&provider),
+                    request(ToolChoice::Auto),
+                    CancellationToken::new(),
+                )
+                .await;
+                crate::contract::assert_successful_stream(&events, &result.unwrap());
+            }
+            let recorded = fs::read_to_string(&args).unwrap();
+            let calls = recorded
+                .split("--\n")
+                .filter(|call| !call.is_empty())
+                .collect::<Vec<_>>();
+            assert_eq!(calls.len(), 2, "{recorded}");
+            for call in calls {
+                assert_eq!(
+                    call.lines().any(|arg| arg == CLAUDE_STABLE_SYSTEM_PROMPT),
+                    offered,
+                    "{call}"
+                );
+                // Sessions are still not written to disk.
+                assert!(call.lines().any(|arg| arg == "--no-session-persistence"));
+            }
+        }
+    }
+
+    /// A CLI whose account limit is spent ends with a failed result; Voff
+    /// reports it as a rate limit, so it can be told from a bad answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spent_usage_limit_reaches_voff_as_a_rate_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("claude");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+if [ "$1" = '--help' ]; then
+  printf '%s\n' '--json-schema --restricted --safe-mode --permission-prompts --no-session-persistence --include-partial-messages'
+  exit 0
+fi
+cat >/dev/null
+printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"result":"Claude AI usage limit reached|1765900000"}'
+"#,
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&executable, permissions).unwrap();
+        let mut provider = LocalCliProvider::new(LocalCliKind::Claude, directory.path()).unwrap();
+        provider.executable = executable;
+        let provider: std::sync::Arc<dyn ModelProvider> = std::sync::Arc::new(provider);
+        let (_, result) = crate::contract::run(
+            provider,
+            request(ToolChoice::Auto),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind, ProviderErrorKind::RateLimit);
+    }
+
+    #[test]
+    fn claude_usage_reports_cache_reads_and_the_model_apart() {
+        let envelope = serde_json::json!({
+            "usage": {"input_tokens": 6, "cache_creation_input_tokens": 2,
+                      "cache_read_input_tokens": 3, "output_tokens": 4},
+            "modelUsage": {"claude-haiku-x": {"outputTokens": 1},
+                           "claude-main-x": {"outputTokens": 3}}
+        });
+        let usage = claude_usage(&envelope).unwrap();
+        assert_eq!(usage.input_tokens, 11);
+        assert_eq!(usage.cached_input_tokens, 3);
+        assert_eq!(usage.output_tokens, 4);
+        assert_eq!(usage.model.as_deref(), Some("claude-main-x"));
+        let bare = claude_usage(&serde_json::json!({"usage": {"input_tokens": 5}})).unwrap();
+        assert_eq!((bare.cached_input_tokens, bare.model), (0, None));
     }
 }

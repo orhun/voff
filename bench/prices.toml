@@ -1,0 +1,19 @@
+# USD per million tokens, used by `voff bench` to price a run's tokens.
+# `input` is uncached input; cache writes are billed at it too, since the
+# Claude CLI reports them together with uncached input (a cache write costs
+# 1.25 times input, so a run with many writes is priced slightly low).
+# `cached_input` is a cache read.
+#
+# A run is priced at the model its provider reported for most calls; a
+# model missing here leaves the run's cost empty rather than guessed.
+source = "Anthropic first-party API list prices, from the claude-api reference (cached 2026-11-03)"
+
+[models."claude-opus-5-5"]
+input = 4.00
+cached_input = 0.20
+output = 20.00
+
+[models."claude-sonnet-5-5"]
+input = 2.00
+cached_input = 0.10
+output = 10.00

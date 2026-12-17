@@ -1,11 +1,58 @@
 //! Bounded, cancellation-aware orchestration engine.
+mod actions;
+mod amend;
+mod budget;
+mod contracts;
 mod coordination;
 mod integrated;
+mod ladder;
+mod ledger;
+mod loops;
+mod manifests;
+mod messages;
+mod milestones;
+mod org;
+mod policy;
+mod projection;
+mod roles;
+mod routing;
+mod session;
+mod supervisor;
+mod waiting;
+mod worktree;
+pub use budget::{
+    DEFAULT_MAX_REPAIRS, DEFAULT_MAX_TURNS, REPAIR_BUDGET_PREFIX, TURN_BUDGET_PREFIX,
+};
+pub use coordination::{
+    CHILD_COMPLETED_PREFIX, DEPENDENCY_FAILED_PREFIX, INTERRUPTED_REVIEW_PREFIX,
+};
+pub use ledger::{
+    DEFAULT_MAX_TOKENS, Reconciliation, TOKEN_BUDGET_PREFIX, TokenSummary, estimated_tokens,
+    summarize,
+};
+pub use loops::{DEFAULT_MAX_STALLED_ATTEMPTS, MAX_IDENTICAL_ACTIONS, NO_PROGRESS_PREFIX};
+pub use manifests::{AllowedDependency, Ecosystem};
+pub use messages::{
+    CORRECTION_MILESTONE, DEADLOCK_PREFIX, DEFAULT_MAX_EXCHANGES, DEFAULT_MAX_MESSAGES,
+    DEFAULT_MESSAGE_TIMEOUT, DEFAULT_QUESTION_HANDOFFS, PERSON_MESSAGE_NOTE, PING_PONG_PREFIX,
+    UNTRUSTED_MESSAGE_NOTE,
+};
+pub use org::{AUTO_TARGET, CapabilityTemplate, DEFAULT_MAX_AGENTS, default_templates};
+pub use policy::{
+    MAX_QUESTION_HANDOFFS, MAX_QUESTION_TIMEOUT_SECONDS, PROJECT_POLICY_PATH, PatchCheck,
+    ProjectPolicy, QuestionEscalation, SuggestedCommand, default_project_policy, person_category,
+    sensitive_path, touches_sensitive_paths, write_default_project_policy,
+};
+pub use routing::{CallPurpose, ModelRoute, ModelRouting, ModelTier, RouteSource};
 use serde::{Deserialize, Serialize};
+pub use session::{CONDENSED_MARKER, CONDENSED_SUMMARY_MARKER, DEFAULT_CONTEXT_WINDOW_CHARS};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
+};
+pub use supervisor::{
+    DEFAULT_HEARTBEAT_PERIOD, INTERRUPTED_TURN_PREFIX, recover_interrupted_turns,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, mpsc};
@@ -15,8 +62,8 @@ use voff_prompts::{tool_descriptions, workflow as prompts};
 use voff_provider::*;
 use voff_storage::{Repository, RepositoryError};
 use voff_tools::{
-    CommandSpec, ControlledExecutor, ExecutionGrant, ExecutorError, PatchProposal, ScopedWorkspace,
-    ToolError, validate_process_argv,
+    CommandSpec, ControlledExecutor, Edit, ExecutionGrant, ExecutorError, PatchProposal,
+    ScopedWorkspace, ToolError, validate_process_argv,
 };
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -52,6 +99,10 @@ pub enum EngineError {
     ContinuationLimit,
     #[error("invalid delegation plan: {0}")]
     InvalidDelegationPlan(String),
+    #[error("message: {0}")]
+    InvalidMessage(String),
+    #[error("invalid project policy: {0}")]
+    InvalidProjectPolicy(String),
     #[error("team coordination must go through the configured Team Lead")]
     TeamLeadRequired,
     #[error(
@@ -65,10 +116,14 @@ pub enum EngineError {
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
     Canonical(CanonicalEvent),
-    TaskUpdated(Task),
+    /// Boxed: a work item is far larger than the other variants.
+    TaskUpdated(Box<Task>),
     ApprovalUpdated(Approval),
     ArtifactUpdated(Artifact),
-    ProcessOutput { task_id: TaskId, text: String },
+    ProcessOutput {
+        task_id: TaskId,
+        text: String,
+    },
     ProviderHealth(ProviderHealth),
 }
 pub struct Engine<R: Repository> {
@@ -85,14 +140,65 @@ pub struct Engine<R: Repository> {
     workspace_context: Option<String>,
     workspace: Option<ScopedWorkspace>,
     executor: Option<ControlledExecutor>,
+    /// Git worktrees for isolated items, when enabled.
+    worktrees: Option<worktree::Worktrees>,
+    /// The workspace's own policy file; the default without one.
+    project_policy: ProjectPolicy,
     approval_lock: Mutex<()>,
     scheduler_lock: Mutex<()>,
     task_start_lock: Mutex<()>,
     reconciliation_lock: Mutex<()>,
     coordinator_lock: Mutex<()>,
     workflow_lock: Mutex<()>,
+    /// One milestone gate runs at a time.
+    gate_lock: Mutex<()>,
     automatic_review: bool,
     verified_workflow: bool,
+    /// Longest pause between two background supervisor passes.
+    heartbeat_period: std::time::Duration,
+    /// Pause before a temporarily failed review is attempted again.
+    review_retry_delay: std::time::Duration,
+    /// Signalled on every recorded event so the supervisor reacts at once.
+    activity: tokio::sync::Notify,
+    /// At most one supervisor loop per engine.
+    heartbeat_active: std::sync::atomic::AtomicBool,
+    /// Automatic repairs one task may receive.
+    max_repairs: u32,
+    /// Model turns one task may use.
+    max_turns: u32,
+    /// Tokens one item may spend.
+    max_tokens: u64,
+    /// Model tiers and pinned roles.
+    model_routing: routing::ModelRouting,
+    /// What agents Voff creates for missing capabilities are made of.
+    agent_templates: Vec<org::CapabilityTemplate>,
+    /// Agents that may work at once.
+    max_agents: usize,
+    /// Consecutive attempts without new evidence before a task escalates.
+    max_stalled_attempts: u32,
+    /// Messages one task may send.
+    max_messages: u32,
+    /// Messages two tasks may exchange without new evidence.
+    max_exchanges: u32,
+    /// How long a blocking question waits before it is handed on.
+    message_timeout: std::time::Duration,
+    /// Hand-ons of an unanswered blocking question between agents before
+    /// a person is asked, as a last resort.
+    question_handoffs: u32,
+    /// A fixed context window, in characters, instead of the model's own.
+    context_window_override: Option<usize>,
+    /// Context windows, in characters, learned from each provider's model
+    /// list, by provider route and model.
+    context_windows: std::sync::Mutex<HashMap<(String, String), usize>>,
+    /// Context limits in tokens set by the configuration, by model.
+    configured_context_limits: HashMap<String, u64>,
+    /// Whether condensing also asks the small tier for a summary of what it
+    /// shortens; off by default.
+    model_condense: bool,
+    /// The session's task IDs and the event cursor they were read up to.
+    /// Events are append-only, so each pass reads only newer events.
+    /// State derived from the session's event log; see `projection`.
+    projection: std::sync::Mutex<projection::SessionProjection>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,10 +221,20 @@ pub struct OutputContinuation {
 #[serde(deny_unknown_fields)]
 struct SinglePatchArguments {
     path: PathBuf,
-    replacement: String,
+    /// The whole new file: for new and small files.
+    #[serde(default)]
+    replacement: Option<String>,
+    /// Search/replace blocks: for changing an existing file.
+    #[serde(default)]
+    edits: Option<Vec<Edit>>,
     #[serde(default)]
     artifact_id: Option<ArtifactId>,
 }
+/// Largest existing file a full replacement may rewrite; larger files are
+/// changed with search/replace edits.
+const FULL_REPLACEMENT_MAX_BYTES: u64 = 8 * 1024;
+/// Most search/replace blocks in one file's edit.
+const MAX_EDITS_PER_FILE: usize = 32;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchBatchArguments {
@@ -154,16 +270,53 @@ impl PatchArguments {
     }
     fn paths_and_replacements(&self) -> Vec<&str> {
         match self {
-            Self::Single(patch) => vec![&patch.replacement],
+            Self::Single(patch) => patch.new_texts(),
             Self::Batch(batch) => batch
                 .patches
                 .iter()
-                .map(|patch| patch.replacement.as_str())
+                .flat_map(SinglePatchArguments::new_texts)
                 .collect(),
         }
     }
 }
+impl SinglePatchArguments {
+    /// Every text this patch would write.
+    fn new_texts(&self) -> Vec<&str> {
+        self.replacement
+            .iter()
+            .map(String::as_str)
+            .chain(
+                self.edits
+                    .iter()
+                    .flatten()
+                    .map(|edit| edit.new_text.as_str()),
+            )
+            .collect()
+    }
+}
 fn validate_patch_batch(patches: &PatchArguments) -> Result<(), EngineError> {
+    let entries = match patches {
+        PatchArguments::Single(patch) => std::slice::from_ref(patch),
+        PatchArguments::Batch(batch) => batch.patches.as_slice(),
+    };
+    for patch in entries {
+        match (&patch.replacement, &patch.edits) {
+            (Some(_), None) => {}
+            (None, Some(edits)) if (1..=MAX_EDITS_PER_FILE).contains(&edits.len()) => {}
+            (None, Some(_)) => {
+                return Err(EngineError::InvalidDelegationPlan(format!(
+                    "file.patch edits for {} must contain 1 to {MAX_EDITS_PER_FILE} blocks",
+                    patch.path.display()
+                )));
+            }
+            _ => {
+                return Err(EngineError::InvalidDelegationPlan(format!(
+                    "file.patch for {} needs either replacement or edits, not both",
+                    patch.path.display()
+                )));
+            }
+        }
+    }
     let paths = patches.paths();
     if paths.is_empty()
         || paths.len() > 12
@@ -350,6 +503,19 @@ pub struct DelegationProposal {
     /// Evidence-oriented conditions the child must satisfy.
     #[serde(default)]
     pub acceptance_criteria: Vec<String>,
+    /// Commands (argv) that show the item is done.
+    #[serde(default)]
+    pub checks: Vec<Vec<String>>,
+    /// Contracts (names under `contracts/`) the item builds against.
+    #[serde(default)]
+    pub contract_refs: Vec<String>,
+    /// Ids of the planner's acceptance criteria the item delivers.
+    #[serde(default)]
+    pub covers: Vec<String>,
+    /// Capabilities the item needs of its agent. With the target `auto`
+    /// they choose the agent when the item becomes ready.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -400,20 +566,61 @@ impl<R: Repository + 'static> Engine<R> {
             workspace_context: None,
             workspace: None,
             executor: None,
+            worktrees: None,
+            project_policy: ProjectPolicy::default(),
             approval_lock: Mutex::new(()),
             scheduler_lock: Mutex::new(()),
             task_start_lock: Mutex::new(()),
             reconciliation_lock: Mutex::new(()),
             coordinator_lock: Mutex::new(()),
             workflow_lock: Mutex::new(()),
+            gate_lock: Mutex::new(()),
             automatic_review: false,
             verified_workflow: false,
+            heartbeat_period: DEFAULT_HEARTBEAT_PERIOD,
+            review_retry_delay: coordination::DEFAULT_REVIEW_RETRY_DELAY,
+            activity: tokio::sync::Notify::new(),
+            heartbeat_active: std::sync::atomic::AtomicBool::new(false),
+            max_repairs: budget::DEFAULT_MAX_REPAIRS,
+            max_turns: budget::DEFAULT_MAX_TURNS,
+            max_tokens: ledger::DEFAULT_MAX_TOKENS,
+            model_routing: routing::ModelRouting::default(),
+            agent_templates: org::default_templates(),
+            max_agents: org::DEFAULT_MAX_AGENTS,
+            max_stalled_attempts: loops::DEFAULT_MAX_STALLED_ATTEMPTS,
+            max_messages: messages::DEFAULT_MAX_MESSAGES,
+            max_exchanges: messages::DEFAULT_MAX_EXCHANGES,
+            message_timeout: messages::DEFAULT_MESSAGE_TIMEOUT,
+            question_handoffs: messages::DEFAULT_QUESTION_HANDOFFS,
+            context_window_override: None,
+            context_windows: std::sync::Mutex::new(HashMap::new()),
+            configured_context_limits: HashMap::new(),
+            model_condense: false,
+            projection: std::sync::Mutex::new(projection::SessionProjection::default()),
         }
+    }
+    /// Longest pause between two background supervisor passes. Events wake
+    /// the supervisor sooner.
+    #[must_use]
+    pub fn with_heartbeat_period(mut self, period: std::time::Duration) -> Self {
+        self.heartbeat_period = period;
+        self
+    }
+    /// Pause before a temporarily failed review is attempted again.
+    #[must_use]
+    pub fn with_review_retry_delay(mut self, delay: std::time::Duration) -> Self {
+        self.review_retry_delay = delay;
+        self
     }
     pub fn with_safe_workflow(mut self, root: &Path) -> Result<Self, EngineError> {
         self.workspace = Some(ScopedWorkspace::new(root, 1024 * 1024)?);
         self.executor = Some(ControlledExecutor::new(root)?);
-        Ok(self)
+        self.project_policy = ProjectPolicy::load(root)?;
+        if let Some(questions) = self.project_policy.questions {
+            self.message_timeout = std::time::Duration::from_secs(questions.timeout_seconds);
+            self.question_handoffs = questions.handoffs;
+        }
+        Ok(self.worktrees_by_default(root))
     }
     /// Route routine approvals and recoverable failures through the configured
     /// coordinator. Account/settings decisions remain human-owned.
@@ -608,8 +815,7 @@ impl<R: Repository + 'static> Engine<R> {
             || self.cancellations.lock().await.contains_key(&id)
             || (self.automatic_review
                 && self
-                    .repo
-                    .tasks()
+                    .session_tasks()
                     .await?
                     .iter()
                     .any(|task| task.retry_of == Some(id)))
@@ -640,13 +846,19 @@ impl<R: Repository + 'static> Engine<R> {
             result: None,
             created_at: now,
             updated_at: now,
+            // A retry is the same work item again.
+            milestone: previous.milestone,
+            capabilities: previous.capabilities,
+            contract_refs: previous.contract_refs,
+            covers: previous.covers,
+            checks: previous.checks,
+            budget: previous.budget,
         };
         self.repo.save_task(retry.clone()).await?;
         // Copy dependency guards before the retry becomes schedulable through
         // its session event. An interrupted preparation cannot run unguarded.
         for dependency in self
-            .repo
-            .dependencies()
+            .session_dependencies()
             .await?
             .into_iter()
             .filter(|dependency| dependency.task_id == id)
@@ -726,8 +938,7 @@ impl<R: Repository + 'static> Engine<R> {
     }
     pub async fn ready_tasks(&self) -> Result<Vec<Task>, EngineError> {
         Ok(self
-            .repo
-            .tasks()
+            .session_tasks()
             .await?
             .into_iter()
             .filter(|t| t.status == TaskStatus::Ready)
@@ -740,18 +951,30 @@ impl<R: Repository + 'static> Engine<R> {
         objective: String,
         criteria: Vec<String>,
     ) -> Result<Task, EngineError> {
-        let tasks = self.repo.tasks().await?;
+        self.delegate_task_in(parent, None, owner, objective, criteria)
+            .await
+    }
+    /// Delegate a child into `milestone` of the parent's plan.
+    pub(crate) async fn delegate_task_in(
+        &self,
+        parent: TaskId,
+        milestone: Option<MilestoneId>,
+        owner: AgentId,
+        objective: String,
+        criteria: Vec<String>,
+    ) -> Result<Task, EngineError> {
+        let tasks = self.session_tasks().await?;
         let mut graph = TaskGraph::default();
         for task in tasks {
             graph.add_root(task);
         }
-        for dependency in self.repo.dependencies().await? {
+        for dependency in self.session_dependencies().await? {
             graph
                 .add_dependency(dependency.task_id, dependency.depends_on)
                 .map_err(|e| RepositoryError::Invariant(e.to_string()))?;
         }
         let child_id = graph
-            .add_child(parent, owner, objective, criteria)
+            .add_child_in(parent, milestone, owner, objective, criteria)
             .map_err(|e| RepositoryError::Invariant(e.to_string()))?;
         let child = graph
             .tasks()
@@ -776,10 +999,10 @@ impl<R: Repository + 'static> Engine<R> {
         depends_on: TaskId,
     ) -> Result<(), EngineError> {
         let mut graph = TaskGraph::default();
-        for value in self.repo.tasks().await? {
+        for value in self.session_tasks().await? {
             graph.add_root(value);
         }
-        for dependency in self.repo.dependencies().await? {
+        for dependency in self.session_dependencies().await? {
             graph
                 .add_dependency(dependency.task_id, dependency.depends_on)
                 .map_err(|e| RepositoryError::Invariant(e.to_string()))?;
@@ -801,7 +1024,8 @@ impl<R: Repository + 'static> Engine<R> {
     }
     pub async fn refresh_ready(&self, max_ready: usize) -> Result<Vec<Task>, EngineError> {
         let session_tasks = self.session_task_ids().await?;
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
+        let milestones = Box::pin(self.advance_milestones(&tasks)).await?;
         let mut graph = TaskGraph::default();
         for mut value in tasks
             .iter()
@@ -813,8 +1037,7 @@ impl<R: Repository + 'static> Engine<R> {
             graph.add_root(value);
         }
         for dependency in self
-            .repo
-            .dependencies()
+            .session_dependencies()
             .await?
             .into_iter()
             .filter(|dependency| {
@@ -833,12 +1056,8 @@ impl<R: Repository + 'static> Engine<R> {
             .filter(|id| !tasks.iter().any(|task| task.retry_of == Some(*id)))
             .filter(|id| {
                 tasks.iter().find(|task| task.id == *id).is_none_or(|task| {
-                    task.work.is_none()
-                        || task.parent.is_none_or(|parent| {
-                            tasks
-                                .iter()
-                                .any(|p| p.id == parent && p.status == TaskStatus::Running)
-                        })
+                    parent_allows_scheduling(task, &tasks)
+                        && milestones::milestone_allows(task, &milestones)
                 })
             })
             .take(max_ready)
@@ -856,9 +1075,15 @@ impl<R: Repository + 'static> Engine<R> {
         self.transition(id, TaskStatus::Ready).await
     }
     pub async fn run_task(&self, id: TaskId) -> Result<(), EngineError> {
+        // An item waiting for an agent runs once the supervisor gives it one.
+        if let Some(task) = self.repo.task(id).await?
+            && task.owner == AgentId::UNASSIGNED
+            && !Box::pin(self.assign_item(&task)).await?
+        {
+            return Ok(());
+        }
         let approved_continuation = self
-            .repo
-            .approvals(self.session)
+            .session_approvals()
             .await?
             .iter()
             .filter(|a| {
@@ -937,29 +1162,53 @@ impl<R: Repository + 'static> Engine<R> {
         if task.status != TaskStatus::Ready {
             return Err(EngineError::NotRunnable(task.status));
         }
-        let agent = self.repo.agent(task.owner).await?.unwrap_or(AgentProfile {
-            id: task.owner,
-            name: "Default Agent".into(),
-            role: "software_developer".into(),
-            provider: self.default_provider.clone(),
-            model: self.default_model.clone(),
-            system_prompt: self.system_prompt.clone(),
-            tools: vec!["file.patch".into(), "process.test".into()],
-            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
-            enabled: true,
-            allowed_targets: vec![],
-            delegation_limits: None,
-        });
+        // With worktrees, work runs only in a git repository; otherwise a
+        // person is asked to make the workspace one.
+        if mode == RunMode::Work
+            && task.work.is_some()
+            && !Box::pin(self.repository_ready(&task)).await?
+        {
+            return Ok(());
+        }
+        // A task whose model turns are spent fails and is escalated instead
+        // of running again.
+        if Box::pin(self.exhaust_spent_turns(id, &self.session_log().await?)).await? {
+            return Ok(());
+        }
+        // So does one whose tokens are spent.
+        if Box::pin(self.exhaust_spent_tokens(&task, &self.session_log().await?)).await? {
+            return Ok(());
+        }
+        // Actions queued behind an approved decision run without a model
+        // call; after a denial they are dropped and the worker is told.
+        if session::uses_session(&task, mode) {
+            match self.pending_queue(id).await? {
+                Some((actions, true)) => {
+                    self.clear_queue(
+                        id,
+                        &actions,
+                        Some("the action before them was denied, so they no longer apply"),
+                    )
+                    .await?;
+                }
+                Some((_, false)) => {
+                    drop(start_guard);
+                    return Box::pin(self.run_queued_actions(id)).await.map(|_| ());
+                }
+                None => {}
+            }
+        }
+        let agent = self.agent_or_default(task.owner).await?;
         let provider_route = if agent.provider.trim().is_empty() {
             &self.default_provider
         } else {
             &agent.provider
         };
-        let provider = Arc::clone(
-            self.providers
-                .get(provider_route)
-                .ok_or_else(|| EngineError::ProviderRouteNotFound(provider_route.clone()))?,
-        );
+        // The agent's own provider must exist even when routing sends
+        // this call elsewhere.
+        self.providers
+            .get(provider_route)
+            .ok_or_else(|| EngineError::ProviderRouteNotFound(provider_route.clone()))?;
         if !(1..=MAX_OUTPUT_TOKENS).contains(&agent.max_output_tokens) {
             return Err(EngineError::InvalidOutputTokenLimit(
                 agent.max_output_tokens,
@@ -1020,6 +1269,22 @@ impl<R: Repository + 'static> Engine<R> {
             && !delegation_targets.is_empty()
             && task.limits.max_children > 0
             && agent.tools.iter().any(|tool| tool == "task.delegate");
+        // The configured tier for this call's purpose answers it, unless
+        // the role is pinned; without routing, the agent's own model does.
+        let purpose = if can_delegate || mode == RunMode::Conversation {
+            routing::CallPurpose::Planning
+        } else {
+            routing::CallPurpose::Implementation
+        };
+        // An item escalated to the stronger model keeps it.
+        let stronger = ladder::on_stronger_model(&self.session_log().await?, id);
+        let (routed_provider, routed_model) = self.call_route(purpose, &agent, stronger);
+        let provider_route = &routed_provider;
+        let provider = Arc::clone(
+            self.providers
+                .get(provider_route)
+                .ok_or_else(|| EngineError::ProviderRouteNotFound(provider_route.clone()))?,
+        );
         let owner_prompt = if mode == RunMode::Conversation {
             prompts::conversation_owner(&agent.system_prompt)
         } else if can_delegate {
@@ -1091,6 +1356,12 @@ impl<R: Repository + 'static> Engine<R> {
                 &delegation_target_names,
                 task.limits.max_children,
             );
+            if agent.tools.iter().any(|tool| tool == "task.delegate")
+                && self.current_milestone(task.id).await?.is_some()
+            {
+                tools.push(amend::amend_tool(&delegation_target_names));
+            }
+            tools.push(messages::message_tool());
             if task.parent.is_none()
                 && task.requested_target.is_none()
                 && self.team_lead == Some(agent.id)
@@ -1102,118 +1373,118 @@ impl<R: Repository + 'static> Engine<R> {
                     input_schema: r#"{"type":"object","properties":{"summary":{"type":"string","minLength":1,"maxLength":20000}},"required":["summary"],"additionalProperties":false}"#.into(),
                 });
             }
+            // The static instructions come first, identical on every
+            // request, so providers can cache them as a prefix.
             format!(
-                "{owner_prompt}\n\n{}\n{}",
+                "{}\n\n{owner_prompt}\n{}",
                 integrated::WORK_INSTRUCTIONS,
                 self.work_context(&task).await?
             )
         } else {
             owner_prompt
         };
+        // Only the tools this role and item can use this turn are offered.
+        let withheld = Box::pin(self.withheld_tools(&task, &agent, mode)).await?;
+        tools.retain(|tool| !withheld.contains_key(tool.name.as_str()));
+        let offered = tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<HashSet<_>>();
         let tool_choice = ToolChoice::Auto;
-        let dependency_context = self.dependency_context(id).await?;
-        let user_content = dependency_context.map_or_else(
-            || task.objective.clone(),
-            |context| prompts::dependency_results(&task.objective, &context),
-        );
-        let user_content = if let Some(previous) = task.retry_of {
-            let proposals = self
-                .repo
-                .approvals(self.session)
-                .await?
-                .into_iter()
-                .filter(|approval| {
-                    approval.task_id == previous && approval.decision == ApprovalDecision::Denied
-                })
-                .map(|approval| compact_denied_action(&approval.action, &approval.reason))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let feedback = self
-                .repo
-                .events(self.session)
-                .await?
-                .into_iter()
-                .filter(|event| event.task_id == Some(previous))
-                .filter_map(|event| match event.kind {
-                    CanonicalEventKind::LeadReviewFinished {
-                        approved: false,
-                        reason,
-                        ..
-                    } => Some(reason),
-                    _ => None,
-                })
-                .rev()
-                .take(2)
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!(
-                "{user_content}\n\n{}",
-                revision_context(&feedback, &proposals)
-            )
+        // A session that already started resends its transcript; only a
+        // first turn builds the system and user messages.
+        let continuing = if session::uses_session(&task, mode) {
+            let window =
+                Box::pin(self.context_window_chars(&provider, provider_route, &routed_model)).await;
+            Box::pin(self.continue_session(&task, &agent, window)).await?
         } else {
-            user_content
+            None
         };
-        let user_content = if task.retry_of.is_none() {
-            let artifacts = self.repo.artifacts().await?;
-            let events = self.repo.events(self.session).await?;
-            let feedback_times = events
-                .iter()
-                .filter_map(|event| match event.kind {
-                    CanonicalEventKind::ArtifactPublished { artifact_id, .. } => {
-                        Some((artifact_id, event.created_at))
-                    }
-                    _ => None,
-                })
-                .collect::<HashMap<_, _>>();
-            let feedback = artifacts
-                .into_iter()
-                .filter(|artifact| {
-                    artifact.producer == task.id
-                        && artifact.kind == "workflow_feedback"
-                        && artifact.location == "automatic-repair"
-                })
-                .max_by_key(|artifact| feedback_times.get(&artifact.id));
-            feedback.map_or(user_content.clone(), |artifact| {
+        let messages = if let Some(messages) = continuing {
+            messages
+        } else {
+            let dependency_context = self.dependency_context(id).await?;
+            let user_content = dependency_context.map_or_else(
+                || task.objective.clone(),
+                |context| prompts::dependency_results(&task.objective, &context),
+            );
+            let user_content = if let Some(previous) = task.retry_of {
+                let proposals = self
+                    .session_approvals()
+                    .await?
+                    .into_iter()
+                    .filter(|approval| {
+                        approval.task_id == previous
+                            && approval.decision == ApprovalDecision::Denied
+                    })
+                    .map(|approval| compact_denied_action(&approval.action, &approval.reason))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let feedback = self
+                    .task_events(previous)
+                    .await?
+                    .into_iter()
+                    .filter_map(|event| match event.kind {
+                        CanonicalEventKind::LeadReviewFinished {
+                            approved: false,
+                            reason,
+                            ..
+                        } => Some(reason),
+                        _ => None,
+                    })
+                    .rev()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 format!(
-                    "{user_content}\n\nLatest automatic repair feedback:\n{}",
-                    artifact.preview
+                    "{user_content}\n\n{}",
+                    revision_context(&feedback, &proposals)
                 )
-            })
-        } else {
-            user_content
-        };
-        let criteria = task
-            .acceptance_criteria
-            .iter()
-            .map(|criterion| format!("- {criterion}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let user_content = prompts::acceptance_criteria(&user_content, &criteria);
-        let approved_continuation = self
-            .repo
-            .approvals(self.session)
-            .await?
-            .into_iter()
-            .filter(|a| {
-                a.task_id == id
-                    && a.action == "provider.continue"
-                    && a.decision == ApprovalDecision::ApprovedOnce
-            })
-            .map(|a| serde_json::from_str::<OutputContinuation>(&a.reason))
-            .collect::<Result<Vec<_>, _>>()?;
-        let output_tokens = approved_continuation
-            .iter()
-            .map(|c| c.next_tokens)
-            .max()
-            .unwrap_or(agent.max_output_tokens);
-        let request = CanonicalRequest {
-            task_id: id,
-            model: if agent.model.trim().is_empty() {
-                self.default_model.clone()
             } else {
-                agent.model.clone()
-            },
-            messages: vec![
+                user_content
+            };
+            let user_content = if task.retry_of.is_none() {
+                let artifacts = self.session_artifacts().await?;
+                let events = self.session_log().await?;
+                let feedback_times = events
+                    .iter()
+                    .filter_map(|event| match event.kind {
+                        CanonicalEventKind::ArtifactPublished { artifact_id, .. } => {
+                            Some((artifact_id, event.created_at))
+                        }
+                        _ => None,
+                    })
+                    .collect::<HashMap<_, _>>();
+                let feedback = artifacts
+                    .into_iter()
+                    .filter(|artifact| {
+                        artifact.producer == task.id
+                            && artifact.kind == "workflow_feedback"
+                            && artifact.location == "automatic-repair"
+                    })
+                    .max_by_key(|artifact| feedback_times.get(&artifact.id));
+                feedback.map_or(user_content.clone(), |artifact| {
+                    format!(
+                        "{user_content}\n\nLatest automatic repair feedback:\n{}",
+                        artifact.preview
+                    )
+                })
+            } else {
+                user_content
+            };
+            let criteria = task
+                .acceptance_criteria
+                .iter()
+                .map(|criterion| format!("- {criterion}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let user_content = prompts::acceptance_criteria(&user_content, &criteria);
+            let user_content = if session::uses_session(&task, mode) {
+                Box::pin(self.with_inbox(task.id, user_content)).await?
+            } else {
+                user_content
+            };
+            let messages = vec![
                 CanonicalMessage {
                     id: MessageId::new(),
                     role: MessageRole::System,
@@ -1235,11 +1506,38 @@ impl<R: Repository + 'static> Engine<R> {
                     role: MessageRole::User,
                     content: user_content,
                 },
-            ],
+            ];
+            if session::uses_session(&task, mode) {
+                Box::pin(self.start_session(&task, &messages)).await?;
+            }
+            messages
+        };
+        let approved_continuation = self
+            .session_approvals()
+            .await?
+            .into_iter()
+            .filter(|a| {
+                a.task_id == id
+                    && a.action == "provider.continue"
+                    && a.decision == ApprovalDecision::ApprovedOnce
+            })
+            .map(|a| serde_json::from_str::<OutputContinuation>(&a.reason))
+            .collect::<Result<Vec<_>, _>>()?;
+        let output_tokens = approved_continuation
+            .iter()
+            .map(|c| c.next_tokens)
+            .max()
+            .unwrap_or(agent.max_output_tokens);
+        let request = CanonicalRequest {
+            task_id: id,
+            model: routed_model.clone(),
+            messages,
             tools,
             tool_choice,
             max_output_tokens: Some(output_tokens),
         };
+        let request_chars = ledger::request_chars(&request);
+        let request_model = request.model.clone();
         let (preview_tx, mut preview_rx) = mpsc::channel(64);
         let collect = collect_response_with_preview(
             provider.as_ref(),
@@ -1335,9 +1633,64 @@ impl<R: Repository + 'static> Engine<R> {
             }
             other => other?,
         };
+        let repaired =
+            task.retry_of.is_some() || budget::repairs_used(&self.session_log().await?, id) > 0;
+        Box::pin(self.record_model_call(
+            ledger::ModelCall {
+                item: &task,
+                role: &agent.role,
+                category: ledger::work_category(&response, can_delegate, repaired),
+                model: &request_model,
+                request_chars,
+                usage_task: Some(id),
+            },
+            &response,
+        ))
+        .await?;
+        if session::uses_session(&task, mode) {
+            Box::pin(self.record_session_turn(id, &response)).await?;
+        }
+        Box::pin(self.process_response(
+            id,
+            &task,
+            &agent,
+            mode,
+            response,
+            Some((&offered, &withheld)),
+        ))
+        .await
+    }
+
+    /// Act on one complete response: run its tool calls in order, ask for
+    /// approvals, and settle the task's state for the next turn.
+    async fn process_response(
+        &self,
+        id: TaskId,
+        task: &Task,
+        agent: &AgentProfile,
+        mode: RunMode,
+        response: Vec<ProviderEvent>,
+        offered: Option<(&HashSet<String>, &HashMap<&'static str, &'static str>)>,
+    ) -> Result<(), EngineError> {
+        // Calls to tools the turn did not offer never run.
+        let (response, refused) = match offered {
+            Some((offered, withheld)) => Self::refuse_unoffered(offered, withheld, agent, response),
+            None => (response, Vec::new()),
+        };
         let mut waiting_approval = false;
         let mut inspected_workspace = false;
+        let mut messages_sent = false;
+        let mut blocking_question = false;
         let mut response_text = String::new();
+        // Slow project checks run before the approval lock, so other tasks'
+        // approvals are not held up while they run.
+        let early_checks = Box::pin(self.early_prechecks(id, task, &response)).await;
+        // The task's own working tree: its worktree, or the shared one.
+        let work_space = if self.workspace.is_some() {
+            Some(self.task_workspace(task).await?)
+        } else {
+            None
+        };
         // Publish only after the complete provider response has succeeded.
         let _approval_guard = self.approval_lock.lock().await;
         let current = self.repo.task(id).await?.ok_or(EngineError::TaskNotFound)?;
@@ -1345,19 +1698,30 @@ impl<R: Repository + 'static> Engine<R> {
             return Err(EngineError::NotRunnable(current.status));
         }
         let mut proposals = Vec::new();
-        let mut side_effects = 0;
+        let mut side_effects = 0_usize;
+        let mut plans = 0_usize;
         let mut inspections = 0;
         let mut seen_inspections = HashSet::new();
         let mut repeated_inspections = HashSet::new();
         let mut direct_answer: Option<(String, ArtifactId)> = None;
+        // A work response runs in order: protocol mistakes become feedback,
+        // and actions after the first one that waits are queued.
+        let (response, mut queued, mut notes) = if session::uses_session(task, mode) {
+            let plan = actions::plan_work_response(response);
+            (plan.now, plan.queued, plan.notes)
+        } else {
+            (response, Vec::new(), Vec::new())
+        };
+        notes.splice(0..0, refused);
+        self.protocol_feedback(id, &notes).await?;
         let has_inspections = response.iter().any(|event| {
             matches!(event, ProviderEvent::ToolRequest(call) if matches!(call.name.as_str(), "file.read" | "search.text"))
         });
         let inspection_evidence = if has_inspections {
             Some((
-                self.repo.artifacts().await?,
-                self.repo.approvals(self.session).await?,
-                self.repo.events(self.session).await?,
+                self.session_artifacts().await?,
+                self.session_approvals().await?,
+                self.session_log().await?,
             ))
         } else {
             None
@@ -1367,6 +1731,12 @@ impl<R: Repository + 'static> Engine<R> {
                 if !(agent.tools.contains(&call.name)
                     || task.work.is_some()
                         && matches!(call.name.as_str(), "task.complete" | "task.blocked")
+                    || task.work.is_some()
+                        && call.name == "plan.amend"
+                        && agent.tools.iter().any(|tool| tool == "task.delegate")
+                    || task.work.is_some()
+                        && mode == RunMode::Work
+                        && call.name == messages::MESSAGE_TOOL
                     || call.name == "task.answer"
                         && task.work.is_some()
                         && task.parent.is_none()
@@ -1380,27 +1750,43 @@ impl<R: Repository + 'static> Engine<R> {
                 }
                 if task.work.is_some() && call.name == "task.delegate" {
                     match self
-                        .validate_integrated_plan(&task, &agent, &call.arguments_json)
+                        .validate_integrated_plan(task, agent, &call.arguments_json)
                         .await
                     {
                         Ok(()) => {}
                         Err(error @ EngineError::InvalidDelegationPlan(_))
                         | Err(error @ EngineError::InvalidToolArguments(_)) => {
-                            let feedback = format!(
-                                "Voff rejected this task.delegate plan: {error}. No tasks were dispatched. Revise the plan to match the tool schema and workflow requirements, then submit a complete valid plan."
-                            );
-                            self.publish_artifact(Artifact {
-                                id: ArtifactId::new(),
-                                producer: id,
-                                kind: "workflow_feedback".into(),
-                                location: "task.delegate".into(),
-                                digest: String::new(),
-                                preview: feedback.clone(),
-                            })
+                            Box::pin(self.reject_work_action(
+                                task,
+                                "task.delegate",
+                                &call.arguments_json,
+                                &error,
+                            ))
                             .await?;
-                            self.record(Some(id), CanonicalEventKind::ProviderWarning(feedback))
-                                .await?;
-                            self.transition(id, TaskStatus::Ready).await?;
+                            return Ok(());
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    // Plans after the first are the next milestones; they
+                    // count as one delegation.
+                    plans += 1;
+                    continue;
+                }
+                if task.work.is_some() && call.name == "plan.amend" {
+                    match self
+                        .validate_plan_amendment(task, agent, &call.arguments_json)
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(error @ EngineError::InvalidDelegationPlan(_))
+                        | Err(error @ EngineError::InvalidToolArguments(_)) => {
+                            Box::pin(self.reject_work_action(
+                                task,
+                                "plan.amend",
+                                &call.arguments_json,
+                                &error,
+                            ))
+                            .await?;
                             return Ok(());
                         }
                         Err(error) => return Err(error),
@@ -1409,6 +1795,8 @@ impl<R: Repository + 'static> Engine<R> {
                     continue;
                 }
                 match call.name.as_str() {
+                    // Routed and checked when sent; problems are feedback.
+                    messages::MESSAGE_TOOL => {}
                     "review.request" if task.work.is_some() => {
                         return Err(EngineError::InvalidDelegationPlan(
                             "use one contract-first task.delegate plan including integration"
@@ -1416,48 +1804,16 @@ impl<R: Repository + 'static> Engine<R> {
                         ));
                     }
                     "task.complete" if task.work.is_some() => {
-                        let proposal_digest =
-                            integrated::completion_proposal_digest(&call.arguments_json);
                         if let Err(error) =
-                            self.validate_completion(&task, &call.arguments_json).await
+                            self.validate_completion(task, &call.arguments_json).await
                         {
-                            let repeated = self.repo.artifacts().await?.iter().any(|artifact| {
-                                artifact.producer == id
-                                    && artifact.kind == "workflow_feedback"
-                                    && artifact.location == "task.complete"
-                                    && artifact.digest == proposal_digest
-                            });
-                            let feedback = if repeated {
-                                format!(
-                                    "Voff rejected this task.complete proposal again: {error}. This proposal is identical to the previously rejected completion, so Voff will not automatically retry it. A recovery request has been sent to the parent Team Lead; revise the evidence or task plan before submitting completion again."
-                                )
-                            } else {
-                                format!(
-                                    "Voff rejected this task.complete proposal: {error}. No completion was recorded. Correct the specific evidence issue above and submit a revised proposal."
-                                )
-                            };
-                            self.publish_artifact(Artifact {
-                                id: ArtifactId::new(),
-                                producer: id,
-                                kind: "workflow_feedback".into(),
-                                location: "task.complete".into(),
-                                digest: proposal_digest,
-                                preview: feedback.clone(),
-                            })
+                            Box::pin(self.reject_work_action(
+                                task,
+                                "task.complete",
+                                &call.arguments_json,
+                                &error,
+                            ))
                             .await?;
-                            self.record(Some(id), CanonicalEventKind::ProviderWarning(feedback))
-                                .await?;
-                            if repeated {
-                                self.pause_for_loop_recovery(
-                                    id,
-                                    format!(
-                                        "The same task.complete proposal was rejected more than once: {error}. Review the evidence scope and provide a different completion proposal or recovery plan."
-                                    ),
-                                )
-                                .await?;
-                            } else {
-                                self.transition(id, TaskStatus::Ready).await?;
-                            }
                             return Ok(());
                         }
                         side_effects += 1;
@@ -1504,7 +1860,7 @@ impl<R: Repository + 'static> Engine<R> {
                             artifacts,
                             approvals,
                             events,
-                            self.workspace.as_ref(),
+                            work_space.as_ref(),
                         )? {
                             let feedback_key =
                                 format!("file.read:{}:{}", args.path.display(), args.offset);
@@ -1536,7 +1892,7 @@ impl<R: Repository + 'static> Engine<R> {
                             artifacts,
                             approvals,
                             events,
-                            self.workspace.as_ref(),
+                            work_space.as_ref(),
                         )? {
                             let feedback_key = format!("search.text:{}", args.query);
                             repeated_inspections.insert((call.name.clone(), feedback_key));
@@ -1566,6 +1922,7 @@ impl<R: Repository + 'static> Engine<R> {
                 "one response may inspect at most eight workspace items".into(),
             ));
         }
+        let side_effects = side_effects + usize::from(plans > 0);
         if side_effects > 1
             || (side_effects > 0 && (!proposals.is_empty() || inspections > 0))
             || (inspections > 0 && !proposals.is_empty())
@@ -1575,7 +1932,7 @@ impl<R: Repository + 'static> Engine<R> {
             ));
         }
         if !proposals.is_empty() {
-            self.validate_delegation_proposals(&task, &agent, &proposals)
+            self.validate_delegation_proposals(task, agent, &proposals)
                 .await?;
         }
         for event in response {
@@ -1586,12 +1943,8 @@ impl<R: Repository + 'static> Engine<R> {
                 }
                 ProviderEvent::OutputDelta(_) => continue,
                 ProviderEvent::Retrying { .. } => continue,
-                ProviderEvent::Usage(u) => CanonicalEventKind::Usage {
-                    input_tokens: u.input_tokens,
-                    cached_input_tokens: u.cached_input_tokens,
-                    output_tokens: u.output_tokens,
-                    model: u.model,
-                },
+                // Recorded with the ledger entry when the response arrived.
+                ProviderEvent::Usage(_) => continue,
                 ProviderEvent::Warning(s) => CanonicalEventKind::ProviderWarning(s),
                 ProviderEvent::ToolRequest(mut request) => {
                     if task.work.is_some() && request.name == "task.blocked" {
@@ -1626,6 +1979,20 @@ impl<R: Repository + 'static> Engine<R> {
                         waiting_approval = true;
                         continue;
                     }
+                    if request.name == messages::MESSAGE_TOOL {
+                        match Box::pin(self.send_message(task, &request.arguments_json)).await? {
+                            messages::Sent::Delivered { blocking } => {
+                                messages_sent = true;
+                                blocking_question |= blocking;
+                            }
+                            messages::Sent::Refused(note) => {
+                                self.protocol_feedback(id, &[note]).await?;
+                                inspected_workspace = true;
+                            }
+                            messages::Sent::SenderEscalated => return Ok(()),
+                        }
+                        continue;
+                    }
                     if request.name == "task.answer" {
                         let answer: AnswerArguments =
                             serde_json::from_str(&request.arguments_json)?;
@@ -1639,6 +2006,18 @@ impl<R: Repository + 'static> Engine<R> {
                         };
                         self.publish_artifact(artifact.clone()).await?;
                         direct_answer = Some((answer.summary, artifact.id));
+                        continue;
+                    }
+                    if task.work.is_some() && request.name == "plan.amend" {
+                        self.request_approval(
+                            id,
+                            request.id,
+                            "plan.amend".into(),
+                            ".".into(),
+                            request.arguments_json,
+                        )
+                        .await?;
+                        waiting_approval = true;
                         continue;
                     }
                     if task.work.is_some() && request.name == "task.delegate" {
@@ -1676,7 +2055,7 @@ impl<R: Repository + 'static> Engine<R> {
                             )?]
                         };
                         if let Err(error) = self
-                            .validate_delegation_proposals(&task, &agent, &proposals)
+                            .validate_delegation_proposals(task, agent, &proposals)
                             .await
                         {
                             self.record(
@@ -1770,8 +2149,7 @@ impl<R: Repository + 'static> Engine<R> {
                                 inspected_workspace = true;
                                 continue;
                             }
-                            let (preview, digest) = self
-                                .workspace
+                            let (preview, digest) = work_space
                                 .as_ref()
                                 .ok_or(EngineError::WorkflowNotConfigured)?
                                 .read_page_with_digest(&args.path, args.offset)?;
@@ -1828,8 +2206,7 @@ impl<R: Repository + 'static> Engine<R> {
                                 inspected_workspace = true;
                                 continue;
                             }
-                            let workspace = self
-                                .workspace
+                            let workspace = work_space
                                 .as_ref()
                                 .ok_or(EngineError::WorkflowNotConfigured)?;
                             let matches = workspace.search_text(&args.query, args.limit)?;
@@ -1865,8 +2242,20 @@ impl<R: Repository + 'static> Engine<R> {
                             continue;
                         }
                         "task.complete" if task.work.is_some() => {
-                            self.validate_completion(&task, &request.arguments_json)
+                            self.validate_completion(task, &request.arguments_json)
                                 .await?;
+                            // The item's own checks run where it works,
+                            // before its completion is recorded.
+                            if let Some(failure) = Box::pin(self.failed_item_check(task)).await? {
+                                Box::pin(self.reject_work_action(
+                                    task,
+                                    "task.complete",
+                                    &request.arguments_json,
+                                    &EngineError::InvalidDelegationPlan(failure),
+                                ))
+                                .await?;
+                                return Ok(());
+                            }
                         }
                         "file.patch" => {
                             let args: PatchArguments =
@@ -1884,20 +2273,46 @@ impl<R: Repository + 'static> Engine<R> {
                                 waiting_approval = true;
                                 continue;
                             }
-                            let workspace = self
-                                .workspace
+                            let workspace = work_space
                                 .as_ref()
                                 .ok_or(EngineError::WorkflowNotConfigured)?;
-                            let mut proposals = Vec::new();
-                            for patch in args.into_patches() {
-                                if !integrated::task_owns_path(&task, &patch.path) {
-                                    return Err(ToolError::OutsideWorkspace.into());
-                                }
-                                proposals.push(workspace.propose_replacement(
+                            let (proposals, mut problem) =
+                                self.patch_proposals(workspace, id, task, args)?;
+                            // Deterministic checks run before any review: a
+                            // failing patch never reaches a reviewer. They
+                            // ran before the approval lock was taken; here
+                            // only the files they judged and the check
+                            // configuration are compared. A change to
+                            // either since then is checked again.
+                            if problem.is_none() {
+                                let configuration = policy::configuration_digest(workspace.root());
+                                problem = match early_checks.verdict_for(&proposals, &configuration)
+                                {
+                                    Some(verdict) => verdict,
+                                    None => {
+                                        Box::pin(self.precheck_patch(workspace, &proposals)).await?
+                                    }
+                                };
+                            }
+                            if let Some(problem) = problem {
+                                self.protocol_feedback(
                                     id,
-                                    &patch.path,
-                                    patch.replacement,
-                                )?);
+                                    &[format!(
+                                        "file.patch was not applied: {problem}. No file was changed."
+                                    )],
+                                )
+                                .await?;
+                                if !queued.is_empty() {
+                                    self.clear_queue(
+                                        id,
+                                        &queued,
+                                        Some("the patch before them was not applied"),
+                                    )
+                                    .await?;
+                                    queued.clear();
+                                }
+                                inspected_workspace = true;
+                                continue;
                             }
                             for proposal in &proposals {
                                 self.publish_artifact(proposal.artifact()).await?;
@@ -1924,7 +2339,7 @@ impl<R: Repository + 'static> Engine<R> {
                                 serde_json::from_str(&request.arguments_json)?;
                             command_spec(&args, Path::new("."))?;
                             if let Some(report_id) =
-                                self.reusable_verification_report(&task, &args).await?
+                                self.reusable_verification_report(task, &args).await?
                             {
                                 let feedback = format!(
                                     "This exact verification already passed after the latest approved workspace patch. Reuse test_report artifact {report_id} and continue to task.complete when acceptance criteria are met. Do not rerun it unless a later approved patch changes the workspace."
@@ -1980,8 +2395,42 @@ impl<R: Repository + 'static> Engine<R> {
             self.finish_task(id, summary, vec![artifact_id]).await?;
             return Ok(());
         }
+        if !queued.is_empty() {
+            let status = self
+                .repo
+                .task(id)
+                .await?
+                .ok_or(EngineError::TaskNotFound)?
+                .status;
+            if matches!(status, TaskStatus::Running | TaskStatus::WaitingApproval) {
+                self.record(
+                    Some(id),
+                    CanonicalEventKind::ActionsQueued { actions: queued },
+                )
+                .await?;
+                inspected_workspace = true;
+            } else {
+                self.clear_queue(id, &queued, Some("the action before them stopped the task"))
+                    .await?;
+            }
+        }
         if !waiting_approval {
-            if inspected_workspace {
+            // A blocking question is not a failure: the task waits for
+            // its answer.
+            if blocking_question {
+                self.transition(id, TaskStatus::WaitingMessage).await?;
+                return Ok(());
+            }
+            if inspected_workspace || !notes.is_empty() {
+                self.transition(id, TaskStatus::Ready).await?;
+                return Ok(());
+            }
+            // A Planner that answered (or had nothing to add) between its
+            // items' turns goes back to waiting for them.
+            if task.work.is_some() && Box::pin(self.plans_live_children(id)).await? {
+                return Ok(());
+            }
+            if messages_sent {
                 self.transition(id, TaskStatus::Ready).await?;
                 return Ok(());
             }
@@ -1996,6 +2445,22 @@ impl<R: Repository + 'static> Engine<R> {
             self.finish_task(id, response_text, vec![]).await?;
         }
         Ok(())
+    }
+
+    async fn agent_or_default(&self, owner: AgentId) -> Result<AgentProfile, EngineError> {
+        Ok(self.repo.agent(owner).await?.unwrap_or(AgentProfile {
+            id: owner,
+            name: "Default Agent".into(),
+            role: "software_developer".into(),
+            provider: self.default_provider.clone(),
+            model: self.default_model.clone(),
+            system_prompt: self.system_prompt.clone(),
+            tools: vec!["file.patch".into(), "process.test".into()],
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            enabled: true,
+            allowed_targets: vec![],
+            delegation_limits: None,
+        }))
     }
 
     async fn pause_for_loop_recovery(
@@ -2063,10 +2528,10 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(reusable_verification_report(
             task,
             request,
-            &self.repo.tasks().await?,
-            &self.repo.approvals(self.session).await?,
-            &self.repo.events(self.session).await?,
-            &self.repo.artifacts().await?,
+            &self.session_tasks().await?,
+            &self.session_approvals().await?,
+            &self.session_log().await?,
+            &self.session_artifacts().await?,
         ))
     }
 
@@ -2135,6 +2600,8 @@ impl<R: Repository + 'static> Engine<R> {
             return Ok(approval);
         }
         if decision == ApprovalDecision::Denied {
+            // Tell the agent which rule asked for a person and why.
+            Box::pin(self.explain_person_denial(&approval, false)).await?;
             self.transition(approval.task_id, TaskStatus::Blocked)
                 .await?;
             self.close_pending_approvals(approval.task_id).await?;
@@ -2193,15 +2660,15 @@ impl<R: Repository + 'static> Engine<R> {
                             "could not persist task continuation checkpoint"
                         );
                     }
-                    let has_pending =
-                        self.repo
-                            .approvals(self.session)
-                            .await?
-                            .into_iter()
-                            .any(|candidate| {
-                                candidate.task_id == approval.task_id
-                                    && candidate.decision == ApprovalDecision::Pending
-                            });
+                    let has_pending = self
+                        .repo
+                        .approvals_for_tasks(&[approval.task_id])
+                        .await?
+                        .into_iter()
+                        .any(|candidate| {
+                            candidate.task_id == approval.task_id
+                                && candidate.decision == ApprovalDecision::Pending
+                        });
                     if !has_pending {
                         let inspection_continuing = parent.work.is_none()
                             && matches!(
@@ -2213,7 +2680,8 @@ impl<R: Repository + 'static> Engine<R> {
                                 approval.action.as_str(),
                                 "file.patch" | "process.test" | "file.read"
                             ))
-                            || inspection_continuing;
+                            || inspection_continuing
+                            || approval.action == worktree::GIT_INIT;
                         self.transition(
                             approval.task_id,
                             if continuing {
@@ -2246,8 +2714,14 @@ impl<R: Repository + 'static> Engine<R> {
                             .await?;
                         } else if matches!(
                             approval.action.as_str(),
-                            "task.delegate" | "review.request" | "task.plan"
+                            "task.delegate" | "review.request" | "task.plan" | "plan.amend"
                         ) {
+                            self.finalize_parent_tasks().await?;
+                        } else if approval.action == worktree::DELIVER {
+                            let delivery: worktree::Delivery =
+                                serde_json::from_str(&approval.reason)?;
+                            self.finish_task(parent.id, delivery.summary, delivery.evidence)
+                                .await?;
                             self.finalize_parent_tasks().await?;
                         } else if parent.work.is_some() && approval.action == "task.complete" {
                             let completion = async {
@@ -2281,8 +2755,7 @@ impl<R: Repository + 'static> Engine<R> {
                             }
                         } else {
                             let evidence = self
-                                .repo
-                                .artifacts()
+                                .session_artifacts()
                                 .await?
                                 .into_iter()
                                 .filter(|artifact| artifact.producer == approval.task_id)
@@ -2299,8 +2772,7 @@ impl<R: Repository + 'static> Engine<R> {
                 }
                 Err(EngineError::Tool(ToolError::PatchConflict)) => {
                     if let Some(artifact) = self
-                        .repo
-                        .artifacts()
+                        .session_artifacts()
                         .await?
                         .into_iter()
                         .find(|a| a.producer == approval.task_id)
@@ -2327,6 +2799,26 @@ impl<R: Repository + 'static> Engine<R> {
                         } else {
                             TaskStatus::Failed
                         },
+                    )
+                    .await?;
+                }
+                Err(error) if approval.action == worktree::DELIVER => {
+                    // Only a person can clean their tree or merge by hand:
+                    // the run stays ready for another delivery approval.
+                    let delivery: worktree::Delivery = serde_json::from_str(&approval.reason)?;
+                    self.record(
+                        Some(approval.task_id),
+                        CanonicalEventKind::AwaitingHumanDecision {
+                            reason: format!("delivery to your branch failed: {error}"),
+                        },
+                    )
+                    .await?;
+                    self.request_approval(
+                        approval.task_id,
+                        ToolCallId::new(),
+                        worktree::DELIVER.into(),
+                        ".".into(),
+                        serde_json::to_string(&delivery)?,
                     )
                     .await?;
                 }
@@ -2362,6 +2854,9 @@ impl<R: Repository + 'static> Engine<R> {
     async fn dispatch_approved(&self, approval: &Approval) -> Result<(), EngineError> {
         match approval.action.as_str() {
             "task.plan" => self.dispatch_integrated_plan(approval).await,
+            "plan.amend" => Box::pin(self.apply_plan_amendment(approval)).await,
+            worktree::GIT_INIT => self.initialize_repository(),
+            worktree::DELIVER => Box::pin(self.deliver(approval)).await,
             "task.complete" => {
                 let task = self
                     .repo
@@ -2379,10 +2874,12 @@ impl<R: Repository + 'static> Engine<R> {
                     .task(approval.task_id)
                     .await?
                     .ok_or(EngineError::TaskNotFound)?;
-                let artifacts = self.repo.artifacts().await?;
+                let artifacts = self.session_artifacts().await?;
                 let mut proposals = Vec::new();
                 for args in args.into_patches() {
-                    if !integrated::task_owns_path(&task, &args.path) {
+                    if !integrated::task_owns_path(&task, &args.path)
+                        || contracts::is_contract_path(&args.path)
+                    {
                         return Err(ToolError::OutsideWorkspace.into());
                     }
                     let artifact = artifacts
@@ -2401,22 +2898,24 @@ impl<R: Repository + 'static> Engine<R> {
                         task_id: approval.task_id,
                         path: args.path,
                         base_digest: artifact.digest.clone(),
-                        replacement: args.replacement,
+                        replacement: args.replacement.ok_or_else(|| {
+                            EngineError::InvalidDelegationPlan(
+                                "an approved patch carries its full result".into(),
+                            )
+                        })?,
                         preview: artifact.preview.clone(),
                     });
                 }
-                self.workspace
-                    .as_ref()
-                    .ok_or(EngineError::WorkflowNotConfigured)?
+                self.workspace_of(approval.task_id)
+                    .await?
                     .apply_patch_batch(&proposals, true)?;
                 Ok(())
             }
             "file.read" => {
                 let args: ReadArguments = serde_json::from_str(&approval.reason)?;
                 let (preview, digest) = self
-                    .workspace
-                    .as_ref()
-                    .ok_or(EngineError::WorkflowNotConfigured)?
+                    .workspace_of(approval.task_id)
+                    .await?
                     .read_page_with_digest(&args.path, args.offset)?;
                 self.publish_artifact(Artifact {
                     id: ArtifactId::new(),
@@ -2431,19 +2930,17 @@ impl<R: Repository + 'static> Engine<R> {
             }
             "process.test" => {
                 let args: TestArguments = serde_json::from_str(&approval.reason)?;
-                let workspace = self
-                    .workspace
-                    .as_ref()
-                    .ok_or(EngineError::WorkflowNotConfigured)?;
-                let (spec, purpose, verification) =
+                let workspace = self.workspace_of(approval.task_id).await?;
+                let (mut spec, purpose, verification) =
                     command_spec(&args, &workspace.root().join(&approval.working_directory))?;
+                // Only a command the user's policy names reaches the network.
+                let argv = std::iter::once(spec.program.clone())
+                    .chain(spec.args.iter().cloned())
+                    .collect::<Vec<_>>();
+                spec.network = self.project_policy.allows_network(&argv);
                 let command = format!("{} {}", spec.program, spec.args.join(" "));
                 let grant = ExecutionGrant::from_approval(approval)?;
-                let executor = self
-                    .executor
-                    .as_ref()
-                    .ok_or(EngineError::WorkflowNotConfigured)?
-                    .clone();
+                let executor = self.executor_of(approval.task_id).await?;
                 let (output_tx, mut output_rx) = mpsc::channel(32);
                 let execution = executor.execute_streaming(&spec, grant, output_tx);
                 tokio::pin!(execution);
@@ -2547,8 +3044,7 @@ impl<R: Repository + 'static> Engine<R> {
                     .await?;
                 if approval.action == "review.request" {
                     let prerequisites = self
-                        .repo
-                        .tasks()
+                        .session_tasks()
                         .await?
                         .into_iter()
                         .filter(|task| task.parent == Some(approval.task_id) && task.id != child.id)
@@ -2572,8 +3068,7 @@ impl<R: Repository + 'static> Engine<R> {
         let current = self.repo.task(id).await?.ok_or(EngineError::TaskNotFound)?;
         if current.work.is_some() {
             let completion_approval = self
-                .repo
-                .approvals(self.session)
+                .session_approvals()
                 .await?
                 .into_iter()
                 .filter(|approval| {
@@ -2588,7 +3083,7 @@ impl<R: Repository + 'static> Engine<R> {
                     self.cancel_superseded_children(id, &superseded).await?;
                 }
             }
-            let tasks = self.repo.tasks().await?;
+            let tasks = self.session_tasks().await?;
             let children = tasks
                 .iter()
                 .filter(|task| task.parent == Some(id))
@@ -2617,15 +3112,14 @@ impl<R: Repository + 'static> Engine<R> {
                     ));
                 }
             } else {
-                let answer_artifact = self.repo.artifacts().await?.into_iter().any(|artifact| {
+                let answer_artifact = self.session_artifacts().await?.into_iter().any(|artifact| {
                     artifact.producer == id
                         && artifact.kind == "team_lead_answer"
                         && evidence.contains(&artifact.id)
                 });
                 if !answer_artifact {
                     let approval = self
-                        .repo
-                        .approvals(self.session)
+                        .session_approvals()
                         .await?
                         .into_iter()
                         .find(|approval| {
@@ -2642,6 +3136,27 @@ impl<R: Repository + 'static> Engine<R> {
                 }
             }
         }
+        if current.work.is_some() && self.delivers_by_approval(&current) {
+            let delivered = self.session_approvals().await?.into_iter().any(|approval| {
+                approval.task_id == id
+                    && approval.action == worktree::DELIVER
+                    && approval.decision != ApprovalDecision::Denied
+            });
+            let approved = self.session_approvals().await?.into_iter().any(|approval| {
+                approval.task_id == id
+                    && approval.action == worktree::DELIVER
+                    && approval.decision == ApprovalDecision::ApprovedOnce
+            });
+            if !approved {
+                if !delivered {
+                    Box::pin(self.request_delivery(&current, summary, evidence)).await?;
+                }
+                return Ok(current);
+            }
+        }
+        if current.work.is_some() && current.parent.is_some() {
+            Box::pin(self.merge_finished_item(&current)).await?;
+        }
         let mut task = self.transition(id, TaskStatus::Completed).await?;
         task.result = Some(TaskResult {
             summary: summary.clone(),
@@ -2654,7 +3169,7 @@ impl<R: Repository + 'static> Engine<R> {
         )
         .await?;
         self.events
-            .send(EngineEvent::TaskUpdated(task.clone()))
+            .send(EngineEvent::TaskUpdated(Box::new(task.clone())))
             .await
             .map_err(|_| EngineError::ChannelClosed)?;
         Ok(task)
@@ -2665,7 +3180,7 @@ impl<R: Repository + 'static> Engine<R> {
         selected: &[TaskId],
     ) -> Result<(), EngineError> {
         let _start_guard = self.task_start_lock.lock().await;
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let roots = selected.iter().copied().collect::<HashSet<_>>();
         for root in &roots {
             if !tasks
@@ -2696,7 +3211,9 @@ impl<R: Repository + 'static> Engine<R> {
                 task.id == **id
                     && matches!(
                         task.status,
-                        TaskStatus::Running | TaskStatus::WaitingApproval
+                        TaskStatus::Running
+                            | TaskStatus::WaitingApproval
+                            | TaskStatus::WaitingMessage
                     )
             })
         }) {
@@ -2719,8 +3236,7 @@ impl<R: Repository + 'static> Engine<R> {
     }
     pub async fn child_results(&self, parent: TaskId) -> Result<Vec<TaskResult>, EngineError> {
         Ok(self
-            .repo
-            .tasks()
+            .session_tasks()
             .await?
             .into_iter()
             .filter(|t| t.parent == Some(parent))
@@ -2728,15 +3244,14 @@ impl<R: Repository + 'static> Engine<R> {
             .collect())
     }
     async fn dependency_context(&self, task: TaskId) -> Result<Option<String>, EngineError> {
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let current = tasks
             .iter()
             .find(|candidate| candidate.id == task)
             .ok_or(EngineError::TaskNotFound)?;
         let retry_lineage = integrated::retry_lineage_ids(current, &tasks);
         let mut dependency_ids = self
-            .repo
-            .dependencies()
+            .session_dependencies()
             .await?
             .into_iter()
             .filter(|dependency| dependency.task_id == task)
@@ -2777,51 +3292,62 @@ impl<R: Repository + 'static> Engine<R> {
         Ok((!lines.is_empty()).then(|| lines.join("\n")))
     }
 
+    /// Propagate prerequisite failures to dependents, and undo that once the
+    /// prerequisite can complete again. A Blocked prerequisite never fails
+    /// its dependents: they keep waiting in Queued. A dependent failed here
+    /// records a recovery request, so it is visibly recoverable, and returns
+    /// to Queued when its prerequisite recovers (for example after a retry).
     async fn reconcile_dependency_failures(&self) -> Result<(), EngineError> {
         let session_tasks = self.session_task_ids().await?;
         let tasks = self
-            .repo
-            .tasks()
+            .session_tasks()
             .await?
             .into_iter()
             .filter(|task| session_tasks.contains(&task.id))
             .collect::<Vec<_>>();
-        let by_id = tasks
-            .iter()
-            .map(|task| {
-                (
-                    task.id,
-                    latest_attempt(&tasks, task.id).map_or(task.status, |latest| latest.status),
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        for dependency in self
-            .repo
-            .dependencies()
+        let dependencies = self
+            .session_dependencies()
             .await?
             .into_iter()
             .filter(|dependency| {
                 session_tasks.contains(&dependency.task_id)
                     && session_tasks.contains(&dependency.depends_on)
             })
-        {
-            if by_id.get(&dependency.task_id) == Some(&TaskStatus::Queued)
-                && matches!(
-                    by_id.get(&dependency.depends_on),
-                    Some(TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Blocked)
-                )
+            .collect::<Vec<_>>();
+        let events = self.session_log().await?;
+        for task in tasks.iter().filter(|task| {
+            coordination::resumable_dependency_failure(task, &tasks, &dependencies, &events)
+        }) {
+            self.transition(task.id, TaskStatus::Queued).await?;
+        }
+        let mut failed = HashSet::new();
+        for dependency in &dependencies {
+            let (Some(dependent), Some(prerequisite)) = (
+                latest_attempt(&tasks, dependency.task_id),
+                latest_attempt(&tasks, dependency.depends_on),
+            ) else {
+                continue;
+            };
+            if dependent.status != TaskStatus::Queued
+                || failed.contains(&dependent.id)
+                || !coordination::fails_dependents(prerequisite, &tasks, &events)
             {
-                self.record(
-                    Some(dependency.task_id),
-                    CanonicalEventKind::ProviderFailed(format!(
-                        "dependency {} did not complete successfully",
-                        dependency.depends_on
-                    )),
-                )
-                .await?;
-                self.transition(dependency.task_id, TaskStatus::Failed)
-                    .await?;
+                continue;
             }
+            failed.insert(dependent.id);
+            self.record(
+                Some(dependent.id),
+                CanonicalEventKind::WorkRecoveryRequested {
+                    reason: format!(
+                        "{}: prerequisite {} ended {:?} without success; this task waits again once it is retried or re-planned",
+                        coordination::DEPENDENCY_FAILED_PREFIX,
+                        prerequisite.id,
+                        prerequisite.status
+                    ),
+                },
+            )
+            .await?;
+            self.transition(dependent.id, TaskStatus::Failed).await?;
         }
         Ok(())
     }
@@ -2830,8 +3356,7 @@ impl<R: Repository + 'static> Engine<R> {
         let _guard = self.reconciliation_lock.lock().await;
         let session_tasks = self.session_task_ids().await?;
         let tasks = self
-            .repo
-            .tasks()
+            .session_tasks()
             .await?
             .into_iter()
             .filter(|task| session_tasks.contains(&task.id))
@@ -2842,30 +3367,45 @@ impl<R: Repository + 'static> Engine<R> {
             .filter(|parent| tasks.iter().any(|task| task.parent == Some(parent.id)))
             .cloned()
             .collect::<Vec<_>>();
+        let dependencies = self.session_dependencies().await?;
+        let events = self.session_log().await?;
+        // A child under automatic recovery is still active. A queued child
+        // whose prerequisite can no longer complete keeps waiting, but its
+        // parent must not wait for it.
+        let unsuccessful = |child: &Task| {
+            coordination::settled_unsuccessfully(child, &tasks, &events)
+                || child.status == TaskStatus::Queued
+                    && dependencies
+                        .iter()
+                        .filter(|dependency| dependency.task_id == child.id)
+                        .filter_map(|dependency| latest_attempt(&tasks, dependency.depends_on))
+                        .any(|prerequisite| {
+                            coordination::settled_unsuccessfully(prerequisite, &tasks, &events)
+                        })
+        };
+        // Items a plan amendment removed are not waited for.
+        let withdrawn = events
+            .iter()
+            .filter(|event| matches!(event.kind, CanonicalEventKind::ItemWithdrawn { .. }))
+            .filter_map(|event| event.task_id)
+            .collect::<HashSet<_>>();
         for parent in parents {
             let children = tasks
                 .iter()
                 .filter(|task| task.parent == Some(parent.id))
+                .filter(|task| !withdrawn.contains(&task.id))
                 .filter(|task| {
                     !tasks
                         .iter()
                         .any(|candidate| candidate.retry_of == Some(task.id))
                 })
                 .collect::<Vec<_>>();
-            if children.iter().any(|child| {
-                matches!(
-                    child.status,
-                    TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Blocked
-                )
-            }) {
+            if children.iter().any(|child| unsuccessful(child)) {
                 let reason = format!(
                     "delegated tasks unsuccessful: {}",
                     children
                         .iter()
-                        .filter(|child| matches!(
-                            child.status,
-                            TaskStatus::Failed | TaskStatus::Blocked | TaskStatus::Cancelled
-                        ))
+                        .filter(|child| unsuccessful(child))
                         .map(|child| format!("{} ({:?})", child.id, child.status))
                         .collect::<Vec<_>>()
                         .join(", ")
@@ -2880,6 +3420,15 @@ impl<R: Repository + 'static> Engine<R> {
                 .iter()
                 .all(|child| child.status == TaskStatus::Completed)
             {
+                // A root of verified work is never completed from its
+                // items' summaries: the Planner decides what comes next,
+                // or accepts it against its own criteria. (A root outside
+                // the verified workflow has no task.complete to accept
+                // with, and still finishes from its results.)
+                if parent.parent.is_none() && parent.work.is_some() {
+                    Box::pin(self.planner_turn(&parent, &children)).await?;
+                    continue;
+                }
                 let results = children
                     .iter()
                     .filter_map(|child| child.result.as_ref())
@@ -2899,22 +3448,82 @@ impl<R: Repository + 'static> Engine<R> {
         Ok(())
     }
 
-    async fn session_task_ids(&self) -> Result<HashSet<TaskId>, EngineError> {
-        Ok(self
-            .repo
-            .events(self.session)
+    /// This session's tasks, read by ID: other sessions' tasks are never
+    /// loaded.
+    pub(crate) async fn session_tasks(&self) -> Result<Vec<Task>, EngineError> {
+        let ids = self
+            .session_task_ids()
             .await?
             .into_iter()
-            .filter(|event| {
-                matches!(
-                    event.kind,
-                    CanonicalEventKind::TaskCreated
-                        | CanonicalEventKind::TaskRetried { .. }
-                        | CanonicalEventKind::TaskDelegated { .. }
-                )
-            })
-            .filter_map(|event| event.task_id)
-            .collect())
+            .collect::<Vec<_>>();
+        Ok(self.repo.tasks_by_ids(&ids).await?)
+    }
+
+    /// The artifacts of this session's tasks.
+    pub(crate) async fn session_artifacts(&self) -> Result<Vec<Artifact>, EngineError> {
+        let ids = self
+            .session_task_ids()
+            .await?
+            .into_iter()
+            .collect::<Vec<_>>();
+        Ok(self.repo.artifacts_for_tasks(&ids).await?)
+    }
+
+    /// The approvals of every task with an event in this session, read by
+    /// task: the event log is not read again to find them.
+    pub(crate) async fn session_approvals(&self) -> Result<Vec<Approval>, EngineError> {
+        self.refresh_projection().await?;
+        let ids = self.projection().tasks_with_events().collect::<Vec<_>>();
+        Ok(self.repo.approvals_for_tasks(&ids).await?)
+    }
+
+    /// The dependencies of this session's tasks.
+    pub(crate) async fn session_dependencies(&self) -> Result<Vec<TaskDependency>, EngineError> {
+        let ids = self
+            .session_task_ids()
+            .await?
+            .into_iter()
+            .collect::<Vec<_>>();
+        Ok(self.repo.dependencies_for_tasks(&ids).await?)
+    }
+
+    /// Bring the session projection up to date: read only the events
+    /// recorded since its cursor, by this engine or any other writer.
+    async fn refresh_projection(&self) -> Result<(), EngineError> {
+        let from = self.projection().cursor();
+        let (events, next) = self.repo.events_after(self.session, from).await?;
+        self.projection().apply(from, events, next);
+        Ok(())
+    }
+
+    /// The session's event log in `seq` order, from the projection.
+    pub(crate) async fn session_log(
+        &self,
+    ) -> Result<std::sync::Arc<Vec<CanonicalEvent>>, EngineError> {
+        self.refresh_projection().await?;
+        Ok(self.projection().log())
+    }
+
+    /// One task's events in `seq` order, from the projection.
+    pub(crate) async fn task_events(
+        &self,
+        task: TaskId,
+    ) -> Result<Vec<CanonicalEvent>, EngineError> {
+        self.refresh_projection().await?;
+        Ok(self.projection().task_events(task).cloned().collect())
+    }
+
+    /// The tasks this session created, retried or delegated; a task never
+    /// leaves the set.
+    async fn session_task_ids(&self) -> Result<HashSet<TaskId>, EngineError> {
+        self.refresh_projection().await?;
+        Ok(self.projection().task_ids().clone())
+    }
+
+    fn projection(&self) -> std::sync::MutexGuard<'_, projection::SessionProjection> {
+        self.projection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     async fn enabled_delegation_targets(
@@ -2944,6 +3553,18 @@ impl<R: Repository + 'static> Engine<R> {
         agent: &AgentProfile,
         proposals: &[DelegationProposal],
     ) -> Result<(), EngineError> {
+        self.validate_proposals(task, agent, proposals, false).await
+    }
+
+    /// Validate delegated children. A milestone plan forms its own
+    /// milestone, so only its own children count toward the child limit.
+    pub(crate) async fn validate_proposals(
+        &self,
+        task: &Task,
+        agent: &AgentProfile,
+        proposals: &[DelegationProposal],
+        new_milestone: bool,
+    ) -> Result<(), EngineError> {
         if proposals.is_empty() {
             return Err(EngineError::InvalidDelegationPlan(
                 "at least one child task is required".into(),
@@ -2955,15 +3576,13 @@ impl<R: Repository + 'static> Engine<R> {
             ));
         }
         let existing_children = self
-            .repo
-            .tasks()
+            .session_tasks()
             .await?
             .into_iter()
             .filter(|candidate| candidate.parent == Some(task.id))
             .count();
         let pending_children = self
-            .repo
-            .approvals(self.session)
+            .session_approvals()
             .await?
             .into_iter()
             .filter(|approval| {
@@ -2972,9 +3591,13 @@ impl<R: Repository + 'static> Engine<R> {
                     && matches!(approval.action.as_str(), "task.delegate" | "review.request")
             })
             .count();
-        let proposed_children = existing_children
-            .saturating_add(pending_children)
-            .saturating_add(proposals.len());
+        let proposed_children = if new_milestone {
+            proposals.len()
+        } else {
+            existing_children
+                .saturating_add(pending_children)
+                .saturating_add(proposals.len())
+        };
         if proposed_children > usize::from(task.limits.max_children) {
             return Err(EngineError::InvalidDelegationPlan(format!(
                 "{proposed_children} proposed children exceed the task limit of {}",
@@ -2986,6 +3609,19 @@ impl<R: Repository + 'static> Engine<R> {
                 return Err(EngineError::InvalidDelegationPlan(
                     "child objective cannot be empty".into(),
                 ));
+            }
+            if proposal.target_agent == org::AUTO_TARGET {
+                let mut needs = proposal.capabilities.clone();
+                if !proposal.owned_paths.is_empty() {
+                    needs.push("file.patch".into());
+                }
+                if !Box::pin(self.capabilities_available(&needs)).await? {
+                    return Err(EngineError::InvalidDelegationPlan(format!(
+                        "no agent of the team and no capability template has {}; name the capabilities an agent or template provides",
+                        needs.join(", ")
+                    )));
+                }
+                continue;
             }
             let target = self
                 .delegation_target(&proposal.target_agent)
@@ -3015,6 +3651,13 @@ impl<R: Repository + 'static> Engine<R> {
                 return Err(EngineError::InvalidDelegationPlan(format!(
                     "{} is not an allowed target for this task",
                     proposal.target_agent
+                )));
+            }
+            if !org::covers(&target, None, &proposal.capabilities) {
+                return Err(EngineError::InvalidDelegationPlan(format!(
+                    "{} lacks the capabilities {}; name an agent that has them, or use the target auto",
+                    proposal.target_agent,
+                    proposal.capabilities.join(", ")
                 )));
             }
         }
@@ -3048,7 +3691,7 @@ impl<R: Repository + 'static> Engine<R> {
         if max_parallel == 0 {
             return Ok(vec![]);
         }
-        let tasks = self.repo.tasks().await?;
+        let tasks = self.session_tasks().await?;
         let verified = tasks
             .iter()
             .any(|task| task.work.is_some() && !task.status.is_terminal());
@@ -3087,6 +3730,7 @@ impl<R: Repository + 'static> Engine<R> {
                 ready.truncate(1);
             }
         }
+        let ready = Box::pin(self.staff_wave(ready)).await?;
         let ids = ready.iter().map(|t| t.id).collect::<Vec<_>>();
         let mut set = tokio::task::JoinSet::new();
         for task in ready {
@@ -3136,18 +3780,38 @@ impl<R: Repository + 'static> Engine<R> {
         max_parallel: usize,
     ) -> Result<Vec<TaskId>, EngineError> {
         let _workflow_guard = self.workflow_lock.lock().await;
+        self.drive_until_idle(max_parallel).await
+    }
+    /// Drain ready work and coordinator decisions until nothing changes. The
+    /// caller holds the workflow lock.
+    async fn drive_until_idle(
+        self: &Arc<Self>,
+        max_parallel: usize,
+    ) -> Result<Vec<TaskId>, EngineError> {
         let mut all = Vec::new();
+        Box::pin(self.wake_blocked_parents()).await?;
+        Box::pin(self.advance_messages()).await?;
         self.coordinate_pending().await?;
+        // Ready work no agent can take yet (too many at work) leaves waves
+        // empty: two in a row end the pass.
+        let mut empty_waves = 0;
         loop {
             let wave = self.run_ready_bounded(max_parallel).await?;
+            Box::pin(self.wake_blocked_parents()).await?;
+            Box::pin(self.advance_messages()).await?;
             self.coordinate_pending().await?;
             self.reconcile_dependency_failures().await?;
             self.finalize_parent_tasks().await?;
-            if wave.is_empty() && self.refresh_ready(max_parallel).await?.is_empty() {
+            empty_waves = if wave.is_empty() { empty_waves + 1 } else { 0 };
+            if wave.is_empty()
+                && (empty_waves > 1 || self.refresh_ready(max_parallel).await?.is_empty())
+            {
                 break;
             }
             all.extend(wave);
         }
+        Box::pin(self.retire_idle_agents()).await?;
+        Box::pin(self.announce_human_waits()).await?;
         Ok(all)
     }
     /// Start explicit work, then drain ready work and coordinator decisions.
@@ -3224,20 +3888,21 @@ impl<R: Repository + 'static> Engine<R> {
         } else if (reviewing.is_some() || self.automatic_review) && task.status.can_retry() {
             self.record(Some(id), CanonicalEventKind::TaskCancelled)
                 .await?;
+            Box::pin(self.remove_cancelled_worktree(&task)).await?;
             Ok(task)
         } else {
             Err(EngineError::NotRunnable(task.status))
         }
     }
     async fn close_pending_approvals(&self, task_id: TaskId) -> Result<(), EngineError> {
-        for mut approval in
-            self.repo
-                .approvals(self.session)
-                .await?
-                .into_iter()
-                .filter(|approval| {
-                    approval.task_id == task_id && approval.decision == ApprovalDecision::Pending
-                })
+        for mut approval in self
+            .repo
+            .approvals_for_tasks(&[task_id])
+            .await?
+            .into_iter()
+            .filter(|approval| {
+                approval.task_id == task_id && approval.decision == ApprovalDecision::Pending
+            })
         {
             approval.decision = ApprovalDecision::Denied;
             self.repo.save_approval(approval.clone()).await?;
@@ -3255,6 +3920,32 @@ impl<R: Repository + 'static> Engine<R> {
                 .map_err(|_| EngineError::ChannelClosed)?;
         }
         Ok(())
+    }
+
+    /// Reopen a completed root for a rejected assumption: the only way a
+    /// completed task runs again (see [`Task::reopen_for_correction`]).
+    pub(crate) async fn reopen_completed_root(&self, id: TaskId) -> Result<Task, EngineError> {
+        let event = CanonicalEvent {
+            id: EventId::new(),
+            session_id: self.session,
+            task_id: Some(id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::TaskTransition {
+                from: TaskStatus::Completed,
+                to: TaskStatus::Running,
+            },
+        };
+        let task = self.repo.reopen_task_with_event(id, event.clone()).await?;
+        self.activity.notify_one();
+        self.events
+            .send(EngineEvent::Canonical(event))
+            .await
+            .map_err(|_| EngineError::ChannelClosed)?;
+        self.events
+            .send(EngineEvent::TaskUpdated(Box::new(task.clone())))
+            .await
+            .map_err(|_| EngineError::ChannelClosed)?;
+        Ok(task)
     }
 
     async fn transition(&self, id: TaskId, to: TaskStatus) -> Result<Task, EngineError> {
@@ -3276,14 +3967,18 @@ impl<R: Repository + 'static> Engine<R> {
             .repo
             .transition_task_with_event(id, to, event.clone())
             .await?;
+        self.activity.notify_one();
         self.events
             .send(EngineEvent::Canonical(event))
             .await
             .map_err(|_| EngineError::ChannelClosed)?;
         self.events
-            .send(EngineEvent::TaskUpdated(t.clone()))
+            .send(EngineEvent::TaskUpdated(Box::new(t.clone())))
             .await
             .map_err(|_| EngineError::ChannelClosed)?;
+        if to == TaskStatus::Cancelled && self.worktrees.is_some() {
+            Box::pin(self.remove_cancelled_worktree(&t)).await?;
+        }
         Ok(t)
     }
     async fn record(
@@ -3295,6 +3990,10 @@ impl<R: Repository + 'static> Engine<R> {
             CanonicalEventKind::TaskCreated => "task_created",
             CanonicalEventKind::TaskDelegated { .. } => "task_delegated",
             CanonicalEventKind::ProviderStarted => "provider_started",
+            CanonicalEventKind::Escalated { .. } => "escalated",
+            CanonicalEventKind::AwaitingHumanDecision { .. } => "awaiting_human_decision",
+            CanonicalEventKind::PersonApprovalRequested { .. } => "person_approval_requested",
+            CanonicalEventKind::ActionsQueued { .. } => "actions_queued",
             CanonicalEventKind::ProviderCompleted => "provider_completed",
             CanonicalEventKind::ProviderFailed(_) => "request_or_task_failed",
             CanonicalEventKind::ProviderWarning(_) => "provider_warning",
@@ -3322,11 +4021,25 @@ impl<R: Repository + 'static> Engine<R> {
             kind,
         };
         self.repo.append_event(event.clone()).await?;
+        self.activity.notify_one();
         self.events
             .send(EngineEvent::Canonical(event))
             .await
             .map_err(|_| EngineError::ChannelClosed)
     }
+}
+/// Whether the scheduler may start this task given its parent's state:
+/// verified child work runs only while its parent coordinates it.
+/// Delegated work runs while its parent waits for it: Running, or Blocked
+/// (a Blocked parent is waiting for recovery, and its remaining or retried
+/// children are what can make that recovery possible).
+fn parent_allows_scheduling(task: &Task, tasks: &[Task]) -> bool {
+    task.work.is_none()
+        || task.parent.is_none_or(|parent| {
+            tasks.iter().any(|p| {
+                p.id == parent && matches!(p.status, TaskStatus::Running | TaskStatus::Blocked)
+            })
+        })
 }
 fn latest_attempt(tasks: &[Task], id: TaskId) -> Option<&Task> {
     let mut task = tasks.iter().find(|task| task.id == id)?;
@@ -3423,6 +4136,17 @@ fn reusable_verification_report(
             _ => None,
         })
         .max();
+    let latest_void = events
+        .iter()
+        .filter(|event| {
+            event.task_id.is_some_and(|id| lineage.contains(&id))
+                && matches!(
+                    event.kind,
+                    CanonicalEventKind::VerificationVoided { recheck: None, .. }
+                )
+        })
+        .map(|event| event.created_at)
+        .max();
     let mut matching = approvals
         .iter()
         .filter(|approval| {
@@ -3482,6 +4206,11 @@ fn reusable_verification_report(
         if latest_patch.is_some_and(|patched_at| patched_at > finished.created_at) {
             continue;
         }
+        // A changed contract or a rejected assumption voided it: the
+        // check must run again.
+        if latest_void.is_some_and(|voided_at| voided_at >= finished.created_at) {
+            return None;
+        }
         let report_id = events.iter().find_map(|event| match event.kind {
             CanonicalEventKind::ArtifactPublished {
                 artifact_id,
@@ -3519,6 +4248,8 @@ fn command_spec(
             cwd: cwd.into(),
             timeout_seconds: 300,
             output_limit: 256 * 1024,
+            // The project policy may open it for this command.
+            network: false,
         },
         purpose,
         verification,
@@ -3630,40 +4361,49 @@ fn tool_definitions(
         "file.patch" => Some(ToolDefinition {
             name: name.clone(),
             description: tool_descriptions::FILE_PATCH.into(),
-            input_schema: serde_json::json!({
-                "oneOf": [
-                    {
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string"},
-                            "replacement": {"type": "string"}
-                        },
-                        "required": ["path", "replacement"],
-                        "additionalProperties": false
-                    },
-                    {
-                        "type": "object",
-                        "properties": {
-                            "patches": {
-                                "type": "array",
-                                "minItems": 2,
-                                "maxItems": 12,
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "path": {"type": "string"},
-                                        "replacement": {"type": "string"}
-                                    },
-                                    "required": ["path", "replacement"],
-                                    "additionalProperties": false
-                                }
+            input_schema: {
+                let file = serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "replacement": {"type": "string"},
+                        "edits": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": MAX_EDITS_PER_FILE,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "old_text": {"type": "string", "minLength": 1},
+                                    "new_text": {"type": "string"}
+                                },
+                                "required": ["old_text", "new_text"],
+                                "additionalProperties": false
                             }
-                        },
-                        "required": ["patches"],
-                        "additionalProperties": false
-                    }
-                ]
-            })
+                        }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                });
+                serde_json::json!({
+                    "oneOf": [
+                        file,
+                        {
+                            "type": "object",
+                            "properties": {
+                                "patches": {
+                                    "type": "array",
+                                    "minItems": 2,
+                                    "maxItems": 12,
+                                    "items": file
+                                }
+                            },
+                            "required": ["patches"],
+                            "additionalProperties": false
+                        }
+                    ]
+                })
+            }
             .to_string(),
         }),
         "process.test" => Some(ToolDefinition { name: name.clone(), description: tool_descriptions::PROCESS_TEST.into(), input_schema: r#"{"type":"object","properties":{"program":{"type":"string","minLength":1,"maxLength":128},"args":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":64},"purpose":{"type":"string","minLength":1,"maxLength":500},"verification":{"type":"boolean"}},"required":["program","args","purpose","verification"],"additionalProperties":false}"#.into() }),
@@ -3730,6 +4470,63 @@ mod tests {
     use std::time::Duration;
     use voff_provider::{MockProvider, MockStep};
     use voff_storage::InMemoryRepository;
+
+    #[tokio::test]
+    async fn cached_session_task_ids_follow_every_writer() {
+        let repo = Arc::new(InMemoryRepository::default());
+        let session = SessionId::new();
+        let engine_for = |session| {
+            let (events, mut receiver) = mpsc::channel(64);
+            tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+            Engine::new(
+                Arc::clone(&repo),
+                Arc::new(MockProvider::new(vec![])),
+                session,
+                events,
+            )
+        };
+        let first = engine_for(session);
+        let second = engine_for(session);
+        let other = engine_for(SessionId::new());
+        let mine = first
+            .create_task(AgentId::new(), "a", vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            first.session_task_ids().await.unwrap(),
+            HashSet::from([mine.id])
+        );
+        // A task recorded by another engine on the same session is seen at
+        // the next read; one of another session is not.
+        let theirs = second
+            .create_task(AgentId::new(), "b", vec![])
+            .await
+            .unwrap();
+        other
+            .create_task(AgentId::new(), "c", vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            first.session_task_ids().await.unwrap(),
+            HashSet::from([mine.id, theirs.id])
+        );
+        // A retry and a delegation event add their task too.
+        let retried = TaskId::new();
+        repo.append_event(CanonicalEvent {
+            id: EventId::new(),
+            session_id: session,
+            task_id: Some(retried),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::TaskRetried {
+                previous: mine.id,
+                retry: retried,
+                attempt: 1,
+            },
+        })
+        .await
+        .unwrap();
+        assert!(first.session_task_ids().await.unwrap().contains(&retried));
+    }
 
     #[test]
     fn command_spec_accepts_reviewable_argv_and_legacy_approvals() {
@@ -4182,6 +4979,10 @@ mod tests {
                     objective: "bounded peer work".into(),
                     owned_paths: Vec::new(),
                     acceptance_criteria: vec!["verified".into()],
+                    checks: Vec::new(),
+                    contract_refs: Vec::new(),
+                    covers: Vec::new(),
+                    capabilities: Vec::new(),
                 }],
             )
             .await
@@ -4534,6 +5335,46 @@ mod tests {
             repo.task(retry.id).await.unwrap().unwrap().status,
             TaskStatus::Completed
         );
+    }
+
+    /// A retry is the same work item again: its milestone, capabilities,
+    /// contracts, checks and budget carry over.
+    #[tokio::test]
+    async fn a_retry_keeps_the_work_item_fields() {
+        let repo = Arc::new(InMemoryRepository::default());
+        let (tx, _rx) = mpsc::channel(64);
+        let engine = Engine::new(
+            repo.clone(),
+            Arc::new(MockProvider::success("done")),
+            SessionId::new(),
+            tx,
+        );
+        let mut original = engine
+            .create_task(AgentId::new(), "schema", vec!["done".into()])
+            .await
+            .unwrap();
+        original.milestone = Some(MilestoneId::new());
+        original.capabilities = vec!["file.patch".into()];
+        original.contract_refs = vec!["api.json".into()];
+        original.checks = vec![CheckCommand {
+            program: "cargo".into(),
+            args: vec!["check".into()],
+        }];
+        original.budget = WorkBudget {
+            max_repairs: Some(1),
+            max_turns: Some(9),
+            max_tokens: Some(70_000),
+        };
+        repo.save_task(original.clone()).await.unwrap();
+        engine.mark_ready(original.id).await.unwrap();
+        engine.run_task(original.id).await.unwrap();
+
+        let retry = engine.retry_task(original.id).await.unwrap();
+        assert_eq!(retry.milestone, original.milestone);
+        assert_eq!(retry.capabilities, original.capabilities);
+        assert_eq!(retry.contract_refs, original.contract_refs);
+        assert_eq!(retry.checks, original.checks);
+        assert_eq!(retry.budget, original.budget);
     }
 
     #[tokio::test]
@@ -5494,12 +6335,20 @@ mod tests {
                 objective: "build API".into(),
                 owned_paths: vec![PathBuf::from("backend")],
                 acceptance_criteria: vec!["API responds".into()],
+                checks: Vec::new(),
+                contract_refs: Vec::new(),
+                covers: Vec::new(),
+                capabilities: Vec::new(),
             },
             DelegationProposal {
                 target_agent: frontend.name.clone(),
                 objective: "build UI".into(),
                 owned_paths: vec![PathBuf::from("frontend")],
                 acceptance_criteria: vec!["UI calls API".into()],
+                checks: Vec::new(),
+                contract_refs: Vec::new(),
+                covers: Vec::new(),
+                capabilities: Vec::new(),
             },
         ];
 

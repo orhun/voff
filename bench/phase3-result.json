@@ -1,0 +1,73 @@
+{
+  "exp6": {
+    "calls_by_role": {
+      "lead": 2,
+      "review": 1,
+      "worker": 1
+    },
+    "input_chars_by_role": {
+      "lead": 23445,
+      "review": 7206,
+      "worker": 7165
+    },
+    "input_chars_total": {
+      "limit": 38139,
+      "phase2": 33165,
+      "phase3": 37816,
+      "phase3_over_phase2_percent": 14.0
+    },
+    "input_tokens_estimated": 10805,
+    "model_calls": {
+      "limit": 5,
+      "phase2": 4,
+      "phase3": 4
+    }
+  },
+  "three_milestones": {
+    "input_chars": 340036,
+    "input_tokens_estimated": 97172,
+    "model_calls": 40,
+    "per_milestone": {
+      "acceptance": {
+        "input_chars": 16544,
+        "input_tokens_estimated": 4727,
+        "input_tokens_estimated_by_role": {
+          "lead": 4727
+        },
+        "model_calls": 1
+      },
+      "milestone 1": {
+        "input_chars": 81783,
+        "input_tokens_estimated": 23373,
+        "input_tokens_estimated_by_role": {
+          "lead": 3248,
+          "review": 9251,
+          "worker": 10874
+        },
+        "model_calls": 11
+      },
+      "milestone 2": {
+        "input_chars": 90221,
+        "input_tokens_estimated": 25783,
+        "input_tokens_estimated_by_role": {
+          "lead": 3576,
+          "review": 10303,
+          "worker": 11904
+        },
+        "model_calls": 11
+      },
+      "milestone 3": {
+        "input_chars": 151488,
+        "input_tokens_estimated": 43289,
+        "input_tokens_estimated_by_role": {
+          "lead": 4020,
+          "review": 18326,
+          "worker": 20943
+        },
+        "model_calls": 17
+      }
+    },
+    "scenario": "three milestones: schema, API, UI with a failed gate repaired",
+    "token_estimate": "input characters / 3.5, rounded up per request"
+  }
+}

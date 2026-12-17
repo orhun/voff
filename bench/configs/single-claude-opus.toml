@@ -1,0 +1,7 @@
+# The single agent on the team's strong tier (Opus) for every call: what
+# one agent does with the strongest model.
+name = "single-claude-opus"
+mode = "single"
+provider = "claude"
+model = "claude-opus-5-5"
+max_minutes = 60

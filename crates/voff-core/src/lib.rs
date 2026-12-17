@@ -40,6 +40,12 @@ macro_rules! typed_id {
 }
 typed_id!(SessionId, "ses");
 typed_id!(AgentId, "agt");
+
+impl AgentId {
+    /// The owner of a planned item that waits for the supervisor to give it
+    /// an agent by capability. No agent has this id.
+    pub const UNASSIGNED: Self = Self(Uuid::nil());
+}
 typed_id!(FormationId, "frm");
 typed_id!(TaskId, "tsk");
 typed_id!(MessageId, "msg");
@@ -47,6 +53,14 @@ typed_id!(ToolCallId, "tool");
 typed_id!(ApprovalId, "apr");
 typed_id!(ArtifactId, "art");
 typed_id!(EventId, "evt");
+typed_id!(MilestoneId, "mil");
+typed_id!(AgentMessageId, "amg");
+
+mod work;
+pub use work::{
+    Amendment, CheckCommand, GraphItem, ItemSpec, ItemState, Milestone, MilestoneStatus, PlanError,
+    PlanRules, WorkBudget, WorkGraph, paths_overlap, safe_path,
+};
 
 /// Default per-response generation limit for agent profiles.
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 16_384;
@@ -133,6 +147,9 @@ pub enum TaskStatus {
     Ready,
     Running,
     WaitingApproval,
+    /// The task asked a blocking question and waits for its answer. This
+    /// is not a failure: no recovery review is spent on it.
+    WaitingMessage,
     Blocked,
     Completed,
     Failed,
@@ -164,8 +181,19 @@ pub struct WorkProgress {
     pub turns: u16,
 }
 
+/// Earlier name of [`WorkItem`]; every task is a work item.
+pub type Task = WorkItem;
+
+/// A unit of planned work: its goal (`objective`), the capabilities and
+/// paths it needs (`capabilities`, `work.owned_paths`), the contracts it
+/// builds against (`work.contract`, `contract_refs`), the checks that show
+/// it is done, its milestone and budget, and its status. Its `depends_on`
+/// edges (to items of the same milestone) are stored as task dependencies.
+///
+/// Fields added with milestones default when absent, so work items saved
+/// before them still load: they belong to no milestone.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Task {
+pub struct WorkItem {
     pub id: TaskId,
     /// One-based execution attempt number.
     pub attempt: u16,
@@ -186,8 +214,43 @@ pub struct Task {
     pub result: Option<TaskResult>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The milestone this item belongs to; None for work planned before
+    /// milestones and for root tasks.
+    #[serde(default)]
+    pub milestone: Option<MilestoneId>,
+    /// Tools the owner must have to do this item.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Contracts (names under `contracts/`) this item builds against. A
+    /// new version of one voids the item's verification.
+    #[serde(default)]
+    pub contract_refs: Vec<String>,
+    /// Ids of the parent's acceptance criteria this item delivers (see
+    /// [`criterion_id`]). An integration item that names none delivers
+    /// the ones no other item of its plan names.
+    #[serde(default)]
+    pub covers: Vec<String>,
+    /// Runnable checks that show this item is done.
+    #[serde(default)]
+    pub checks: Vec<CheckCommand>,
+    #[serde(default)]
+    pub budget: WorkBudget,
 }
-impl Task {
+impl WorkItem {
+    /// The item's goal.
+    #[must_use]
+    pub fn goal(&self) -> &str {
+        &self.objective
+    }
+
+    /// Workspace paths this item may change; empty for unscoped work.
+    #[must_use]
+    pub fn owned_paths(&self) -> &[std::path::PathBuf] {
+        self.work
+            .as_ref()
+            .map_or(&[][..], |work| work.owned_paths.as_slice())
+    }
+
     #[must_use]
     pub fn root(
         owner: AgentId,
@@ -212,8 +275,33 @@ impl Task {
             result: None,
             created_at: now,
             updated_at: now,
+            milestone: None,
+            capabilities: Vec::new(),
+            contract_refs: Vec::new(),
+            covers: Vec::new(),
+            checks: Vec::new(),
+            budget: WorkBudget::default(),
         }
     }
+    /// Reopen a completed root when the user rejects one of its
+    /// assumptions: it runs again to wait for the corrected work, then is
+    /// accepted again. The only way back from Completed: [`Task::transition`]
+    /// never leaves it.
+    ///
+    /// # Errors
+    /// The task is not a completed root.
+    pub fn reopen_for_correction(&mut self) -> Result<(), DomainError> {
+        if self.status != TaskStatus::Completed || self.parent.is_some() {
+            return Err(DomainError::InvalidTransition {
+                from: self.status,
+                to: TaskStatus::Running,
+            });
+        }
+        self.status = TaskStatus::Running;
+        self.updated_at = Utc::now();
+        Ok(())
+    }
+
     pub fn transition(&mut self, to: TaskStatus) -> Result<(), DomainError> {
         let valid = matches!(
             (self.status, to),
@@ -222,7 +310,8 @@ impl Task {
                 TaskStatus::Ready | TaskStatus::Failed | TaskStatus::Cancelled
             ) | (
                 TaskStatus::Ready,
-                TaskStatus::Running | TaskStatus::Cancelled
+                // Failed: its turn budget was spent before it could start.
+                TaskStatus::Running | TaskStatus::Cancelled | TaskStatus::Failed
             ) | (
                 TaskStatus::Running,
                 TaskStatus::Ready
@@ -239,8 +328,25 @@ impl Task {
                     | TaskStatus::Blocked
                     | TaskStatus::Failed
             ) | (
+                TaskStatus::Running,
+                // A blocking question was sent.
+                TaskStatus::WaitingMessage
+            ) | (
+                // Answered, cancelled, or its budget was spent.
+                TaskStatus::WaitingMessage,
+                TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Failed
+            ) | (
                 TaskStatus::Blocked | TaskStatus::Failed,
                 TaskStatus::Ready | TaskStatus::Cancelled
+            ) | (
+                // A spent repair or turn budget ends automatic recovery.
+                TaskStatus::Blocked,
+                TaskStatus::Failed
+            ) | (
+                // Failed only because a prerequisite failed: it waits again
+                // once that prerequisite can complete.
+                TaskStatus::Failed,
+                TaskStatus::Queued
             )
         );
         if !valid {
@@ -361,6 +467,70 @@ pub enum CanonicalEventKind {
         task: TaskId,
         depends_on: TaskId,
     },
+    /// A plan amendment moved a dependency to the items that replaced it.
+    DependencyRemoved {
+        task: TaskId,
+        depends_on: TaskId,
+    },
+    /// A plan amendment removed this item from its milestone: it was
+    /// cancelled or split, and its parent no longer waits for it. The
+    /// planner gives the reason; a split names the items that replace it.
+    ItemWithdrawn {
+        reason: String,
+        #[serde(default)]
+        replacements: Vec<TaskId>,
+        /// Ids of the root's criteria the item delivered when it was
+        /// withdrawn. Empty in events written before criterion ids.
+        #[serde(default)]
+        criteria: Vec<String>,
+    },
+    /// A verified item's branch was merged into its run's integration
+    /// branch.
+    WorktreeMerged {
+        branch: String,
+        into: String,
+    },
+    /// A verified item's branch conflicts with the integration branch. It
+    /// was not merged; `resolution` is the integration item that will
+    /// resolve it.
+    MergeConflict {
+        branch: String,
+        files: Vec<String>,
+        resolution: TaskId,
+    },
+    /// An item's worktree and branch were removed.
+    WorktreeRemoved {
+        branch: String,
+    },
+    /// One gate check of a milestone ran on the integrated work. `report`
+    /// is its test_report artifact.
+    GateFinished {
+        milestone: MilestoneId,
+        passed: bool,
+        command: String,
+        report: ArtifactId,
+    },
+    /// The root task gets a Planner turn: every milestone planned so far
+    /// passed. `summary` is what the Planner is told.
+    PlannerTurnRequested {
+        summary: String,
+    },
+    /// A plan amendment changed the current milestone.
+    PlanAmended {
+        milestone: MilestoneId,
+        summary: String,
+    },
+    /// A milestone was added to a root task's plan.
+    MilestonePlanned {
+        milestone: MilestoneId,
+        order: u16,
+        title: String,
+    },
+    MilestoneTransition {
+        milestone: MilestoneId,
+        from: MilestoneStatus,
+        to: MilestoneStatus,
+    },
     TaskResultPublished {
         summary: String,
         evidence: Vec<ArtifactId>,
@@ -375,20 +545,391 @@ pub enum CanonicalEventKind {
         name: String,
         role: String,
     },
+    /// Voff created an agent from a capability template because no agent
+    /// of the team had the capability an item needs. The task is the item
+    /// it was created for.
+    AgentSpawned {
+        agent_id: AgentId,
+        name: String,
+        /// The template's capability.
+        capability: String,
+    },
+    /// An agent Voff created went idle after its milestone finished and was
+    /// disabled. Agents of the user's own team are never retired.
+    AgentRetired {
+        agent_id: AgentId,
+        reason: String,
+    },
+    /// The supervisor gave an item without an owner to an agent whose
+    /// capabilities match, when the item became ready.
+    ItemAssigned {
+        owner: AgentId,
+        reason: String,
+    },
+    /// Automatic work on the task stopped and was handed to the reporting
+    /// lead (or the user, for a root task): a budget was spent or retries
+    /// stopped making progress. The task is Failed.
+    Escalated {
+        reason: String,
+    },
+    /// Nothing automatic can move the task any further: it waits for a
+    /// person to retry, re-plan or cancel it (or a prerequisite or child it
+    /// depends on). Recorded once each time a task comes to such a stop.
+    AwaitingHumanDecision {
+        reason: String,
+    },
+    /// An action only a person may approve is waiting for one: the policy
+    /// rule that sent it to a person and its category. The person approves
+    /// or denies the approval.
+    PersonApprovalRequested {
+        approval: ApprovalId,
+        rule: String,
+        category: ActionCategory,
+    },
+    /// A typed message from one task's agent to another task. The body is
+    /// data from a model: it is shown to the recipient as untrusted and
+    /// never changes anyone's tools, paths or permissions.
+    MessageSent {
+        message: AgentMessage,
+    },
+    /// An unanswered blocking question was handed one level up: to the
+    /// Planner of its current recipient, or to a person (`to_task` None).
+    MessageEscalated {
+        message: AgentMessageId,
+        to_task: Option<TaskId>,
+        reason: String,
+    },
+    /// An item that kept failing moved one step up the escalation ladder
+    /// (retry with the same worker, a stronger model, another agent, the
+    /// Planner re-planning it, a person). A step that cannot apply is
+    /// recorded as skipped. Each step is taken at most once, in order.
+    LadderStep {
+        step: EscalationStep,
+        taken: bool,
+        detail: String,
+    },
+    /// One model call in the token ledger, attributed to the run, milestone,
+    /// item, role and purpose it was spent on. Recorded for every provider
+    /// call; the task is the item.
+    TokensSpent(TokenEntry),
+    /// The user rejected a Planner's assumption (a decision with
+    /// `assumption`). The work that relied on it verifies again.
+    AssumptionRejected {
+        decision: AgentMessageId,
+        reason: String,
+    },
+    /// Tool calls of one response that wait behind a pending approval; they
+    /// run in order once it is decided, without another model call. An
+    /// empty list clears the queue.
+    ActionsQueued {
+        actions: Vec<QueuedAction>,
+    },
+    /// A version of a contract file (`contracts/<name>`) was published by
+    /// the Planner that owns it (the event's task). `proposal` is the
+    /// interface change proposal it accepts, if any.
+    ContractVersioned {
+        name: String,
+        kind: ContractKind,
+        version: u32,
+        /// SHA-256 of `content`.
+        digest: String,
+        content: String,
+        #[serde(default)]
+        proposal: Option<AgentMessageId>,
+    },
+    /// The event's item can no longer rely on its verification: a contract
+    /// it builds against changed, or an assumption it relied on was
+    /// rejected. A running item checks again before it completes; a
+    /// completed one gets `recheck`, an item that verifies it again.
+    VerificationVoided {
+        reason: String,
+        #[serde(default)]
+        contract: Option<String>,
+        #[serde(default)]
+        recheck: Option<TaskId>,
+    },
 }
+
+/// Workspace directory of contract files. They belong to the Planner:
+/// workers propose changes, they never patch them.
+pub const CONTRACTS_DIR: &str = "contracts";
+/// Largest contract file, in bytes.
+pub const MAX_CONTRACT_BYTES: usize = 32 * 1024;
+
+/// What a contract file describes, and so how it is parse-checked.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContractKind {
+    Openapi,
+    Sql,
+    RustTrait,
+    TsTypes,
+    Prose,
+}
+
+impl ContractKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Openapi => "openapi",
+            Self::Sql => "sql",
+            Self::RustTrait => "rust-trait",
+            Self::TsTypes => "ts-types",
+            Self::Prose => "prose",
+        }
+    }
+
+    /// The kind a contract file's name suggests.
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".sql") {
+            Self::Sql
+        } else if lower.ends_with(".rs") {
+            Self::RustTrait
+        } else if lower.ends_with(".ts") {
+            Self::TsTypes
+        } else if [".yaml", ".yml", ".json"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+        {
+            Self::Openapi
+        } else {
+            Self::Prose
+        }
+    }
+}
+/// Longest message body, in characters.
+pub const MAX_MESSAGE_BODY_CHARS: usize = 2_000;
+
+/// The kind of action a question or an assumption is about: one of the
+/// kinds only a person approves, or none.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionCategory {
+    None,
+    Deletion,
+    Network,
+    Dependency,
+    Secrets,
+    Deploy,
+    OutsideWorkspace,
+    Irreversible,
+}
+
+impl ActionCategory {
+    /// Every category, `None` first.
+    pub const ALL: [Self; 8] = [
+        Self::None,
+        Self::Deletion,
+        Self::Network,
+        Self::Dependency,
+        Self::Secrets,
+        Self::Deploy,
+        Self::OutsideWorkspace,
+        Self::Irreversible,
+    ];
+
+    /// Its name in a tool's arguments.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Deletion => "deletion",
+            Self::Network => "network",
+            Self::Dependency => "dependency",
+            Self::Secrets => "secrets",
+            Self::Deploy => "deploy",
+            Self::OutsideWorkspace => "outside_workspace",
+            Self::Irreversible => "irreversible",
+        }
+    }
+
+    /// What it is about, for a sentence; `None` for the category none.
+    #[must_use]
+    pub const fn topic(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Deletion => Some("deletion"),
+            Self::Network => Some("network access"),
+            Self::Dependency => Some("a dependency change"),
+            Self::Secrets => Some("secrets"),
+            Self::Deploy => Some("a deploy"),
+            Self::OutsideWorkspace => Some("writing outside the workspace"),
+            Self::Irreversible => Some("an irreversible change"),
+        }
+    }
+}
+
+/// An action a question or an assumption refers to, in the shape of a
+/// tool call: the engine routes it through the policy's rule table.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReferencedAction {
+    pub tool: String,
+    /// The tool's arguments, as JSON.
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
+/// What a message between agents is for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    Question,
+    Answer,
+    Blocker,
+    InterfaceChangeProposal,
+    Decision,
+    StatusReport,
+}
+impl MessageKind {
+    /// The name used in the tool schema and in transcripts.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Question => "question",
+            Self::Answer => "answer",
+            Self::Blocker => "blocker",
+            Self::InterfaceChangeProposal => "interface_change_proposal",
+            Self::Decision => "decision",
+            Self::StatusReport => "status_report",
+        }
+    }
+
+    /// Answers and decisions reply to an earlier message.
+    #[must_use]
+    pub const fn is_reply(self) -> bool {
+        matches!(self, Self::Answer | Self::Decision)
+    }
+}
+
+/// A typed message between the agents of two tasks of one plan.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AgentMessage {
+    pub id: AgentMessageId,
+    pub from_task: TaskId,
+    pub from_agent: AgentId,
+    pub to_task: TaskId,
+    pub kind: MessageKind,
+    /// At most [`MAX_MESSAGE_BODY_CHARS`] characters.
+    pub body: String,
+    #[serde(default)]
+    pub reply_to: Option<AgentMessageId>,
+    /// A blocking question holds its sender until it is answered.
+    #[serde(default)]
+    pub blocking: bool,
+    /// The contract a question or proposal is about, if any.
+    #[serde(default)]
+    pub contract: Option<String>,
+    /// An interface change proposal's whole new contract file.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// A decision on an interface change proposal: accepted or rejected.
+    #[serde(default)]
+    pub accepted: Option<bool>,
+    /// A Planner's decision on a question it could not answer for certain:
+    /// a reversible assumption, listed at root acceptance, that the user
+    /// may reject later.
+    #[serde(default)]
+    pub assumption: bool,
+    /// Why the assumption is reasonable.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Written by a person, not by an agent.
+    #[serde(default)]
+    pub by_person: bool,
+    /// The kind of action a question or an assumption is about, as Voff
+    /// classified it from the sender's category and the referenced
+    /// action's policy rule. A blocking question of a category other than
+    /// none is a person's to answer.
+    #[serde(default)]
+    pub category: Option<ActionCategory>,
+    /// The action a question or an assumption refers to, if any.
+    #[serde(default)]
+    pub action: Option<ReferencedAction>,
+}
+
+/// One tool call kept for later in its response's order.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QueuedAction {
+    pub id: ToolCallId,
+    pub name: String,
+    pub arguments_json: String,
+}
+/// Who wrote one entry of a task's model session transcript.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TranscriptRole {
+    System,
+    User,
+    Assistant,
+    /// A tool result returned to the model (untrusted data).
+    Tool,
+}
+
+/// One message of a task's persistent, multi-turn model session.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptEntry {
+    pub task_id: TaskId,
+    /// Position in the transcript, from zero.
+    pub seq: u32,
+    pub role: TranscriptRole,
+    pub content: String,
+    /// Number of session events already reflected in the transcript when
+    /// this entry was written; later events are synced as tool results.
+    pub cursor: u64,
+    /// Shortened to keep the session within its context window.
+    #[serde(default)]
+    pub condensed: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CanonicalEvent {
     pub id: EventId,
     pub session_id: SessionId,
     pub task_id: Option<TaskId>,
     pub created_at: DateTime<Utc>,
+    #[serde(deserialize_with = "legacy_event_kind")]
     pub kind: CanonicalEventKind,
+}
+
+/// The stable id of the acceptance criterion at `index` of a task: `c0`
+/// is the first. A task's criteria never change, so neither do the ids.
+#[must_use]
+pub fn criterion_id(index: usize) -> String {
+    format!("c{index}")
+}
+
+/// The index of criterion id `id`, if it is one.
+#[must_use]
+pub fn criterion_index(id: &str) -> Option<usize> {
+    id.trim().strip_prefix('c')?.parse().ok()
+}
+
+/// An event kind, including shapes written by earlier builds: an
+/// `ItemWithdrawn` without fields reads as one with no recorded reason.
+fn legacy_event_kind<'de, D>(deserializer: D) -> Result<CanonicalEventKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let value = match value {
+        serde_json::Value::String(name) if name == "ItemWithdrawn" => {
+            serde_json::json!({"ItemWithdrawn": {"reason": "no reason was recorded"}})
+        }
+        value => value,
+    };
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum DomainError {
     #[error("invalid task transition from {from:?} to {to:?}")]
     InvalidTransition { from: TaskStatus, to: TaskStatus },
+    #[error("invalid milestone transition from {from:?} to {to:?}")]
+    InvalidMilestoneTransition {
+        from: MilestoneStatus,
+        to: MilestoneStatus,
+    },
     #[error("task cannot depend on itself")]
     SelfDependency,
     #[error("dependency would create a cycle")]
@@ -419,6 +960,19 @@ impl TaskGraph {
         objective: impl Into<String>,
         criteria: Vec<String>,
     ) -> Result<TaskId, DomainError> {
+        self.add_child_in(parent, None, owner, objective, criteria)
+    }
+    /// Add a child to `milestone` of the parent's plan. The child limit
+    /// counts the children of that milestone; None is work planned without
+    /// milestones.
+    pub fn add_child_in(
+        &mut self,
+        parent: TaskId,
+        milestone: Option<MilestoneId>,
+        owner: AgentId,
+        objective: impl Into<String>,
+        criteria: Vec<String>,
+    ) -> Result<TaskId, DomainError> {
         let p = self.tasks.get(&parent).ok_or(DomainError::ParentNotFound)?;
         if p.depth >= p.limits.max_delegation_depth {
             return Err(DomainError::DepthLimit);
@@ -426,7 +980,8 @@ impl TaskGraph {
         if self
             .tasks
             .values()
-            .filter(|t| t.parent == Some(parent))
+            .filter(|t| t.parent == Some(parent) && t.milestone == milestone)
+            .filter(|t| milestone.is_none() || t.status != TaskStatus::Cancelled)
             .count()
             >= usize::from(p.limits.max_children)
         {
@@ -454,6 +1009,12 @@ impl TaskGraph {
             result: None,
             created_at: now,
             updated_at: now,
+            milestone,
+            capabilities: Vec::new(),
+            contract_refs: Vec::new(),
+            covers: Vec::new(),
+            checks: Vec::new(),
+            budget: WorkBudget::default(),
         };
         let id = task.id;
         self.tasks.insert(id, task);
@@ -515,6 +1076,134 @@ impl TaskGraph {
     }
 }
 
+/// A step of the escalation ladder after automatic repairs with the same
+/// worker are spent, in order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EscalationStep {
+    /// The same worker again, on the strong model tier.
+    StrongerModel,
+    /// Another capable agent, in a new session with a short handoff.
+    OtherAgent,
+    /// A root task's Planner again, in a new session that starts from a
+    /// short handoff instead of its earlier transcript.
+    NewSession,
+    /// The Planner splits the item or withdraws it with a reason.
+    Replan,
+    /// A person decides.
+    Person,
+}
+
+impl EscalationStep {
+    /// The steps of a work item.
+    pub const LADDER: [Self; 4] = [
+        Self::StrongerModel,
+        Self::OtherAgent,
+        Self::Replan,
+        Self::Person,
+    ];
+    /// The steps of a root task: it has no other agent to move to and no
+    /// Planner above it.
+    pub const ROOT_LADDER: [Self; 3] = [Self::StrongerModel, Self::NewSession, Self::Person];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StrongerModel => "stronger model",
+            Self::OtherAgent => "another agent",
+            Self::NewSession => "a new session",
+            Self::Replan => "Planner re-plans",
+            Self::Person => "a person decides",
+        }
+    }
+}
+
+/// What a model call was spent on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenCategory {
+    /// A Planner's turn: planning, amending, accepting.
+    Planning,
+    /// A turn spent only on messages to other agents.
+    Communication,
+    /// A worker's turn on its item.
+    Implementation,
+    /// A reviewer's verdict on an action or a recovery.
+    Review,
+    /// A turn after the item was automatically repaired.
+    Retry,
+    /// Shortening a transcript to fit the context window.
+    Condense,
+}
+
+impl TokenCategory {
+    pub const ALL: [Self; 6] = [
+        Self::Planning,
+        Self::Communication,
+        Self::Implementation,
+        Self::Review,
+        Self::Retry,
+        Self::Condense,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Planning => "planning",
+            Self::Communication => "communication",
+            Self::Implementation => "implementation",
+            Self::Review => "review",
+            Self::Retry => "retry",
+            Self::Condense => "condense",
+        }
+    }
+}
+
+/// Tokens of one or more model calls.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TokenCount {
+    /// Every input token, cached ones included.
+    pub input: u64,
+    /// Input tokens served from the provider's prompt cache.
+    pub cached_input: u64,
+    pub output: u64,
+}
+
+impl TokenCount {
+    /// Input and output tokens together.
+    #[must_use]
+    pub const fn total(self) -> u64 {
+        self.input.saturating_add(self.output)
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.input = self.input.saturating_add(other.input);
+        self.cached_input = self.cached_input.saturating_add(other.cached_input);
+        self.output = self.output.saturating_add(other.output);
+    }
+}
+
+/// One model call in the token ledger.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TokenEntry {
+    /// The root task of the run.
+    pub run: TaskId,
+    /// The milestone the call served, if the run has one at the time.
+    pub milestone: Option<MilestoneId>,
+    /// Its order in the run's plan, from 1.
+    pub milestone_order: Option<u16>,
+    /// The task the call was made for: the item, or the reviewed task.
+    pub item: TaskId,
+    /// The role of the agent that answered.
+    pub role: String,
+    pub category: TokenCategory,
+    pub model: String,
+    pub tokens: TokenCount,
+    /// The provider reported no usage, so the counts are estimated from
+    /// the characters sent and received.
+    pub estimated: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,12 +1221,114 @@ mod tests {
             .is_ok()
         );
         assert_eq!(
+            t.transition(TaskStatus::Ready),
+            Err(DomainError::InvalidTransition {
+                from: TaskStatus::Completed,
+                to: TaskStatus::Ready
+            })
+        );
+        // Completed never leaves through a transition: only a rejected
+        // assumption reopens a completed root.
+        assert_eq!(
             t.transition(TaskStatus::Running),
             Err(DomainError::InvalidTransition {
                 from: TaskStatus::Completed,
                 to: TaskStatus::Running
             })
         );
+        assert!(t.clone().reopen_for_correction().is_ok());
+    }
+
+    #[test]
+    fn only_a_completed_root_reopens_for_a_correction() {
+        let mut root = Task::root(AgentId::new(), "x", vec![], TaskLimits::default());
+        for status in [TaskStatus::Queued, TaskStatus::Ready, TaskStatus::Running] {
+            if status != TaskStatus::Queued {
+                root.transition(status).unwrap();
+            }
+            assert!(root.clone().reopen_for_correction().is_err(), "{status:?}");
+        }
+        root.transition(TaskStatus::Completed).unwrap();
+        let mut child = root.clone();
+        child.parent = Some(TaskId::new());
+        assert!(child.reopen_for_correction().is_err());
+        root.reopen_for_correction().unwrap();
+        assert_eq!(root.status, TaskStatus::Running);
+    }
+    /// A task asking a blocking question waits, then continues, is
+    /// cancelled, or fails when its budget is spent; it never finishes or
+    /// runs while waiting.
+    /// `ItemWithdrawn` events of earlier builds still read: the first
+    /// Phase 2 shape had no fields, the next no criterion ids.
+    #[test]
+    fn earlier_item_withdrawn_events_still_read() {
+        let event = |kind: &str| {
+            format!(
+                r#"{{"id":{},"session_id":{},"task_id":null,"created_at":"2026-01-01T00:00:00Z","kind":{kind}}}"#,
+                serde_json::to_string(&EventId::new()).unwrap(),
+                serde_json::to_string(&SessionId::new()).unwrap()
+            )
+        };
+        let read = |kind: &str| -> CanonicalEventKind {
+            serde_json::from_str::<CanonicalEvent>(&event(kind))
+                .unwrap_or_else(|error| panic!("{kind}: {error}"))
+                .kind
+        };
+        assert!(matches!(
+            read(r#""ItemWithdrawn""#),
+            CanonicalEventKind::ItemWithdrawn { reason, replacements, criteria }
+                if reason == "no reason was recorded" && replacements.is_empty() && criteria.is_empty()
+        ));
+        assert!(matches!(
+            read(r#"{"ItemWithdrawn":{"reason":"too hard","replacements":[]}}"#),
+            CanonicalEventKind::ItemWithdrawn { reason, criteria, .. }
+                if reason == "too hard" && criteria.is_empty()
+        ));
+        // The current shape round-trips.
+        let current = CanonicalEvent {
+            id: EventId::new(),
+            session_id: SessionId::new(),
+            task_id: None,
+            created_at: Utc::now(),
+            kind: CanonicalEventKind::ItemWithdrawn {
+                reason: "too hard".into(),
+                replacements: Vec::new(),
+                criteria: vec![criterion_id(1)],
+            },
+        };
+        let back: CanonicalEvent =
+            serde_json::from_str(&serde_json::to_string(&current).unwrap()).unwrap();
+        assert!(matches!(
+            back.kind,
+            CanonicalEventKind::ItemWithdrawn { criteria, .. } if criteria == ["c1"]
+        ));
+        // Other kinds are untouched.
+        assert!(matches!(
+            read(r#""TaskCancelled""#),
+            CanonicalEventKind::TaskCancelled
+        ));
+        assert_eq!(criterion_index("c3"), Some(3));
+        assert_eq!(criterion_index("3"), None);
+    }
+
+    #[test]
+    fn waiting_for_a_message_resumes_through_ready() {
+        let mut t = Task::root(AgentId::new(), "x", vec![], TaskLimits::default());
+        t.transition(TaskStatus::Ready).unwrap();
+        t.transition(TaskStatus::Running).unwrap();
+        t.transition(TaskStatus::WaitingMessage).unwrap();
+        for to in [
+            TaskStatus::Running,
+            TaskStatus::Completed,
+            TaskStatus::Blocked,
+        ] {
+            assert!(t.clone().transition(to).is_err(), "{to:?}");
+        }
+        for to in [TaskStatus::Ready, TaskStatus::Cancelled, TaskStatus::Failed] {
+            assert!(t.clone().transition(to).is_ok(), "{to:?}");
+        }
+        assert!(!TaskStatus::WaitingMessage.is_terminal());
+        assert!(!TaskStatus::WaitingMessage.can_retry());
     }
     #[test]
     fn cancelled_cannot_complete() {
@@ -629,6 +1420,28 @@ mod tests {
     }
 
     #[test]
+    fn spent_budgets_fail_work_and_dependents_can_wait_again() {
+        let mut task = Task::root(AgentId::new(), "budget", vec![], TaskLimits::default());
+        // A spent turn budget fails a task before it starts a turn.
+        task.transition(TaskStatus::Ready).unwrap();
+        task.transition(TaskStatus::Failed).unwrap();
+        // A spent repair budget fails a Blocked task.
+        let mut blocked = Task::root(AgentId::new(), "budget", vec![], TaskLimits::default());
+        blocked.transition(TaskStatus::Ready).unwrap();
+        blocked.transition(TaskStatus::Running).unwrap();
+        blocked.transition(TaskStatus::Blocked).unwrap();
+        blocked.transition(TaskStatus::Failed).unwrap();
+        // A dependent failed by its prerequisite waits again.
+        let mut dependent = Task::root(AgentId::new(), "dependent", vec![], TaskLimits::default());
+        dependent.transition(TaskStatus::Failed).unwrap();
+        dependent.transition(TaskStatus::Queued).unwrap();
+        // Completed and Cancelled stay terminal.
+        let mut done = Task::root(AgentId::new(), "done", vec![], TaskLimits::default());
+        done.transition(TaskStatus::Cancelled).unwrap();
+        assert!(done.transition(TaskStatus::Queued).is_err());
+    }
+
+    #[test]
     fn generated_transition_sequences_preserve_terminal_transition_policy() {
         let terminal = [
             TaskStatus::Completed,
@@ -652,8 +1465,14 @@ mod tests {
                 TaskStatus::Failed,
                 TaskStatus::Cancelled,
             ] {
+                // Failed -> Queued: a task failed only by its prerequisite
+                // waits again once that prerequisite can complete.
                 let may_retry = final_status == TaskStatus::Failed
-                    && matches!(candidate, TaskStatus::Ready | TaskStatus::Cancelled);
+                    && matches!(
+                        candidate,
+                        TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Queued
+                    );
+
                 let mut attempt = task.clone();
                 assert_eq!(
                     attempt.transition(candidate).is_ok(),

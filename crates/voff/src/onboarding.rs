@@ -305,6 +305,9 @@ pub struct DeveloperDraft {
     pub api_token: String,
     /// Existing credential lookup to retain when no replacement is entered.
     pub credential_reference: Option<String>,
+    /// The model's context limit in tokens, from the configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u64>,
 }
 
 pub(crate) fn default_llama_base_url() -> String {
@@ -348,6 +351,7 @@ impl DeveloperDraft {
             reasoning_effort: None,
             api_token: String::new(),
             credential_reference: None,
+            context_limit: None,
         }
     }
 
@@ -371,6 +375,7 @@ impl DeveloperDraft {
             reasoning_effort: None,
             api_token: String::new(),
             credential_reference: None,
+            context_limit: None,
         }
     }
 }
@@ -4973,7 +4978,12 @@ mod tests {
         assert_eq!(picker.step, Step::WorkspacePicker);
         picker.handle_key(key(KeyCode::Char(' ')));
         assert!(picker.complete());
-        assert_eq!(picker.selected_workspace(), workspace.path());
+        // The picker opens at the canonical directory (on macOS the temp dir
+        // under /var is reached through /private/var).
+        assert_eq!(
+            picker.selected_workspace(),
+            workspace.path().canonicalize().unwrap()
+        );
 
         let mut picker = Wizard::workspace(workspace.path());
         picker.handle_key(key(KeyCode::Esc));
@@ -6032,9 +6042,14 @@ mod tests {
             ..Wizard::default()
         };
 
-        wizard.handle_key(key(KeyCode::Enter));
+        // `c` opens the picker on the working directory field (Enter does
+        // not, so the space below used to select nothing; on Linux the temp
+        // path is already canonical and hid that).
+        wizard.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(wizard.step, Step::WorkspacePicker);
         wizard.handle_key(key(KeyCode::Char(' ')));
 
+        assert_eq!(wizard.step, Step::Basics);
         assert_eq!(
             wizard.working_directory,
             directory.path().canonicalize().unwrap()

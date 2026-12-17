@@ -1,3 +1,4 @@
+mod bench;
 mod credential;
 mod logging;
 mod model_catalog;
@@ -35,7 +36,16 @@ use voff_storage::{Repository, SqliteRepository};
 use voff_tools::ScopedWorkspace;
 
 fn main() -> Result<()> {
-    tokio::runtime::Runtime::new()?.block_on(application(Cli::parse()))
+    let runtime = tokio::runtime::Runtime::new()?;
+    // `voff bench` is its own command; anything else is a workspace.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|first| first == "bench")
+    {
+        let cli = bench::BenchCli::parse_from(std::env::args_os().skip(1));
+        return runtime.block_on(bench::main(cli));
+    }
+    runtime.block_on(application(Cli::parse()))
 }
 
 #[derive(Debug, Parser)]
@@ -63,6 +73,157 @@ struct FileConfig {
     setup_prompts: onboarding::SetupPrompts,
     #[serde(default)]
     agent: Vec<FileAgent>,
+    /// Read on its own by `load_workspace_models`; declared here so the
+    /// file may carry it.
+    #[serde(default)]
+    #[allow(dead_code)]
+    models: FileModels,
+    /// Read on its own by `load_workspace_organization`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    organization: FileOrganization,
+}
+
+/// `[organization]`: how the team grows with the project.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct FileOrganization {
+    /// Agents that may work at once, the team's and those voff creates.
+    #[serde(default)]
+    max_agents: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+struct OrganizationConfig {
+    #[serde(default)]
+    organization: FileOrganization,
+}
+
+/// The `[organization]` table of the workspace's configuration, if any.
+fn load_workspace_organization(workspace: &Path) -> Result<FileOrganization> {
+    let current = workspace.join(".voff/config.toml");
+    let legacy = workspace.join("voff.toml");
+    let path = if current.is_file() {
+        current
+    } else if legacy.is_file() {
+        legacy
+    } else {
+        return Ok(FileOrganization::default());
+    };
+    let source = fs::read_to_string(&path)
+        .with_context(|| format!("could not read config {}", path.display()))?;
+    let parsed: OrganizationConfig = toml::from_str(&source)
+        .with_context(|| format!("invalid organization in config {}", path.display()))?;
+    anyhow::ensure!(
+        parsed.organization.max_agents != Some(0),
+        "[organization] max_agents must be at least 1"
+    );
+    Ok(parsed.organization)
+}
+
+/// `[models]`: model tiers and pinned roles. Each names an agent whose
+/// provider and model serve it, so tiers map onto the providers and models
+/// already configured.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct FileModels {
+    #[serde(default)]
+    strong: Option<String>,
+    #[serde(default)]
+    mid: Option<String>,
+    #[serde(default)]
+    small: Option<String>,
+    /// Agent name or role → the agent whose model it always uses.
+    #[serde(default)]
+    pin: std::collections::BTreeMap<String, String>,
+    /// A purpose (planning, implementation, review, sensitive_review,
+    /// condense, status) → the tier it uses instead of its default.
+    #[serde(default)]
+    purpose: std::collections::BTreeMap<String, String>,
+    /// Condense long sessions with a summary from the small tier as well;
+    /// off unless set.
+    #[serde(default)]
+    condense_with_model: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct ModelsConfig {
+    #[serde(default)]
+    models: FileModels,
+}
+
+/// The `[models]` table of the workspace's configuration, if it has one.
+fn load_workspace_models(workspace: &Path) -> Result<FileModels> {
+    let current = workspace.join(".voff/config.toml");
+    let legacy = workspace.join("voff.toml");
+    let path = if current.is_file() {
+        current
+    } else if legacy.is_file() {
+        legacy
+    } else {
+        return Ok(FileModels::default());
+    };
+    let source = fs::read_to_string(&path)
+        .with_context(|| format!("could not read config {}", path.display()))?;
+    let parsed: ModelsConfig = toml::from_str(&source)
+        .with_context(|| format!("invalid models in config {}", path.display()))?;
+    Ok(parsed.models)
+}
+
+/// Resolve `[models]` against the team: each tier and pin takes the named
+/// agent's provider route and model.
+fn model_routing(
+    models: &FileModels,
+    agents: &[voff_core::AgentProfile],
+    default_provider: &str,
+) -> Result<voff_engine::ModelRouting> {
+    let route = |name: &str| -> Result<voff_engine::ModelRoute> {
+        let agent = agents
+            .iter()
+            .find(|agent| agent.name == name)
+            .with_context(|| format!("[models] names unknown agent {name:?}"))?;
+        Ok(voff_engine::ModelRoute {
+            provider: if agent.provider.trim().is_empty() {
+                default_provider.to_owned()
+            } else {
+                agent.provider.clone()
+            },
+            model: agent.model.clone(),
+        })
+    };
+    let mut routing = voff_engine::ModelRouting::default();
+    for (tier, name) in [
+        (voff_engine::ModelTier::Strong, &models.strong),
+        (voff_engine::ModelTier::Mid, &models.mid),
+        (voff_engine::ModelTier::Small, &models.small),
+    ] {
+        if let Some(name) = name {
+            routing.tiers.insert(tier, route(name)?);
+        }
+    }
+    for (role, name) in &models.pin {
+        routing.pins.insert(role.clone(), route(name)?);
+    }
+    for (purpose, tier) in &models.purpose {
+        use voff_engine::{CallPurpose, ModelTier};
+        let purpose = match purpose.as_str() {
+            "planning" => CallPurpose::Planning,
+            "implementation" => CallPurpose::Implementation,
+            "review" => CallPurpose::Review,
+            "sensitive_review" => CallPurpose::SensitiveReview,
+            "condense" => CallPurpose::Condense,
+            "status" => CallPurpose::StatusSummary,
+            other => anyhow::bail!("[models.purpose] names unknown purpose {other:?}"),
+        };
+        let tier = match tier.as_str() {
+            "strong" => ModelTier::Strong,
+            "mid" => ModelTier::Mid,
+            "small" => ModelTier::Small,
+            other => anyhow::bail!("[models.purpose] names unknown tier {other:?}"),
+        };
+        routing.purposes.insert(purpose, tier);
+    }
+    Ok(routing)
 }
 
 #[derive(Deserialize, Default)]
@@ -89,6 +250,10 @@ struct FileAgent {
     reports_to: Option<String>,
     #[serde(default = "default_output_tokens")]
     max_output_tokens: u64,
+    /// The model's context limit in tokens, for providers that do not
+    /// report one; it comes before anything a provider reports.
+    #[serde(default)]
+    context_limit: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -111,6 +276,8 @@ struct GeneratedFileAgent {
     system_prompt: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     reports_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_limit: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -427,6 +594,7 @@ fn setup_from_file(config: FileConfig) -> Result<Option<SetupDraft>> {
                 max_output_tokens: agent.max_output_tokens,
                 api_token: String::new(),
                 credential_reference: None,
+                context_limit: agent.context_limit,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -445,6 +613,31 @@ async fn save_team(repository: &SqliteRepository, draft: &SetupDraft) -> Result<
         .save_setting("team", &serde_json::to_string(&persisted)?)
         .await?;
     Ok(())
+}
+
+/// Write a default `.voff/policy.json` for the workspace's languages when it
+/// has none, and say what happened. An existing policy is left unchanged.
+fn default_policy_notice(workspace: &Path) -> String {
+    match voff_engine::write_default_project_policy(workspace) {
+        Ok(Some(path)) => {
+            let suggested = voff_engine::ProjectPolicy::load(workspace)
+                .map(|policy| policy.suggested_commands.len())
+                .unwrap_or(0);
+            if suggested > 0 {
+                format!(
+                    " Voff found {suggested} build or test commands for this project and listed them in {} as suggestions; none runs without review until you move it to allowed_commands.",
+                    path.display()
+                )
+            } else {
+                format!(
+                    " Default project policy written to {}; edit it to change the checks and allowed commands.",
+                    path.display()
+                )
+            }
+        }
+        Ok(None) => String::new(),
+        Err(error) => format!(" Default project policy was not written: {error}."),
+    }
 }
 
 fn save_workspace_team_config(
@@ -511,6 +704,7 @@ fn save_workspace_team_config(
                 reports_to: developer
                     .reports_to
                     .map(|parent| draft.developers[parent].name.clone()),
+                context_limit: developer.context_limit,
             })
             .collect(),
     };
@@ -598,6 +792,15 @@ fn config_from_setup(setup: &SetupDraft) -> Result<RuntimeTeam> {
             tools: first_tools,
             max_output_tokens: first.max_output_tokens,
         },
+        context_limits: setup
+            .developers
+            .iter()
+            .filter_map(|developer| {
+                developer
+                    .context_limit
+                    .map(|tokens| (developer.model.clone(), tokens))
+            })
+            .collect(),
         ..RuntimeTeam::default()
     };
     if setup.developers.len() == 1 {
@@ -718,7 +921,13 @@ async fn store_setup_credentials(
             &config.providers[index].config
         };
         if let Some(reference) = provider_api_key_env(configured) {
-            credential::store(reference, developer.api_token.trim(), repository).await?;
+            credential::store(
+                reference,
+                developer.api_token.trim(),
+                repository,
+                Arc::new(credential::OsKeychain),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -775,6 +984,7 @@ fn setup_draft_for_team(config: &RuntimeTeam, agents: &[AgentProfile]) -> Option
                 max_output_tokens: agent.max_output_tokens,
                 api_token: String::new(),
                 credential_reference: provider_api_key_env(configured).map(str::to_owned),
+                context_limit: config.context_limits.get(&agent.model).copied(),
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -894,16 +1104,19 @@ async fn run(
                 let update_notice = startup_notice
                     .take()
                     .unwrap_or_else(|| default_notice.into());
-                startup_notice = Some(
-                    match save_workspace_team_config(&draft, &startup.setup_prompts) {
-                        Ok(path) => {
-                            format!("{update_notice} Team config saved to {}.", path.display())
-                        }
-                        Err(error) => {
-                            format!("{update_notice} Team config was not saved: {error}.")
-                        }
-                    },
-                );
+                let config_notice = match save_workspace_team_config(&draft, &startup.setup_prompts)
+                {
+                    Ok(path) => {
+                        format!("{update_notice} Team config saved to {}.", path.display())
+                    }
+                    Err(error) => {
+                        format!("{update_notice} Team config was not saved: {error}.")
+                    }
+                };
+                startup_notice = Some(format!(
+                    "{config_notice}{}",
+                    default_policy_notice(&draft.working_directory)
+                ));
             }
             Some((tui::TuiExit::Workspace(workspace), _)) => return Ok(Some(workspace)),
             None => return Ok(None),
@@ -914,12 +1127,27 @@ async fn run_session(
     config: RuntimeTeam,
     state_path: &Path,
     selected_session: Option<SessionId>,
-    startup_notice: Option<String>,
+    mut startup_notice: Option<String>,
     startup: StartupState,
     startup_terminal_handoff: Option<onboarding::TerminalHandoff>,
 ) -> Result<Option<(tui::TuiExit, SessionId)>> {
     let default_provider = default_provider_id(&config);
     let repo = Arc::new(SqliteRepository::open(state_path).await?);
+    // Move provider keys an older version kept in the database to the
+    // system keychain; whatever cannot be moved stays, and the user is told.
+    let migration = credential::migrate(repo.as_ref(), Arc::new(credential::OsKeychain)).await?;
+    for notice in [
+        migration.notice(),
+        isolation_notice(&voff_tools::network_isolation()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        startup_notice = Some(match startup_notice {
+            Some(earlier) => format!("{earlier}\n{notice}"),
+            None => notice,
+        });
+    }
     let sessions = repo.sessions().await?;
     let session = if let Some(id) = selected_session {
         sessions
@@ -944,11 +1172,8 @@ async fn run_session(
     let existing_agents = repo.agents().await?;
     let session_tasks = session_task_ids(repo.as_ref(), session.id).await?;
     let mut existing_tasks = repo
-        .tasks()
-        .await?
-        .into_iter()
-        .filter(|task| session_tasks.contains(&task.id))
-        .collect::<Vec<_>>();
+        .tasks_by_ids(&session_tasks.iter().copied().collect::<Vec<_>>())
+        .await?;
     existing_tasks.sort_by_key(|task| std::cmp::Reverse(task.created_at));
     let mut agent_profiles = Vec::new();
     let mut agent_provider_kinds = HashMap::new();
@@ -1032,7 +1257,9 @@ async fn run_session(
         id
     };
     agent_profiles.sort_by_key(|agent| agent.id != owner);
-    recover_interrupted(repo.as_ref(), session.id).await?;
+    // Turns cut off by the previous process run again from the start; this
+    // runs before the startup scan task below is created Running.
+    voff_engine::recover_interrupted_turns(repo.as_ref(), session.id).await?;
     let startup_task_id = if startup.scan_pending {
         let prompt = if startup.goal.is_some() {
             &startup.setup_prompts.build_from_description
@@ -1070,19 +1297,10 @@ async fn run_session(
         .iter()
         .filter_map(|event| event.task_id)
         .collect::<HashSet<_>>();
-    let tasks = repo
-        .tasks()
-        .await?
-        .into_iter()
-        .filter(|task| task_ids.contains(&task.id))
-        .collect::<Vec<_>>();
+    let scoped_ids = task_ids.iter().copied().collect::<Vec<_>>();
+    let tasks = repo.tasks_by_ids(&scoped_ids).await?;
     let approvals = repo.approvals(session.id).await?;
-    let artifacts = repo
-        .artifacts()
-        .await?
-        .into_iter()
-        .filter(|artifact| task_ids.contains(&artifact.producer))
-        .collect();
+    let artifacts = repo.artifacts_for_tasks(&scoped_ids).await?;
     let known_agents = repo
         .agents()
         .await?
@@ -1111,6 +1329,9 @@ async fn run_session(
         .find(|a| a.id == owner)
         .map(|a| a.model.clone())
         .unwrap_or_else(|| model_name(&config.provider));
+    let models = load_workspace_models(&config.workspace.root)?;
+    let routing = model_routing(&models, &agent_profiles, &default_provider)?;
+    let organization = load_workspace_organization(&config.workspace.root)?;
     let workspace_root = std::fs::canonicalize(&config.workspace.root).with_context(|| {
         format!(
             "working directory is unavailable: {}",
@@ -1137,6 +1358,12 @@ async fn run_session(
         session: session.id,
         owner,
         model_name: owner_model,
+        context_limits: config.context_limits.clone(),
+        model_routing: routing,
+        model_condense: models.condense_with_model,
+        max_agents: organization
+            .max_agents
+            .unwrap_or(voff_engine::DEFAULT_MAX_AGENTS),
         system_prompt: config.agent.system_prompt,
         agent_profiles,
         known_agents,
@@ -1160,125 +1387,16 @@ async fn run_session(
     Ok(edited.map(|outcome| (outcome, session.id)))
 }
 
-async fn recover_interrupted<R: Repository>(repo: &R, session: SessionId) -> Result<()> {
-    let task_ids = session_task_ids(repo, session).await?;
-    let tasks = repo.tasks().await?;
-    // A coordinator waiting on a durable approval decision is not an
-    // interrupted provider request. Preserve that delegation chain on reopen.
-    let mut waiting_ancestors = HashSet::new();
-    let events = repo.events(session).await?;
-    // A persisted revision is queued work, not an interrupted parent request.
-    for task in tasks.iter().filter(|task| task_ids.contains(&task.id)) {
-        let last_retry = events
-            .iter()
-            .filter(|event| {
-                event.task_id == Some(task.id)
-                    && matches!(event.kind, CanonicalEventKind::WorkRetrying { .. })
-            })
-            .max_by_key(|event| event.created_at)
-            .map(|event| event.created_at);
-        let revision_waiting = task.status == TaskStatus::Blocked
-            && events.iter().any(|event| {
-                event.task_id == Some(task.id)
-                    && last_retry.is_none_or(|retry| event.created_at > retry)
-                    && matches!(event.kind, CanonicalEventKind::RevisionRequested { .. })
-            })
-            && !events.iter().any(|event| {
-                event.task_id == Some(task.id)
-                    && matches!(
-                        event.kind,
-                        CanonicalEventKind::TaskCancelled | CanonicalEventKind::RevisionStopped(_)
-                    )
-            });
-        // A blocked child with a recovery request may be waiting for the lead's
-        // review, or an approved in-place recovery may still need scheduling.
-        // Keep its running ancestors alive across restart in either case.
-        let recovery_waiting = task.status == TaskStatus::Blocked
-            && events.iter().any(|request| {
-                request.task_id == Some(task.id)
-                    && last_retry.is_none_or(|retry| request.created_at > retry)
-                    && matches!(
-                        request.kind,
-                        CanonicalEventKind::WorkRecoveryRequested { .. }
-                    )
-                    && events
-                        .iter()
-                        .filter(|event| {
-                            event.task_id == Some(task.id)
-                                && event.created_at > request.created_at
-                                && matches!(
-                                    event.kind,
-                                    CanonicalEventKind::LeadReviewFinished {
-                                        approval_id: None,
-                                        ..
-                                    }
-                                )
-                        })
-                        .max_by_key(|event| event.created_at)
-                        .is_none_or(|event| match &event.kind {
-                            CanonicalEventKind::LeadReviewFinished {
-                                approved, reason, ..
-                            } => {
-                                *approved
-                                    || reason.starts_with(
-                                        "Reporting-agent review temporarily unavailable",
-                                    )
-                            }
-                            _ => false,
-                        })
-            });
-        let recovery_scheduled = events.iter().any(|event| {
-            event.task_id == Some(task.id)
-                && matches!(event.kind, CanonicalEventKind::WorkRetrying { .. })
-        });
-        let retry_queued = (task.retry_of.is_some() || task.work.is_some() || recovery_scheduled)
-            && matches!(task.status, TaskStatus::Queued | TaskStatus::Ready);
-        if revision_waiting || recovery_waiting || retry_queued {
-            let mut current = Some(task);
-            while let Some(parent) = current.and_then(|task| task.parent) {
-                if !task_ids.contains(&parent) || !waiting_ancestors.insert(parent) {
-                    break;
-                }
-                current = tasks.iter().find(|task| task.id == parent);
-            }
-        }
+/// A notice when agents' processes cannot be kept off the network here.
+fn isolation_notice(isolation: &voff_tools::NetworkIsolation) -> Option<String> {
+    match isolation {
+        voff_tools::NetworkIsolation::Isolated(_) => None,
+        voff_tools::NetworkIsolation::Unavailable(why) => Some(format!(
+            "Agents' commands run with network access: {why}. Commands that look like network access still need your approval."
+        )),
     }
-    for approval in repo
-        .approvals(session)
-        .await?
-        .into_iter()
-        .filter(|a| a.decision == voff_core::ApprovalDecision::Pending)
-    {
-        let mut current = tasks.iter().find(|task| task.id == approval.task_id);
-        if !current.is_some_and(|task| task.status == TaskStatus::WaitingApproval) {
-            continue;
-        }
-        while let Some(parent) = current.and_then(|task| task.parent) {
-            if !task_ids.contains(&parent) || !waiting_ancestors.insert(parent) {
-                break;
-            }
-            current = tasks.iter().find(|task| task.id == parent);
-        }
-    }
-    for task in tasks.into_iter().filter(|task| {
-        task_ids.contains(&task.id)
-            && task.status == TaskStatus::Running
-            && !waiting_ancestors.contains(&task.id)
-    }) {
-        let event = CanonicalEvent {
-            id: EventId::new(),
-            session_id: session,
-            task_id: Some(task.id),
-            created_at: chrono::Utc::now(),
-            kind: CanonicalEventKind::ProviderFailed(
-                "interrupted by previous process termination; retry or cancel explicitly".into(),
-            ),
-        };
-        repo.transition_task_with_event(task.id, TaskStatus::Failed, event)
-            .await?;
-    }
-    Ok(())
 }
+
 async fn session_task_ids<R: Repository>(
     repo: &R,
     session: SessionId,
@@ -1338,7 +1456,10 @@ async fn credential_slots(
         if let Some(api_key_env) = provider_api_key_env(configured)
             && !slots.contains_key(api_key_env)
         {
-            let secret = credential::resolve(api_key_env, repository).await.ok();
+            let secret =
+                credential::resolve(api_key_env, repository, Arc::new(credential::OsKeychain))
+                    .await
+                    .ok();
             slots.insert(
                 api_key_env.to_owned(),
                 credential::CredentialSlot::new(secret),
@@ -1458,6 +1579,20 @@ fn provider(
 mod tests {
     use super::*;
 
+    #[test]
+    fn missing_network_isolation_is_said_at_start() {
+        let notice = isolation_notice(&voff_tools::NetworkIsolation::Unavailable(
+            "no bwrap".into(),
+        ))
+        .unwrap();
+        assert!(notice.contains("network access") && notice.contains("no bwrap"));
+        assert!(notice.contains("still need your approval"));
+        assert_eq!(
+            isolation_notice(&voff_tools::NetworkIsolation::Isolated("sandbox-exec")),
+            None
+        );
+    }
+
     fn draft() -> SetupDraft {
         SetupDraft {
             developers: vec![
@@ -1506,6 +1641,218 @@ mod tests {
                 "missing {required}"
             );
         }
+    }
+
+    /// The profiles a run builds for the configured agents, as far as
+    /// routing reads them: name, provider route and model.
+    fn agent_profiles_for_test(config: &RuntimeTeam) -> Vec<voff_core::AgentProfile> {
+        config
+            .agents
+            .iter()
+            .map(|configured| voff_core::AgentProfile {
+                id: voff_core::AgentId::new(),
+                name: configured.name.clone(),
+                role: configured.role.clone(),
+                provider: configured.provider.clone().unwrap_or_default(),
+                model: configured.model.clone().unwrap_or_default(),
+                system_prompt: String::new(),
+                tools: configured.tools.clone(),
+                max_output_tokens: configured.max_output_tokens,
+                enabled: true,
+                allowed_targets: vec![],
+                delegation_limits: None,
+            })
+            .collect()
+    }
+
+    /// Phase 4 (B1): a team the Phase 3 onboarding wrote (generated with
+    /// the phase-3-done code) still loads as the same team: the same
+    /// names, roles, tools and reporting lines.
+    #[test]
+    fn a_phase3_team_configuration_loads_unchanged() {
+        let file: FileConfig =
+            toml::from_str(include_str!("../tests/fixtures/phase3-team.toml")).unwrap();
+        let setup = setup_from_file(file).unwrap().unwrap();
+        let config = config_from_setup(&setup).unwrap();
+        let agents = agent_profiles_for_test(&config);
+        let summary = agents
+            .iter()
+            .map(|agent| {
+                format!(
+                    "{} | {} | {}",
+                    agent.name,
+                    agent.role,
+                    agent.tools.join(",")
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summary,
+            [
+                "Team Lead | team_lead | file.read,search.text,task.delegate,review.request,file.patch,process.test",
+                "Backend Agent | custom_agent | file.read,search.text,file.patch,process.test",
+                "Frontend Agent | custom_agent | file.read,search.text,file.patch,process.test",
+            ]
+        );
+        let lead = config.agents.first().unwrap();
+        assert_eq!(lead.delegation.allowed_targets.len(), 2);
+        assert_eq!(lead.delegation.max_children, 2);
+        // Nothing in it routes models; every agent keeps its own.
+        let workspace = tempfile::tempdir().unwrap();
+        fs::create_dir_all(workspace.path().join(".voff")).unwrap();
+        fs::write(
+            workspace.path().join(".voff/config.toml"),
+            include_str!("../tests/fixtures/phase3-team.toml"),
+        )
+        .unwrap();
+        let models = load_workspace_models(workspace.path()).unwrap();
+        assert!(
+            model_routing(&models, &agents, "default")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn suggested_commands_are_announced_as_waiting_for_a_person() {
+        let workspace = tempfile::tempdir().unwrap();
+        fs::write(workspace.path().join("Makefile"), "test:\n\t./run-tests\n").unwrap();
+        let notice = default_policy_notice(workspace.path());
+        assert!(
+            notice.contains("found 1 build or test commands")
+                && notice.contains("until you move it to allowed_commands"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn condensing_with_a_model_is_off_unless_set() {
+        let off = toml::from_str::<ModelsConfig>("[models]\nsmall = 'Api'\n")
+            .unwrap()
+            .models;
+        assert!(!off.condense_with_model);
+        assert!(!ModelsConfig::default().models.condense_with_model);
+        let on = toml::from_str::<ModelsConfig>("[models]\ncondense_with_model = true\n")
+            .unwrap()
+            .models;
+        assert!(on.condense_with_model);
+    }
+
+    #[test]
+    fn a_purpose_can_be_moved_to_another_tier() {
+        let file: FileConfig = toml::from_str(
+            "[[agent]]\nname = 'Lead'\nprovider = 'anthropic'\nmodel = 'big'\n\
+             [[agent]]\nname = 'Api'\nprovider = 'openai'\nmodel = 'medium'\n\
+             [models]\nstrong = 'Lead'\nmid = 'Api'\n[models.purpose]\nplanning = 'mid'\n",
+        )
+        .unwrap();
+        let models = file.models.clone();
+        let setup = setup_from_file(file).unwrap().unwrap();
+        let agents = agent_profiles_for_test(&config_from_setup(&setup).unwrap());
+        let routing = model_routing(&models, &agents, "default").unwrap();
+        assert_eq!(
+            routing.tier_for(voff_engine::CallPurpose::Planning),
+            voff_engine::ModelTier::Mid
+        );
+        assert_eq!(
+            routing.tier_for(voff_engine::CallPurpose::Review),
+            voff_engine::ModelTier::Mid
+        );
+        for wrong in [
+            "[models.purpose]\nplanning = 'huge'\n",
+            "[models.purpose]\ndreaming = 'mid'\n",
+        ] {
+            let models = toml::from_str::<ModelsConfig>(wrong).unwrap().models;
+            assert!(
+                model_routing(&models, &agents, "default").is_err(),
+                "{wrong}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_limit_of_agents_at_work_is_configured() {
+        let workspace = tempfile::tempdir().unwrap();
+        assert_eq!(
+            load_workspace_organization(workspace.path()).unwrap(),
+            FileOrganization::default()
+        );
+        fs::create_dir_all(workspace.path().join(".voff")).unwrap();
+        let config = workspace.path().join(".voff/config.toml");
+        fs::write(
+            &config,
+            "[[agent]]\nname = 'Lead'\n[organization]\nmax_agents = 3\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_workspace_organization(workspace.path())
+                .unwrap()
+                .max_agents,
+            Some(3)
+        );
+        // The whole file still loads as a team configuration.
+        assert!(toml::from_str::<FileConfig>(&fs::read_to_string(&config).unwrap()).is_ok());
+        fs::write(&config, "[organization]\nmax_agents = 0\n").unwrap();
+        assert!(load_workspace_organization(workspace.path()).is_err());
+    }
+
+    #[test]
+    fn model_tiers_map_onto_the_configured_agents() {
+        let file: FileConfig = toml::from_str(
+            "[[agent]]\nname = 'Lead'\nprovider = 'anthropic'\nmodel = 'big'\n\
+             [[agent]]\nname = 'Api'\nprovider = 'openai'\nmodel = 'medium'\n\
+             [models]\nstrong = 'Lead'\nmid = 'Api'\n[models.pin]\nreviewer = 'Api'\n",
+        )
+        .unwrap();
+        let models = file.models.clone();
+        let setup = setup_from_file(file).unwrap().unwrap();
+        let config = config_from_setup(&setup).unwrap();
+        let agents = agent_profiles_for_test(&config);
+        let routing = model_routing(&models, &agents, "default").unwrap();
+        let lead = agents.iter().find(|a| a.name == "Lead").unwrap();
+        let api = agents.iter().find(|a| a.name == "Api").unwrap();
+        assert_eq!(
+            routing.tiers[&voff_engine::ModelTier::Strong],
+            voff_engine::ModelRoute {
+                provider: lead.provider.clone(),
+                model: "big".into()
+            }
+        );
+        assert_eq!(routing.tiers[&voff_engine::ModelTier::Mid].model, "medium");
+        assert_eq!(
+            routing.tiers[&voff_engine::ModelTier::Mid].provider,
+            api.provider
+        );
+        assert!(!routing.tiers.contains_key(&voff_engine::ModelTier::Small));
+        assert_eq!(routing.pins["reviewer"].model, "medium");
+        // An unknown agent is a configuration error, not a silent default.
+        let unknown = FileModels {
+            small: Some("Nobody".into()),
+            ..FileModels::default()
+        };
+        assert!(model_routing(&unknown, &agents, "default").is_err());
+        // Without [models], nothing is routed.
+        assert!(
+            model_routing(&FileModels::default(), &agents, "default")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_configured_context_limit_reaches_the_runtime_team() {
+        let file: FileConfig = toml::from_str(
+            "[[agent]]\nname = 'Lead'\nprovider = 'openai'\nmodel = 'gpt-5'\ncontext_limit = 128000\n",
+        )
+        .unwrap();
+        let setup = setup_from_file(file).unwrap().unwrap();
+        assert_eq!(setup.developers[0].context_limit, Some(128_000));
+        let config = config_from_setup(&setup).unwrap();
+        assert_eq!(config.context_limits.get("gpt-5"), Some(&128_000));
+        // It survives the saved team draft.
+        let reopened: SetupDraft =
+            serde_json::from_str(&serde_json::to_string(&setup).unwrap()).unwrap();
+        assert_eq!(reopened.developers[0].context_limit, Some(128_000));
     }
 
     #[test]
@@ -1558,6 +1905,29 @@ mod tests {
         let mut unsupported = setup;
         unsupported.developers[0].provider = ProviderChoice::Ollama;
         assert!(config_from_setup(&unsupported).is_err());
+    }
+
+    #[test]
+    fn onboarding_writes_a_default_policy_once() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("Cargo.toml"), "[package]\n").unwrap();
+        let notice = default_policy_notice(directory.path());
+        assert!(
+            notice.contains("Default project policy written"),
+            "{notice}"
+        );
+        let path = directory.path().join(voff_engine::PROJECT_POLICY_PATH);
+        let policy = voff_engine::ProjectPolicy::load(directory.path()).unwrap();
+        assert!(policy.allows_command(&["cargo".into(), "check".into()]));
+        fs::write(&path, "{\"max_patch_lines\": 9}").unwrap();
+        assert_eq!(default_policy_notice(directory.path()), "");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{\"max_patch_lines\": 9}"
+        );
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(default_policy_notice(empty.path()), "");
+        assert!(!empty.path().join(".voff").exists());
     }
 
     #[test]

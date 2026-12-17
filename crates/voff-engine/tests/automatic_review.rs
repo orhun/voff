@@ -110,6 +110,21 @@ async fn setup(
     SessionId,
     AgentId,
 ) {
+    setup_with_repairs(responses, team, voff_engine::DEFAULT_MAX_REPAIRS).await
+}
+
+async fn setup_with_repairs(
+    responses: Vec<Response>,
+    team: bool,
+    max_repairs: u32,
+) -> (
+    Arc<Engine<InMemoryRepository>>,
+    Arc<InMemoryRepository>,
+    Arc<Script>,
+    tempfile::TempDir,
+    SessionId,
+    AgentId,
+) {
     let dir = tempfile::tempdir().unwrap();
     let repo = Arc::new(InMemoryRepository::default());
     let provider = Arc::new(Script {
@@ -140,6 +155,8 @@ async fn setup(
             .with_team_lead(lead.id)
             .with_formation_agents(&[lead.clone(), worker])
             .with_automatic_review(true)
+            .with_max_repairs(max_repairs)
+            .with_max_stalled_attempts(max_repairs)
             .with_safe_workflow(dir.path())
             .unwrap(),
     );
@@ -492,21 +509,31 @@ async fn rejected_delegated_work_gets_feedback_and_returns_for_review() {
 
 #[tokio::test]
 async fn unchanged_denied_proposal_cannot_be_approved_on_a_retry() {
-    let (engine, repo, provider, dir, session, lead) =
-        setup(vec![patch(), verdict(false), patch()], false).await;
+    // The repeat is stopped without execution and handed to the reporting
+    // lead (the fourth call: a recovery review, which declines here) instead
+    // of leaving the task Blocked with nobody to look at it.
+    let (engine, repo, provider, dir, session, lead) = setup(
+        vec![patch(), verdict(false), patch(), verdict(false)],
+        false,
+    )
+    .await;
     let root = engine.create_task(lead, "Build", vec![]).await.unwrap();
     engine.mark_ready(root.id).await.unwrap();
     engine.run_task_and_schedule(root.id, 2).await.unwrap();
-    assert_eq!(provider.requests.lock().await.len(), 3);
+    assert_eq!(provider.requests.lock().await.len(), 4);
     assert_eq!(repo.tasks().await.unwrap().len(), 1);
     assert!(!dir.path().join("backend").exists());
+    let events = repo.events(session).await.unwrap();
     assert!(
-        repo.events(session)
-            .await
-            .unwrap()
+        events
             .iter()
             .any(|event| matches!(event.kind, CanonicalEventKind::RevisionStopped(_)))
     );
+    assert!(events.iter().any(|event| matches!(
+        &event.kind,
+        CanonicalEventKind::WorkRecoveryRequested { reason }
+            if reason.contains("repeats an unchanged denied action")
+    )));
 }
 
 #[tokio::test]
@@ -520,8 +547,15 @@ async fn unrelated_evidence_cannot_reopen_a_rejected_process_action() {
             "verification":true
         }),
     );
+    // The fourth call is the reporting lead's recovery review of the
+    // stopped repeat; it declines.
     let (engine, repo, provider, _dir, session, lead) = setup(
-        vec![inline_check.clone(), verdict(false), inline_check],
+        vec![
+            inline_check.clone(),
+            verdict(false),
+            inline_check,
+            verdict(false),
+        ],
         false,
     )
     .await;
@@ -564,7 +598,7 @@ async fn unrelated_evidence_cannot_reopen_a_rejected_process_action() {
     assert!(approvals.iter().all(|approval| {
         approval.action != "process.test" || approval.decision == ApprovalDecision::Denied
     }));
-    assert_eq!(provider.requests.lock().await.len(), 3);
+    assert_eq!(provider.requests.lock().await.len(), 4);
     assert!(
         repo.events(session)
             .await
@@ -640,7 +674,11 @@ async fn changed_rejected_revisions_continue_past_three_attempts() {
         serde_json::json!({"path":"app.js","replacement":"working version"}),
     ));
     script.push(verdict(true));
-    let (engine, repo, provider, dir, session, lead) = setup(script, false).await;
+    // Four rejected revisions need four repairs, and none of them is new
+    // evidence: more than the default budgets of three repairs and three
+    // attempts without progress, so this run raises both (they are
+    // configurable).
+    let (engine, repo, provider, dir, session, lead) = setup_with_repairs(script, false, 5).await;
     let root = engine.create_task(lead, "Build", vec![]).await.unwrap();
     engine.mark_ready(root.id).await.unwrap();
     engine.run_task_and_schedule(root.id, 2).await.unwrap();
@@ -823,6 +861,13 @@ async fn automatic_repairs_reuse_the_task_and_record_retry_attempts() {
             error(ProviderErrorKind::InvalidResponse),
             verdict(true),
             error(ProviderErrorKind::InvalidResponse),
+            // The root's new session (Phase 4): reviewed like every repair.
+            verdict(true),
+            error(ProviderErrorKind::InvalidResponse),
+            verdict(true),
+            error(ProviderErrorKind::InvalidResponse),
+            verdict(true),
+            error(ProviderErrorKind::InvalidResponse),
         ],
         false,
     )
@@ -832,7 +877,16 @@ async fn automatic_repairs_reuse_the_task_and_record_retry_attempts() {
     engine.run_task_and_schedule(task.id, 2).await.unwrap();
     engine.run_until_idle_bounded(2).await.unwrap();
     assert_eq!(repo.tasks().await.unwrap().len(), 1);
-    assert_eq!(provider.requests.lock().await.len(), 5);
+    // Three failed attempts without new evidence: the third escalates
+    // instead of being repaired. Each of the two repairs follows its own
+    // recovery review (attempt, review, attempt, review, attempt). The root
+    // then gets the same three attempts in a new session, the first after
+    // the step's own review, before a person decides.
+    assert_eq!(provider.requests.lock().await.len(), 11);
+    assert!(repo.events(session).await.unwrap().iter().any(
+        |event| matches!(&event.kind, CanonicalEventKind::Escalated { reason }
+                if reason.starts_with(voff_engine::NO_PROGRESS_PREFIX))
+    ));
     assert_eq!(
         repo.events(session)
             .await
@@ -840,7 +894,7 @@ async fn automatic_repairs_reuse_the_task_and_record_retry_attempts() {
             .iter()
             .filter(|event| matches!(event.kind, CanonicalEventKind::WorkRetrying { .. }))
             .count(),
-        2
+        5
     );
 }
 
@@ -920,7 +974,9 @@ async fn interrupted_review_fails_closed_after_sqlite_reopen() {
     repo.save_agent(lead.clone()).await.unwrap();
     let session = SessionId::new();
     let provider = Arc::new(Script {
-        responses: Mutex::new(vec![patch()].into()),
+        // The reopened session sends the task to one recovery review, which
+        // the reviewer rejects here.
+        responses: Mutex::new(vec![patch(), verdict(false)].into()),
         requests: Mutex::new(vec![]),
         hold_review: AtomicBool::new(false),
         review_started: Notify::new(),
@@ -963,8 +1019,22 @@ async fn interrupted_review_fails_closed_after_sqlite_reopen() {
         repo.approvals(session).await.unwrap()[0].decision,
         ApprovalDecision::Denied
     );
-    assert_eq!(provider.requests.lock().await.len(), 1);
+    // The interrupted review is never replayed: the proposal stays denied
+    // and nothing was written. Instead of leaving the task Blocked with
+    // nothing to resume it, Voff asks for a fresh recovery review.
+    assert_eq!(provider.requests.lock().await.len(), 2);
     assert!(!dir.path().join("backend").exists());
+    assert!(
+        repo.events(session)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| matches!(
+                &event.kind,
+                CanonicalEventKind::WorkRecoveryRequested { reason }
+                    if reason.starts_with(voff_engine::INTERRUPTED_REVIEW_PREFIX)
+            ))
+    );
 }
 
 #[tokio::test]

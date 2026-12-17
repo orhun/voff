@@ -132,8 +132,32 @@ impl ModelProvider for Team {
                 "workflow.decide",
                 serde_json::json!({"approve":true,"reason":"Reviewed exact action and evidence."}),
             )
-        } else if task.parent.is_none() {
+        } else if task.parent.is_none()
+            && !request
+                .messages
+                .iter()
+                .any(|m| m.content.contains("Every milestone planned so far is done"))
+        {
             ("task.delegate", plan())
+        } else if task.parent.is_none() {
+            // The Planner turn after the milestone: finish from the
+            // integration's recorded test.
+            let artifacts = self.repo.artifacts().await.unwrap();
+            let tasks = self.repo.tasks().await.unwrap();
+            let report = artifacts
+                .iter()
+                .rev()
+                .find(|a| {
+                    a.kind == "test_report"
+                        && tasks.iter().any(|t| {
+                            t.id == a.producer && t.work.as_ref().is_some_and(|w| w.integration)
+                        })
+                })
+                .unwrap();
+            (
+                "task.complete",
+                serde_json::json!({"summary":"Connected application verified", "evidence":(0..task.acceptance_criteria.len()).map(|criterion| serde_json::json!({"criterion":criterion,"artifact_ids":[report.id.to_string()],"explanation":"Integration test passed"})).collect::<Vec<_>>()}),
+            )
         } else {
             assert!(request.messages[0].content.contains("both use port=8000"));
             let objective = task.objective.lines().next().unwrap_or_default();
@@ -336,16 +360,25 @@ async fn related_outputs_are_integrated_and_tested_before_parent_completion() {
                 ))
     );
     let requests = provider.requests.lock().await;
+    // The plan and the Planner turn after the milestone (the root no
+    // longer finishes from its children's summaries). Neither the plan nor
+    // the root's acceptance of its delegated work is reviewed by its own
+    // author: Voff checks the acceptance against the criteria and gates.
+    let root_requests = requests
+        .iter()
+        .filter(|r| r.task_id == root.id)
+        .map(|r| r.tools.iter().any(|tool| tool.name == "workflow.decide"))
+        .collect::<Vec<_>>();
     assert_eq!(
-        requests.iter().filter(|r| r.task_id == root.id).count(),
-        1,
+        root_requests,
+        [false, false],
         "Lead does not self-review delegation"
     );
     assert!(
         requests
             .iter()
             .filter(|r| r.task_id == integration.id)
-            .any(|r| r.messages[0].content.contains("test_report"))
+            .any(|r| r.messages.iter().any(|m| m.content.contains("test_report")))
     );
 }
 
@@ -411,14 +444,17 @@ async fn incomplete_completion_feedback_keeps_work_active_for_correction() {
     );
     let requests = provider.requests.lock().await;
     assert_eq!(requests.len(), 3);
+    // The second turn continues the task's session: the feedback reaches
+    // the model as a tool result instead of a rebuilt system prompt.
+    let second = requests[1]
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(second.contains("workflow_feedback"), "{second}");
     assert!(
-        requests[1].messages[0]
-            .content
-            .contains("Host workflow feedback")
-    );
-    assert!(
-        requests[1].messages[0]
-            .content
-            .contains("missing evidence entries for criterion(s): 1")
+        second.contains("missing evidence entries for criterion(s): 1"),
+        "{second}"
     );
 }

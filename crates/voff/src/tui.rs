@@ -106,6 +106,10 @@ pub enum Action {
     CloseTab,
     ToggleExpanded,
     ToggleApprovalDetails,
+    /// Answer the question the selected task waits on a person for.
+    AnswerQuestion,
+    /// Reject the Planner's assumption the selected task relies on.
+    RejectAssumption,
     Escape,
     Quit,
     Mouse(MouseEvent),
@@ -143,11 +147,33 @@ enum ComposerEvent {
     Submit(String),
 }
 
+/// What the composer's next message is, when it is not a new task: a
+/// person's answer to a question, or the reason for rejecting a Planner's
+/// assumption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PersonReply {
+    Answer(voff_core::AgentMessageId),
+    Reject(voff_core::AgentMessageId),
+}
+
 pub struct AppModel {
     notifications: Notifications,
     transient_notification_ids: VecDeque<u64>,
     automatic_review: bool,
     lead_reviews: HashMap<voff_core::TaskId, String>,
+    /// Tasks that wait for a person, with the engine's reason. Cleared when
+    /// the task moves, is retried or is cancelled.
+    human_waits: HashMap<voff_core::TaskId, String>,
+    /// Approvals only a person may decide: the policy rule and category.
+    person_gates: HashMap<voff_core::ApprovalId, (String, voff_core::ActionCategory)>,
+    /// The blocking question each task waits on a person to answer.
+    person_questions: HashMap<voff_core::TaskId, voff_core::AgentMessageId>,
+    /// The latest Planner assumption each task was given, not rejected.
+    assumptions: HashMap<voff_core::TaskId, voff_core::AgentMessageId>,
+    /// The composer's next message answers or rejects, if set.
+    person_reply: Option<(voff_core::TaskId, PersonReply)>,
+    /// The token ledger: one entry per model call, in order.
+    token_entries: Vec<voff_core::TokenEntry>,
     application_notice: Option<String>,
     pub session: SessionId,
     pub tasks: Vec<Task>,
@@ -259,6 +285,12 @@ impl AppModel {
             approvals: vec![],
             automatic_review: false,
             lead_reviews: HashMap::new(),
+            human_waits: HashMap::new(),
+            person_gates: HashMap::new(),
+            person_questions: HashMap::new(),
+            token_entries: Vec::new(),
+            assumptions: HashMap::new(),
+            person_reply: None,
             application_notice: None,
             artifacts: vec![],
             model_catalog: ModelCatalog::default(),
@@ -680,6 +712,34 @@ impl AppModel {
             }
             Action::Quit => self.quit = true,
             Action::Mouse(mouse) => self.handle_mouse(mouse),
+            Action::AnswerQuestion => {
+                match self.selected_task().map(|task| task.id).and_then(|id| {
+                    self.person_questions
+                        .get(&id)
+                        .map(|question| (id, PersonReply::Answer(*question)))
+                }) {
+                    Some(reply) => {
+                        self.person_reply = Some(reply);
+                        self.composer_active = true;
+                        self.notice("Type your answer and press Enter.");
+                    }
+                    None => self.notice("The selected task waits for no answer from you."),
+                }
+            }
+            Action::RejectAssumption => {
+                match self.selected_task().map(|task| task.id).and_then(|id| {
+                    self.assumptions
+                        .get(&id)
+                        .map(|decision| (id, PersonReply::Reject(*decision)))
+                }) {
+                    Some(reply) => {
+                        self.person_reply = Some(reply);
+                        self.composer_active = true;
+                        self.notice("Type why you reject the assumption and press Enter.");
+                    }
+                    None => self.notice("The selected task relies on no assumption."),
+                }
+            }
             Action::ToggleApprovalDetails
             | Action::RetryTask
             | Action::Cancel
@@ -1162,6 +1222,13 @@ impl AppModel {
                 ComposerEvent::Consumed
             }
             Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                KeyCode::Esc if self.person_reply.is_some() => {
+                    self.person_reply = None;
+                    self.composer.clear();
+                    self.composer_active = false;
+                    self.notice("Reply cancelled.");
+                    ComposerEvent::Consumed
+                }
                 KeyCode::Esc => {
                     self.reset_composer_history_navigation();
                     self.composer_active = false;
@@ -1357,6 +1424,7 @@ impl AppModel {
     pub fn apply_event(&mut self, event: EngineEvent) {
         match event {
             EngineEvent::TaskUpdated(task) => {
+                let task = *task;
                 let previous_status = self
                     .tasks
                     .iter()
@@ -1450,6 +1518,33 @@ impl AppModel {
                         }
                         CanonicalEventKind::RevisionStopped(reason) => {
                             self.warn(&format!("Revision stopped: {}", sanitize(reason)));
+                        }
+                        CanonicalEventKind::PersonApprovalRequested { rule, category, .. } => {
+                            let _ = self.notify(
+                                "Needs your approval",
+                                &format!(
+                                    "{} · {} ({}) · y approve / n deny",
+                                    short_task_id(task_id),
+                                    category_label(*category),
+                                    sanitize(rule)
+                                ),
+                                Level::Warn,
+                                theme::YELLOW,
+                                true,
+                            );
+                        }
+                        CanonicalEventKind::AwaitingHumanDecision { reason } => {
+                            let _ = self.notify(
+                                "Awaiting human decision",
+                                &format!(
+                                    "{} · {} · retry, re-plan or cancel in Tasks",
+                                    short_task_id(task_id),
+                                    sanitize(reason)
+                                ),
+                                Level::Warn,
+                                theme::YELLOW,
+                                true,
+                            );
                         }
                         CanonicalEventKind::ApplicationIssue(message) => {
                             self.application_notice = Some(sanitize(message));
@@ -1584,16 +1679,33 @@ impl AppModel {
             .iter()
             .filter(|approval| {
                 approval.decision == ApprovalDecision::Pending
-                    && (!self.automatic_review || approval.action == "provider.continue")
+                    && (!self.automatic_review
+                        || approval.action == "provider.continue"
+                        || self.person_gates.contains_key(&approval.id))
             })
             .nth(selected)
+    }
+    /// The approval `y` or `n` decides now, and how.
+    fn approval_decision(
+        &self,
+        action: Action,
+    ) -> Option<(voff_core::ApprovalId, ApprovalDecision)> {
+        let decision = match action {
+            Action::Approve => ApprovalDecision::ApprovedOnce,
+            Action::Deny => ApprovalDecision::Denied,
+            _ => return None,
+        };
+        self.pending_approval()
+            .map(|approval| (approval.id, decision))
     }
     fn pending_approval_count(&self) -> usize {
         self.approvals
             .iter()
             .filter(|approval| {
                 approval.decision == ApprovalDecision::Pending
-                    && (!self.automatic_review || approval.action == "provider.continue")
+                    && (!self.automatic_review
+                        || approval.action == "provider.continue"
+                        || self.person_gates.contains_key(&approval.id))
             })
             .count()
     }
@@ -1680,6 +1792,65 @@ impl AppModel {
         self.on_events_changed();
     }
 
+    /// Keep [`AppModel::human_waits`] in step with the task's events.
+    fn track_human_wait(&mut self, task_id: voff_core::TaskId, kind: &CanonicalEventKind) {
+        match kind {
+            CanonicalEventKind::PersonApprovalRequested {
+                approval,
+                rule,
+                category,
+            } => {
+                self.person_gates
+                    .insert(*approval, (sanitize(rule), *category));
+            }
+            CanonicalEventKind::AwaitingHumanDecision { reason } => {
+                self.human_waits.insert(task_id, sanitize(reason));
+            }
+            CanonicalEventKind::MessageEscalated {
+                message,
+                to_task: None,
+                ..
+            } => {
+                self.person_questions.insert(task_id, *message);
+            }
+            CanonicalEventKind::MessageSent { message } if message.assumption => {
+                self.assumptions.insert(message.to_task, message.id);
+            }
+            CanonicalEventKind::AssumptionRejected { decision, .. } => {
+                self.assumptions.retain(|_, id| id != decision);
+            }
+            CanonicalEventKind::TaskRetried { previous, .. } => {
+                self.human_waits.remove(previous);
+                self.person_questions.remove(previous);
+            }
+            CanonicalEventKind::TaskTransition { .. }
+            | CanonicalEventKind::TaskCancelled
+            | CanonicalEventKind::WorkRetrying { .. }
+            | CanonicalEventKind::WorkRecoveryRequested { .. } => {
+                self.human_waits.remove(&task_id);
+                self.person_questions.remove(&task_id);
+            }
+            _ => {}
+        }
+    }
+
+    /// The composer's message as a person's answer or rejection, if one
+    /// was started; it then is not a new task.
+    fn take_person_reply(&mut self) -> Option<(voff_core::TaskId, PersonReply)> {
+        self.person_reply.take()
+    }
+
+    /// Status icon, label and color for a task row, marking a task that
+    /// waits for a person with its own icon and words, not only a color.
+    fn task_visual(&self, task: &Task) -> (&'static str, &'static str, Color) {
+        if self.human_waits.contains_key(&task.id)
+            && !matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled)
+        {
+            return ("?", "awaiting decision", theme::YELLOW);
+        }
+        task_status_visual(task.status)
+    }
+
     fn push_scoped_event(&mut self, task_id: Option<voff_core::TaskId>, kind: &CanonicalEventKind) {
         self.push_scoped_event_at(task_id, kind, chrono::Utc::now());
     }
@@ -1696,6 +1867,36 @@ impl AppModel {
             .and_then(|parent| self.tasks.iter().find(|task| task.id == parent))
             .and_then(|parent| self.agents.iter().find(|agent| agent.id == parent.owner))
             .map(|agent| agent.name.clone());
+        if let Some(task_id) = task_id {
+            self.track_human_wait(task_id, kind);
+        }
+        if let CanonicalEventKind::TokensSpent(entry) = kind {
+            self.token_entries.push(entry.clone());
+        }
+        // An agent voff created for a missing capability is named like any
+        // member, not shown as a bare id.
+        if let CanonicalEventKind::AgentSpawned {
+            agent_id,
+            name,
+            capability,
+        } = kind
+        {
+            self.known_agents
+                .entry(*agent_id)
+                .or_insert_with(|| AgentProfile {
+                    id: *agent_id,
+                    name: name.clone(),
+                    role: capability.clone(),
+                    provider: String::new(),
+                    model: String::new(),
+                    system_prompt: String::new(),
+                    tools: Vec::new(),
+                    max_output_tokens: 0,
+                    enabled: true,
+                    allowed_targets: Vec::new(),
+                    delegation_limits: None,
+                });
+        }
         let description = format_event(kind);
         let description = reviewer.as_deref().map_or_else(
             || description.clone(),
@@ -2025,6 +2226,7 @@ fn has_unsettled_tasks(tasks: &[Task]) -> bool {
                 | TaskStatus::Ready
                 | TaskStatus::Running
                 | TaskStatus::WaitingApproval
+                | TaskStatus::WaitingMessage
         )
     })
 }
@@ -2081,6 +2283,8 @@ pub const fn action_for_key(code: KeyCode) -> Action {
         KeyCode::Char('w') => Action::ChangeWorkspace,
         KeyCode::Char('v') => Action::ToggleExpanded,
         KeyCode::Char('d') => Action::ToggleApprovalDetails,
+        KeyCode::Char('m') => Action::AnswerQuestion,
+        KeyCode::Char('p') => Action::RejectAssumption,
         KeyCode::Esc => Action::Escape,
         KeyCode::Char('q') => Action::Quit,
         _ => Action::None,
@@ -2181,13 +2385,24 @@ fn activity_headline(kind: &CanonicalEventKind) -> Option<&'static str> {
             to: TaskStatus::Blocked | TaskStatus::Failed,
             ..
         } => Some("! Stopped"),
+        CanonicalEventKind::TaskTransition {
+            to: TaskStatus::WaitingMessage,
+            ..
+        } => Some("? Awaiting answer"),
         CanonicalEventKind::TaskCancelled => Some("× Cancelled"),
+        CanonicalEventKind::AwaitingHumanDecision { .. } => Some("? Awaiting decision"),
+        CanonicalEventKind::PersonApprovalRequested { .. } => Some("? Needs your approval"),
         _ => None,
     }
 }
 
 fn format_event(kind: &CanonicalEventKind) -> String {
     match kind {
+        CanonicalEventKind::PersonApprovalRequested { rule, category, .. } => format!(
+            "needs your approval · {} · policy rule {} · y approve / n deny",
+            category_label(*category),
+            sanitize(rule)
+        ),
         CanonicalEventKind::TaskCreated => "task created".into(),
         CanonicalEventKind::TaskRetried {
             previous,
@@ -2209,6 +2424,23 @@ fn format_event(kind: &CanonicalEventKind) -> String {
             output_tokens,
             ..
         } => format!("usage: {input_tokens} in / {output_tokens} out"),
+        CanonicalEventKind::LadderStep {
+            step,
+            taken,
+            detail,
+        } => format!(
+            "escalation ladder · {} · {} · {}",
+            step.label(),
+            if *taken { "taken" } else { "skipped" },
+            sanitize(detail)
+        ),
+        CanonicalEventKind::TokensSpent(entry) => format!(
+            "tokens · {} · {} · {}{}",
+            entry.category.label(),
+            sanitize(&entry.role),
+            token_count_label(entry.tokens),
+            if entry.estimated { " · estimated" } else { "" }
+        ),
         CanonicalEventKind::ProviderCompleted => "provider completed".into(),
         CanonicalEventKind::ProviderFailed(e) => format!("provider failed: {}", sanitize(e)),
         CanonicalEventKind::ProviderWarning(e) if is_routine_provider_progress(e) => sanitize(e),
@@ -2222,6 +2454,25 @@ fn format_event(kind: &CanonicalEventKind) -> String {
         CanonicalEventKind::WorkRetrying { attempt, .. } => {
             format!("retrying task · automatic attempt {attempt}")
         }
+        CanonicalEventKind::Escalated { reason } => {
+            format!("escalated · automatic work stopped: {}", sanitize(reason))
+        }
+        CanonicalEventKind::ActionsQueued { actions } if actions.is_empty() => {
+            "queued actions resumed".into()
+        }
+        CanonicalEventKind::ActionsQueued { actions } => format!(
+            "{} queued action(s) run after the pending approval: {}",
+            actions.len(),
+            actions
+                .iter()
+                .map(|action| action.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        CanonicalEventKind::AwaitingHumanDecision { reason } => format!(
+            "awaiting human decision · retry, re-plan or cancel: {}",
+            sanitize(reason)
+        ),
         CanonicalEventKind::RevisionRequested { feedback, .. } => format!(
             "Team Lead → developer: revise and resubmit · {}",
             sanitize(feedback)
@@ -2278,6 +2529,103 @@ fn format_event(kind: &CanonicalEventKind) -> String {
         CanonicalEventKind::DependencyAdded { task, depends_on } => {
             format!("dependency: {task} waits for {depends_on}")
         }
+        CanonicalEventKind::DependencyRemoved { task, depends_on } => {
+            format!("dependency removed: {task} no longer waits for {depends_on}")
+        }
+        CanonicalEventKind::MessageSent { message } => format!(
+            "{} {} -> {}{}: {}",
+            message.kind.as_str().replace('_', " "),
+            if message.by_person {
+                "you".to_owned()
+            } else {
+                short_task_id(message.from_task)
+            },
+            short_task_id(message.to_task),
+            if message.blocking {
+                " (blocking)"
+            } else if message.assumption {
+                " (assumption)"
+            } else {
+                ""
+            },
+            truncate_text(&sanitize(&message.body), 160)
+        ),
+        CanonicalEventKind::AssumptionRejected { decision, reason } => format!(
+            "assumption {} rejected: {}",
+            decision.to_string().chars().take(12).collect::<String>(),
+            truncate_text(&sanitize(reason), 160)
+        ),
+        CanonicalEventKind::MessageEscalated {
+            to_task, reason, ..
+        } => match to_task {
+            Some(task) => format!(
+                "question handed to {}: {}",
+                short_task_id(*task),
+                truncate_text(&sanitize(reason), 160)
+            ),
+            None => format!(
+                "question handed to you: {}",
+                truncate_text(&sanitize(reason), 160)
+            ),
+        },
+        CanonicalEventKind::ContractVersioned {
+            name,
+            kind,
+            version,
+            digest,
+            ..
+        } => format!(
+            "contract contracts/{} ({}) is now version {version} · {}",
+            sanitize(name),
+            kind.as_str(),
+            digest.chars().take(12).collect::<String>()
+        ),
+        CanonicalEventKind::VerificationVoided {
+            reason, recheck, ..
+        } => match recheck {
+            Some(recheck) => format!(
+                "verification voided, rechecked by {}: {}",
+                short_task_id(*recheck),
+                truncate_text(&sanitize(reason), 160)
+            ),
+            None => format!(
+                "verification voided: {}",
+                truncate_text(&sanitize(reason), 160)
+            ),
+        },
+        CanonicalEventKind::ItemWithdrawn { reason, .. } => {
+            format!("removed from the plan: {}", truncate_text(reason, 160))
+        }
+        CanonicalEventKind::WorktreeMerged { branch, into } => {
+            format!("merged {} into {}", sanitize(branch), sanitize(into))
+        }
+        CanonicalEventKind::MergeConflict { branch, files, .. } => format!(
+            "merge conflict: {} ({}); an integration item will resolve it",
+            sanitize(branch),
+            sanitize(&files.join(", "))
+        ),
+        CanonicalEventKind::WorktreeRemoved { branch } => {
+            format!("worktree removed: {}", sanitize(branch))
+        }
+        CanonicalEventKind::GateFinished {
+            passed, command, ..
+        } => format!(
+            "gate {}: {}",
+            if *passed { "passed" } else { "FAILED" },
+            sanitize(command)
+        ),
+        CanonicalEventKind::PlannerTurnRequested { .. } => {
+            "every milestone passed; the Planner decides what comes next".into()
+        }
+        CanonicalEventKind::PlanAmended { summary, .. } => {
+            format!("plan amended: {}", sanitize(summary))
+        }
+        CanonicalEventKind::MilestonePlanned { order, title, .. } => {
+            format!("milestone {order} planned: {}", sanitize(title))
+        }
+        CanonicalEventKind::MilestoneTransition { from, to, .. } => {
+            format!("milestone: {from:?} -> {to:?}")
+        }
         CanonicalEventKind::TaskResultPublished { summary, .. } => {
             format!("result: {}", sanitize(summary))
         }
@@ -2288,6 +2636,19 @@ fn format_event(kind: &CanonicalEventKind) -> String {
         ),
         CanonicalEventKind::AgentAdded { name, role, .. } => {
             format!("team: {} added as {}", sanitize(name), sanitize(role))
+        }
+        CanonicalEventKind::AgentSpawned {
+            name, capability, ..
+        } => format!(
+            "team: {} created for the missing capability {}",
+            sanitize(name),
+            sanitize(capability)
+        ),
+        CanonicalEventKind::AgentRetired { reason, .. } => {
+            format!("team: agent retired · {}", sanitize(reason))
+        }
+        CanonicalEventKind::ItemAssigned { reason, .. } => {
+            format!("assigned · {}", sanitize(reason))
         }
     }
 }
@@ -2483,6 +2844,14 @@ pub enum TuiError {
 }
 pub(crate) struct ConfiguredRun {
     pub automatic_review: bool,
+    /// Context limits in tokens set in the configuration, by model.
+    pub context_limits: HashMap<String, u64>,
+    /// Model tiers and pinned roles from the configuration.
+    pub model_routing: voff_engine::ModelRouting,
+    /// Condense long sessions with a small-tier summary as well.
+    pub model_condense: bool,
+    /// Agents that may work at once.
+    pub max_agents: usize,
     pub repo: Arc<SqliteRepository>,
     pub provider: Arc<dyn voff_provider::ModelProvider>,
     pub providers: std::collections::HashMap<String, Arc<dyn voff_provider::ModelProvider>>,
@@ -2519,6 +2888,20 @@ pub(crate) enum TuiExit {
     Workspace(PathBuf),
 }
 
+/// The configuration's model settings: context limits, how many agents may
+/// work at once, and whether condensing asks a model for a summary.
+fn with_model_settings<R: voff_storage::Repository + 'static>(
+    engine: Engine<R>,
+    context_limits: HashMap<String, u64>,
+    max_agents: usize,
+    model_condense: bool,
+) -> Engine<R> {
+    engine
+        .with_context_limits(context_limits)
+        .with_max_agents(max_agents)
+        .with_model_condense(model_condense)
+}
+
 pub(crate) async fn run_configured(config: ConfiguredRun) -> Result<Option<TuiExit>, TuiError> {
     let (event_tx, event_rx) = mpsc::channel(config.capacity);
     let credential_repository = Arc::clone(&config.repo);
@@ -2533,17 +2916,26 @@ pub(crate) async fn run_configured(config: ConfiguredRun) -> Result<Option<TuiEx
     } else {
         config.setup_prompts.scan_workspace.clone()
     };
+    let engine = Engine::new(config.repo, config.provider, config.session, event_tx)
+        .with_provider_registry(config.providers, config.default_provider)
+        .with_formation_agents(&agent_profiles)
+        .with_team_lead(config.team_lead)
+        .with_automatic_review(config.automatic_review)
+        .with_verified_workflow()
+        .with_runtime(config.model_name, config.system_prompt)
+        .with_workspace_context(config.workspace_context);
     let engine = Arc::new(
-        Engine::new(config.repo, config.provider, config.session, event_tx)
-            .with_provider_registry(config.providers, config.default_provider)
-            .with_formation_agents(&agent_profiles)
-            .with_team_lead(config.team_lead)
-            .with_automatic_review(config.automatic_review)
-            .with_verified_workflow()
-            .with_runtime(config.model_name, config.system_prompt)
-            .with_workspace_context(config.workspace_context)
-            .with_safe_workflow(&config.workspace_root)
-            .map_err(|e| TuiError::Io(io::Error::other(e)))?,
+        with_model_settings(
+            engine,
+            config.context_limits,
+            config.max_agents,
+            config.model_condense,
+        )
+        .with_model_routing(config.model_routing)
+        .and_then(|engine| engine.with_safe_workflow(&config.workspace_root))
+        // Every delegated item works in its own git worktree.
+        .and_then(Engine::with_worktrees)
+        .map_err(|e| TuiError::Io(io::Error::other(e)))?,
     );
     let (input_tx, input_rx) = mpsc::channel(32);
     let mut app = AppModel::new(config.session);
@@ -2811,6 +3203,11 @@ async fn terminal_loop<R: Repository + 'static>(
             let _ = notices.send(result).await;
         });
     }
+    // The engine's supervisor keeps work moving between user actions: due
+    // reviews, recoveries and newly ready tasks run without a keypress.
+    let supervisor = tokio_util::sync::CancellationToken::new();
+    let _supervisor_task = engine.spawn_heartbeat(max_parallel_tasks, supervisor.clone());
+    let _stop_supervisor = supervisor.clone().drop_guard();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut loop_result = Ok(());
     'terminal: while !model.quit {
@@ -2936,14 +3333,52 @@ async fn terminal_loop<R: Repository + 'static>(
                     let credential_tx = credential_tx.clone();
                     let repository = Arc::clone(&credential_repository);
                     tokio::spawn(async move {
-                        let result = crate::credential::store(&reference, &token, &repository)
-                            .await
+                        let result = crate::credential::store(
+                            &reference,
+                            &token,
+                            &repository,
+                            Arc::new(crate::credential::OsKeychain),
+                        )
+                        .await
                             .map(|()| slot.set(token))
                             .map_err(|error| error.to_string());
                         let _ = credential_tx.send(result).await;
                     });
                 } else if !handled {
                     match model.handle_composer_event(&event) {
+                        ComposerEvent::Submit(text) if model.person_reply.is_some() => {
+                            if let Some((task, reply)) = model.take_person_reply() {
+                                model.pending_submissions += 1;
+                                model.push_ui_event(match reply {
+                                    PersonReply::Answer(_) => format!(
+                                        "you → task {}: {}",
+                                        short_task_id(task),
+                                        sanitize(&text)
+                                    ),
+                                    PersonReply::Reject(_) => format!(
+                                        "you rejected the assumption of task {}: {}",
+                                        short_task_id(task),
+                                        sanitize(&text)
+                                    ),
+                                });
+                                let engine = Arc::clone(&engine);
+                                let lead_submission_tx = lead_submission_tx.clone();
+                                tokio::spawn(async move {
+                                    let result = match reply {
+                                        PersonReply::Answer(question) => engine
+                                            .answer_question(question, &text)
+                                            .await
+                                            .map(|()| "Answer sent; the task continues."),
+                                        PersonReply::Reject(decision) => engine
+                                            .reject_assumption(decision, &text)
+                                            .await
+                                            .map(|()| "Assumption rejected; affected work verifies again."),
+                                    }
+                                    .map_err(|error| error.to_string());
+                                    let _ = lead_submission_tx.send(result).await;
+                                });
+                            }
+                        }
                         ComposerEvent::Submit(objective) => {
                             if let Err(error) = credential_repository
                                 .save_prompt_history(&model.workspace_root, &objective)
@@ -3105,6 +3540,7 @@ async fn terminal_loop<R: Repository + 'static>(
                                                     | TaskStatus::Ready
                                                     | TaskStatus::Running
                                                     | TaskStatus::WaitingApproval
+                                                    | TaskStatus::WaitingMessage
                                             ) || model.lead_reviews.contains_key(&task.id)
                                         })
                                         .map(|task| task.id)
@@ -3116,13 +3552,8 @@ async fn terminal_loop<R: Repository + 'static>(
                                     }
                                 }
                                 Action::Approve | Action::Deny => {
-                                    if let Some(id) = model.pending_approval().map(|value| value.id) {
+                                    if let Some((id, decision)) = model.approval_decision(action) {
                                         let engine = Arc::clone(&engine);
-                                        let decision = if action == Action::Approve {
-                                            ApprovalDecision::ApprovedOnce
-                                        } else {
-                                            ApprovalDecision::Denied
-                                        };
                                         tokio::spawn(async move {
                                             if engine
                                                 .decide_approval(id, decision)
@@ -3160,7 +3591,7 @@ async fn terminal_loop<R: Repository + 'static>(
                 match result {
                     Ok(notice) => {
                         let _ = model.notify(
-                            "Task accepted",
+                            if notice.starts_with("Task") { "Task accepted" } else { "Reply sent" },
                             notice,
                             Level::Info,
                             theme::GREEN,
@@ -3200,7 +3631,7 @@ async fn terminal_loop<R: Repository + 'static>(
                             for event in events {
                                 model.apply_event(EngineEvent::Canonical(event));
                             }
-                            model.apply_event(EngineEvent::TaskUpdated(task));
+                            model.apply_event(EngineEvent::TaskUpdated(Box::new(task)));
                         }
                         Err(error) => model.startup_scan_error = Some(format!("Could not save team builder task: {error}")),
                     }
@@ -3669,7 +4100,7 @@ fn render_task_sidebar(frame: &mut ratatui::Frame<'_>, app: &mut AppModel, area:
         .skip(start)
         .take(visible)
         .map(|(index, task)| {
-            let (icon, _, color) = task_status_visual(task.status);
+            let (icon, _, color) = app.task_visual(task);
             let max_visible_depth = usize::from(area.width.saturating_sub(10) / 2);
             let indent = "  ".repeat(usize::from(task.depth).min(max_visible_depth));
             let (owner, owner_color) = app.agent_for_owner(task.owner).map_or_else(
@@ -3807,7 +4238,7 @@ fn render_tasks_workspace(frame: &mut ratatui::Frame<'_>, app: &mut AppModel, ar
             .take(visible)
             .map(|(index, task)| {
                 let selected = index == app.selected;
-                let (icon, status, color) = task_status_visual(task.status);
+                let (icon, status, color) = app.task_visual(task);
                 let (owner, owner_icon, owner_color) = app.agent_for_owner(task.owner).map_or_else(
                     || (short_agent_id(task.owner), "●", theme::AQUA),
                     |agent| {
@@ -4029,7 +4460,7 @@ fn task_retry_root(task: &Task, tasks: &[Task]) -> voff_core::TaskId {
 
 fn task_detail_lines(app: &AppModel, task: &Task) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let (icon, status, color) = task_status_visual(task.status);
+    let (icon, status, color) = app.task_visual(task);
     let agent = app.agent_for_owner(task.owner);
     let owner = agent.map_or_else(|| short_agent_id(task.owner), |agent| sanitize(&agent.name));
     let owner_color = agent.map_or(theme::AQUA, |agent| app.agent_color(agent));
@@ -4045,6 +4476,25 @@ fn task_detail_lines(app: &AppModel, task: &Task) -> Vec<Line<'static>> {
                 .add_modifier(Modifier::BOLD),
         ),
     ]));
+    if let Some(reason) = app
+        .human_waits
+        .get(&task.id)
+        .filter(|_| !matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled))
+    {
+        lines.push(Line::from(Span::styled(
+            if app.person_questions.contains_key(&task.id) {
+                format!("  ? Awaiting human decision: {reason} · [m] answer · [x] cancel")
+            } else {
+                format!("  ? Awaiting human decision: {reason} · retry, re-plan or cancel")
+            },
+            Style::default()
+                .fg(theme::YELLOW)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    if task.parent.is_none() {
+        lines.extend(token_summary_lines(&app.token_entries, task.id));
+    }
     if let Some(timing) = task_timing_label(task) {
         lines.push(Line::from(Span::styled(
             format!(
@@ -4088,7 +4538,7 @@ fn task_detail_lines(app: &AppModel, task: &Task) -> Vec<Line<'static>> {
             lines.push(Line::from(""));
             push_section(&mut lines, "DELEGATION", theme::AQUA);
             for child in children {
-                let (icon, status, color) = task_status_visual(child.status);
+                let (icon, status, color) = app.task_visual(child);
                 let name = app.agent_for_owner(child.owner).map_or_else(
                     || short_agent_id(child.owner),
                     |agent| sanitize(&agent.name),
@@ -4822,6 +5272,51 @@ fn color_activity_label(
     }
 }
 
+/// Input, cached input and output tokens, in words.
+fn token_count_label(tokens: voff_core::TokenCount) -> String {
+    format!(
+        "{} in ({} cached) · {} out",
+        compact_count(tokens.input),
+        compact_count(tokens.cached_input),
+        compact_count(tokens.output)
+    )
+}
+
+/// The run's tokens, then each milestone's, from the ledger.
+fn token_summary_lines(
+    entries: &[voff_core::TokenEntry],
+    run: voff_core::TaskId,
+) -> Vec<Line<'static>> {
+    let summary = voff_engine::summarize(entries.iter().filter(|entry| entry.run == run));
+    if summary.calls == 0 {
+        return Vec::new();
+    }
+    let estimated = if summary.estimated_calls > 0 {
+        format!(" · {} estimated", summary.estimated_calls)
+    } else {
+        String::new()
+    };
+    let mut lines = vec![Line::from(Span::styled(
+        format!(
+            "  Tokens · run: {} calls · {}{estimated}",
+            summary.calls,
+            token_count_label(summary.total)
+        ),
+        Style::default().fg(theme::MUTED),
+    ))];
+    for (order, tokens) in &summary.milestones {
+        let label = order.map_or_else(
+            || "outside milestones".to_owned(),
+            |order| format!("milestone {order}"),
+        );
+        lines.push(Line::from(Span::styled(
+            format!("    {label}: {}", token_count_label(*tokens)),
+            Style::default().fg(theme::MUTED),
+        )));
+    }
+    lines
+}
+
 fn push_section(lines: &mut Vec<Line<'static>>, title: &str, color: Color) {
     lines.push(Line::from(Span::styled(
         format!(" {title}"),
@@ -4939,6 +5434,7 @@ fn help_lines(compact: bool) -> Vec<Line<'static>> {
             help_binding("u", "Usage & cost"),
             help_binding("PgUp / Dn", "Scroll inspector"),
             help_binding("r / x", "Retry / cancel"),
+            help_binding("m / p", "Answer / reject assumption"),
             help_section("TEAM & PROMPT"),
             help_binding("a / Del", "Add / remove agent"),
             help_binding("c", "Configure / close tab"),
@@ -4969,6 +5465,8 @@ fn help_lines(compact: bool) -> Vec<Line<'static>> {
             help_binding("PgUp / Dn", "Scroll inspector"),
             help_binding("r", "Retry task"),
             help_binding("x", "Cancel task"),
+            help_binding("m", "Answer a question"),
+            help_binding("p", "Reject an assumption"),
             help_section("TEAM & PROMPT"),
             help_binding("a", "Add agent"),
             help_binding("Del", "Remove agent"),
@@ -5199,6 +5697,7 @@ fn task_status_visual(status: TaskStatus) -> (&'static str, &'static str, Color)
         TaskStatus::Ready => ("◇", "ready", theme::BLUE),
         TaskStatus::Running => ("▶", "running", theme::AQUA),
         TaskStatus::WaitingApproval => ("◆", "approval", theme::YELLOW),
+        TaskStatus::WaitingMessage => ("?", "awaiting answer", theme::YELLOW),
         TaskStatus::Blocked => ("↻", "blocked", theme::YELLOW),
         TaskStatus::Completed => ("✓", "completed", theme::GREEN),
         TaskStatus::Failed => ("×", "failed", theme::RED),
@@ -6134,6 +6633,8 @@ fn render_compact_approval(frame: &mut ratatui::Frame<'_>, app: &AppModel, appro
     };
     let subtitle = if approval.action == "provider.continue" {
         "Regenerate output? y continue / n cancel".to_owned()
+    } else if let Some((_, category)) = app.person_gates.get(&approval.id) {
+        format!("Needs your approval · {}", category_label(*category))
     } else {
         let summary = serde_json::from_str::<serde_json::Value>(&approval.reason)
             .ok()
@@ -6169,6 +6670,18 @@ fn render_compact_approval(frame: &mut ratatui::Frame<'_>, app: &AppModel, appro
                 &subtitle,
                 usize::from(popup.width.saturating_sub(2)),
             )),
+            // The rule that asks for a person; `d` shows it whole.
+            Line::from(
+                app.person_gates
+                    .get(&approval.id)
+                    .map(|(rule, _)| {
+                        truncate_text(
+                            &format!("Rule: {rule}"),
+                            usize::from(popup.width.saturating_sub(2)),
+                        )
+                    })
+                    .unwrap_or_default(),
+            ),
         ])
         .style(theme::surface())
         .block(
@@ -6197,6 +6710,11 @@ fn render_compact_approval(frame: &mut ratatui::Frame<'_>, app: &AppModel, appro
         ),
         popup,
     );
+}
+
+/// A person-only category in words (never a color alone).
+fn category_label(category: voff_core::ActionCategory) -> &'static str {
+    category.topic().unwrap_or("no category")
 }
 
 fn approval_patch_artifact_ids(reason: &str) -> Vec<String> {
@@ -6275,8 +6793,22 @@ fn render_approval_popup(frame: &mut ratatui::Frame<'_>, app: &AppModel, approva
             Style::default().fg(theme::TEXT),
         )),
         Line::from(""),
-        popup_section("REQUEST"),
     ];
+    if let Some((rule, category)) = app.person_gates.get(&approval.id) {
+        lines.extend([
+            popup_section("NEEDS YOUR APPROVAL"),
+            Line::from(Span::styled(
+                format!("  Category  {}", category_label(*category)),
+                Style::default().fg(theme::YELLOW),
+            )),
+            Line::from(Span::styled(
+                format!("  Policy rule  {rule}"),
+                Style::default().fg(theme::TEXT),
+            )),
+            Line::from(""),
+        ]);
+    }
+    lines.push(popup_section("REQUEST"));
     if let Some(proposal) = delegation {
         lines.push(Line::from(vec![
             Span::styled("  Target: ", Style::default().fg(theme::TEXT)),
@@ -6556,6 +7088,23 @@ impl Drop for TerminalGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The configuration's condense_with_model reaches the engine, on and
+    /// off.
+    #[tokio::test]
+    async fn condensing_with_a_model_reaches_the_engine_as_configured() {
+        for enabled in [true, false] {
+            let (tx, _rx) = mpsc::channel(8);
+            let engine = Engine::new(
+                Arc::new(voff_storage::InMemoryRepository::default()),
+                Arc::new(voff_provider::MockProvider::success("")),
+                SessionId::new(),
+                tx,
+            );
+            let engine = with_model_settings(engine, HashMap::new(), 2, enabled);
+            assert_eq!(engine.condenses_with_model(), enabled);
+        }
+    }
     use crossterm::event::KeyModifiers;
     use ratatui::backend::TestBackend;
 
@@ -6642,6 +7191,88 @@ mod tests {
             })
             .unwrap()
         );
+    }
+
+    #[test]
+    fn every_person_category_asks_with_its_rule_and_y_or_n_decides() {
+        let categories = voff_core::ActionCategory::ALL
+            .into_iter()
+            .filter(|category| *category != voff_core::ActionCategory::None)
+            .collect::<Vec<_>>();
+        assert_eq!(categories.len(), 7);
+        for category in categories {
+            let mut app = AppModel::new(SessionId::new());
+            app.automatic_review = true;
+            let task = Task::root(AgentId::new(), "tidy", vec![], Default::default());
+            app.apply_event(EngineEvent::TaskUpdated(Box::new(task.clone())));
+            let approval = Approval {
+                id: voff_core::ApprovalId::new(),
+                task_id: task.id,
+                tool_call_id: voff_core::ToolCallId::new(),
+                action: "process.test".into(),
+                working_directory: ".".into(),
+                reason: r#"{"command":"rm old.txt"}"#.into(),
+                decision: ApprovalDecision::Pending,
+                created_at: chrono::Utc::now(),
+            };
+            app.apply_event(EngineEvent::ApprovalUpdated(approval.clone()));
+            // A routine approval the policy or a review decides: no prompt.
+            assert!(app.pending_approval().is_none());
+            let rule = format!("person: rule for {}", category.name());
+            app.apply_event(EngineEvent::Canonical(CanonicalEvent {
+                id: voff_core::EventId::new(),
+                session_id: app.session,
+                task_id: Some(task.id),
+                created_at: chrono::Utc::now(),
+                kind: CanonicalEventKind::PersonApprovalRequested {
+                    approval: approval.id,
+                    rule: rule.clone(),
+                    category,
+                },
+            }));
+            assert_eq!(app.pending_approval().map(|a| a.id), Some(approval.id));
+            assert!(app.notifications.has_notification());
+            // The prompt names the rule and the category in words.
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            let screen = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>();
+            let label = category.topic().unwrap();
+            assert!(screen.contains("Needs your approval"), "{category:?}");
+            assert!(screen.contains(label), "{label}");
+            assert!(screen.contains("Rule: person:"), "{rule}");
+            app.approval_details = true;
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            let details = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>();
+            assert!(details.contains("NEEDS YOUR APPROVAL"), "{category:?}");
+            assert!(details.contains(&rule));
+            // y approves it once, n denies it.
+            assert_eq!(
+                app.approval_decision(action_for_key(KeyCode::Char('y'))),
+                Some((approval.id, ApprovalDecision::ApprovedOnce))
+            );
+            assert_eq!(
+                app.approval_decision(action_for_key(KeyCode::Char('n'))),
+                Some((approval.id, ApprovalDecision::Denied))
+            );
+            // Once decided, the prompt goes.
+            app.apply_event(EngineEvent::ApprovalUpdated(Approval {
+                decision: ApprovalDecision::Denied,
+                ..approval
+            }));
+            assert!(app.pending_approval().is_none());
+        }
     }
 
     #[test]
@@ -7666,11 +8297,11 @@ mod tests {
             vec![],
             voff_core::TaskLimits::default(),
         );
-        app.apply_event(EngineEvent::TaskUpdated(task.clone()));
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(task.clone())));
         assert!(!app.notifications.has_notification());
 
         task.status = TaskStatus::Completed;
-        app.apply_event(EngineEvent::TaskUpdated(task.clone()));
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(task.clone())));
         assert!(app.notifications.has_notification());
         app.notifications.tick(Duration::from_millis(500));
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -7691,7 +8322,7 @@ mod tests {
         assert!(notification_row >= 3, "notification overlaps the top bar");
         app.notifications.clear();
 
-        app.apply_event(EngineEvent::TaskUpdated(task));
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(task)));
         assert!(!app.notifications.has_notification());
     }
 
@@ -7722,6 +8353,403 @@ mod tests {
             .collect::<String>();
         assert!(rendered.contains("Describe a task first."), "{rendered}");
         assert!(!rendered.contains("Action unavailable"), "{rendered}");
+    }
+
+    /// A message between agents reads as words in the activity log, with
+    /// its kind, direction and body; the body is sanitized.
+    #[test]
+    fn a_message_reads_as_text_in_the_activity_log() {
+        let message = voff_core::AgentMessage {
+            id: voff_core::AgentMessageId::new(),
+            from_task: voff_core::TaskId::new(),
+            from_agent: AgentId::new(),
+            to_task: voff_core::TaskId::new(),
+            kind: voff_core::MessageKind::InterfaceChangeProposal,
+            body: "rename the field\u{1b}[31m count".into(),
+            reply_to: None,
+            blocking: true,
+            contract: None,
+            content: None,
+            accepted: None,
+            assumption: false,
+            reason: None,
+            by_person: false,
+            category: None,
+            action: None,
+        };
+        let text = format_event(&CanonicalEventKind::MessageSent { message });
+        assert!(text.starts_with("interface change proposal "), "{text}");
+        assert!(text.contains("(blocking): rename the field"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+    }
+
+    /// Waiting for an answer is said in words, not only by color.
+    #[test]
+    fn a_task_awaiting_an_answer_says_so_in_words() {
+        let (symbol, label, _) = task_status_visual(TaskStatus::WaitingMessage);
+        assert_eq!((symbol, label), ("?", "awaiting answer"));
+        assert_eq!(
+            activity_headline(&CanonicalEventKind::TaskTransition {
+                from: TaskStatus::Running,
+                to: TaskStatus::WaitingMessage,
+            }),
+            Some("? Awaiting answer")
+        );
+        let text = format_event(&CanonicalEventKind::ContractVersioned {
+            name: "api.json".into(),
+            kind: voff_core::ContractKind::Openapi,
+            version: 2,
+            digest: "0123456789abcdef".into(),
+            content: "{}".into(),
+            proposal: None,
+        });
+        assert_eq!(
+            text,
+            "contract contracts/api.json (openapi) is now version 2 · 0123456789ab"
+        );
+        let text = format_event(&CanonicalEventKind::VerificationVoided {
+            reason: "contracts/api.json is now version 2".into(),
+            contract: Some("api.json".into()),
+            recheck: None,
+        });
+        assert_eq!(
+            text,
+            "verification voided: contracts/api.json is now version 2"
+        );
+        let text = format_event(&CanonicalEventKind::MessageEscalated {
+            message: voff_core::AgentMessageId::new(),
+            to_task: None,
+            reason: "unanswered for 600 seconds".into(),
+        });
+        assert_eq!(text, "question handed to you: unanswered for 600 seconds");
+    }
+
+    /// A question handed to a person is answered from the task's detail:
+    /// `m` turns the composer's next message into the answer instead of a
+    /// new task; Esc drops it. `p` does the same for rejecting a Planner's
+    /// assumption the task was given.
+    #[test]
+    fn an_agent_voff_created_is_named_and_announced() {
+        let mut app = AppModel::new(SessionId::new());
+        let spawned = AgentId::new();
+        let root = Task::root(AgentId::new(), "build", vec![], Default::default());
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(root.clone())));
+        assert!(app.agent_for_owner(spawned).is_none());
+        app.apply_event(EngineEvent::Canonical(CanonicalEvent {
+            id: voff_core::EventId::new(),
+            session_id: app.session,
+            task_id: Some(root.id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::AgentSpawned {
+                agent_id: spawned,
+                name: "Database developer 1".into(),
+                capability: "database".into(),
+            },
+        }));
+        assert_eq!(
+            app.agent_for_owner(spawned)
+                .map(|agent| agent.name.as_str()),
+            Some("Database developer 1")
+        );
+        assert!(app.events.iter().any(|line| {
+            line.contains("team: Database developer 1 created for the missing capability database")
+        }));
+    }
+
+    #[test]
+    fn a_runs_tokens_are_shown_in_total_and_per_milestone() {
+        let mut app = AppModel::new(SessionId::new());
+        let root = Task::root(AgentId::new(), "build", vec![], Default::default());
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(root.clone())));
+        let session = app.session;
+        let plain = |lines: Vec<Line<'static>>| {
+            lines
+                .iter()
+                .flat_map(|line| line.spans.iter().map(|span| span.content.to_string()))
+                .collect::<String>()
+        };
+        assert!(!plain(task_detail_lines(&app, &root)).contains("Tokens"));
+        let spend = |order: Option<u16>, input: u64, output: u64, estimated: bool| {
+            EngineEvent::Canonical(CanonicalEvent {
+                id: voff_core::EventId::new(),
+                session_id: session,
+                task_id: Some(root.id),
+                created_at: chrono::Utc::now(),
+                kind: CanonicalEventKind::TokensSpent(voff_core::TokenEntry {
+                    run: root.id,
+                    milestone: order.map(|_| voff_core::MilestoneId::new()),
+                    milestone_order: order,
+                    item: root.id,
+                    role: "Lead".into(),
+                    category: voff_core::TokenCategory::Planning,
+                    model: "m".into(),
+                    tokens: voff_core::TokenCount {
+                        input,
+                        cached_input: input / 2,
+                        output,
+                    },
+                    estimated,
+                }),
+            })
+        };
+        app.apply_event(spend(None, 1_000, 100, false));
+        app.apply_event(spend(Some(1), 20_000, 2_000, false));
+        app.apply_event(spend(Some(1), 4_000, 400, true));
+        // Another run's calls are not this run's.
+        let other = Task::root(AgentId::new(), "other", vec![], Default::default());
+        app.apply_event(EngineEvent::Canonical(CanonicalEvent {
+            id: voff_core::EventId::new(),
+            session_id: session,
+            task_id: Some(other.id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::TokensSpent(voff_core::TokenEntry {
+                run: other.id,
+                milestone: None,
+                milestone_order: None,
+                item: other.id,
+                role: "Lead".into(),
+                category: voff_core::TokenCategory::Planning,
+                model: "m".into(),
+                tokens: voff_core::TokenCount {
+                    input: 999_999,
+                    cached_input: 0,
+                    output: 0,
+                },
+                estimated: false,
+            }),
+        }));
+        let detail = plain(task_detail_lines(&app, &root));
+        assert!(
+            detail.contains("Tokens · run: 3 calls · 25k in (12k cached) · 2.5k out · 1 estimated"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("outside milestones: 1.0k in (500 cached) · 100 out"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("milestone 1: 24k in (12k cached) · 2.4k out"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn a_person_answers_a_question_and_rejects_an_assumption_from_the_task() {
+        let mut app = AppModel::new(SessionId::new());
+        let mut task = Task::root(AgentId::new(), "api", vec![], Default::default());
+        task.transition(TaskStatus::Ready).unwrap();
+        task.transition(TaskStatus::Running).unwrap();
+        task.transition(TaskStatus::WaitingMessage).unwrap();
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(task.clone())));
+        app.selected = 0;
+        let session = app.session;
+        let event = |task_id, kind| {
+            EngineEvent::Canonical(CanonicalEvent {
+                id: voff_core::EventId::new(),
+                session_id: session,
+                task_id: Some(task_id),
+                created_at: chrono::Utc::now(),
+                kind,
+            })
+        };
+        let plain = |lines: Vec<Line<'static>>| {
+            lines
+                .iter()
+                .flat_map(|line| line.spans.iter().map(|span| span.content.to_string()))
+                .collect::<String>()
+        };
+        let key = |code| Event::Key(crossterm::event::KeyEvent::new(code, KeyModifiers::NONE));
+
+        // Nothing to answer yet.
+        app.reduce(action_for_key(KeyCode::Char('m')));
+        assert_eq!(app.person_reply, None);
+
+        let question = voff_core::AgentMessageId::new();
+        app.apply_event(event(
+            task.id,
+            CanonicalEventKind::MessageEscalated {
+                message: question,
+                to_task: None,
+                reason: "it is about deletion".into(),
+            },
+        ));
+        app.apply_event(event(
+            task.id,
+            CanonicalEventKind::AwaitingHumanDecision {
+                reason: "blocking question for a person (it is about deletion)".into(),
+            },
+        ));
+        let detail = plain(task_detail_lines(&app, &task));
+        assert!(detail.contains("[m] answer"), "{detail}");
+
+        app.reduce(action_for_key(KeyCode::Char('m')));
+        assert!(app.composer_active);
+        assert_eq!(
+            app.person_reply,
+            Some((task.id, PersonReply::Answer(question)))
+        );
+        // Esc drops the reply without quitting.
+        assert_eq!(
+            app.handle_composer_event(&key(KeyCode::Esc)),
+            ComposerEvent::Consumed
+        );
+        assert_eq!(app.person_reply, None);
+        assert!(!app.quit);
+
+        app.reduce(action_for_key(KeyCode::Char('m')));
+        for c in "Yes".chars() {
+            app.handle_composer_event(&key(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            app.handle_composer_event(&key(KeyCode::Enter)),
+            ComposerEvent::Submit("Yes".into())
+        );
+        assert_eq!(
+            app.take_person_reply(),
+            Some((task.id, PersonReply::Answer(question)))
+        );
+        assert_eq!(app.take_person_reply(), None);
+        // Once the task moves on, there is nothing left to answer.
+        app.apply_event(event(
+            task.id,
+            CanonicalEventKind::TaskTransition {
+                from: TaskStatus::WaitingMessage,
+                to: TaskStatus::Ready,
+            },
+        ));
+        app.reduce(action_for_key(KeyCode::Char('m')));
+        assert_eq!(app.person_reply, None);
+
+        // A Planner's assumption reaches the task; the user rejects it.
+        let decision = voff_core::AgentMessageId::new();
+        app.apply_event(event(
+            voff_core::TaskId::new(),
+            CanonicalEventKind::MessageSent {
+                message: voff_core::AgentMessage {
+                    id: decision,
+                    from_task: voff_core::TaskId::new(),
+                    from_agent: AgentId::new(),
+                    to_task: task.id,
+                    kind: voff_core::MessageKind::Decision,
+                    body: "Use a number.".into(),
+                    reply_to: Some(question),
+                    blocking: false,
+                    contract: None,
+                    content: None,
+                    accepted: None,
+                    assumption: true,
+                    reason: Some("The example is 1.".into()),
+                    by_person: false,
+                    category: None,
+                    action: None,
+                },
+            },
+        ));
+        assert!(app.events.iter().any(|text| text.contains("(assumption)")));
+        app.reduce(action_for_key(KeyCode::Char('p')));
+        assert_eq!(
+            app.person_reply,
+            Some((task.id, PersonReply::Reject(decision)))
+        );
+        app.person_reply = None;
+        app.apply_event(event(
+            task.id,
+            CanonicalEventKind::AssumptionRejected {
+                decision,
+                reason: "value is a string".into(),
+            },
+        ));
+        app.reduce(action_for_key(KeyCode::Char('p')));
+        assert_eq!(app.person_reply, None);
+    }
+
+    #[test]
+    fn a_task_awaiting_a_human_decision_says_so_until_it_moves() {
+        let mut app = AppModel::new(SessionId::new());
+        let mut task = Task::root(AgentId::new(), "api", vec![], Default::default());
+        task.transition(TaskStatus::Ready).unwrap();
+        task.transition(TaskStatus::Running).unwrap();
+        task.transition(TaskStatus::Blocked).unwrap();
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(task.clone())));
+        let session = app.session;
+        let event = |kind| {
+            EngineEvent::Canonical(CanonicalEvent {
+                id: voff_core::EventId::new(),
+                session_id: session,
+                task_id: Some(task.id),
+                created_at: chrono::Utc::now(),
+                kind,
+            })
+        };
+        let plain = |lines: Vec<Line<'static>>| {
+            lines
+                .iter()
+                .flat_map(|line| line.spans.iter().map(|span| span.content.to_string()))
+                .collect::<String>()
+        };
+        // Blocked alone is not a claim that a person must act.
+        assert_eq!(app.task_visual(&task).1, "blocked");
+
+        let wait = event(CanonicalEventKind::AwaitingHumanDecision {
+            reason: "recovery was rejected: No safe recovery".into(),
+        });
+        app.apply_event(wait);
+        // Icon and words, not only a color.
+        assert_eq!(app.task_visual(&task).0, "?");
+        assert_eq!(app.task_visual(&task).1, "awaiting decision");
+        let detail = plain(task_detail_lines(&app, &task));
+        assert!(
+            detail.contains("Awaiting human decision: recovery was rejected: No safe recovery"),
+            "{detail}"
+        );
+        assert!(app.notifications.has_notification());
+        assert!(app.scoped_events.iter().any(|event| {
+            event.headline == Some("? Awaiting decision")
+                && event.text.contains("awaiting human decision")
+        }));
+
+        // The user retries it: the old attempt no longer waits.
+        let retry = voff_core::TaskId::new();
+        app.apply_event(event(CanonicalEventKind::TaskRetried {
+            previous: task.id,
+            retry,
+            attempt: 2,
+        }));
+        assert_eq!(app.task_visual(&task).1, "blocked");
+        assert!(!plain(task_detail_lines(&app, &task)).contains("Awaiting human decision"));
+
+        // Reopening the session restores the mark from history, quietly.
+        let mut reopened = AppModel::new(app.session);
+        restore_initial_history(
+            &mut reopened,
+            vec![task.clone()],
+            vec![CanonicalEvent {
+                id: voff_core::EventId::new(),
+                session_id: app.session,
+                task_id: Some(task.id),
+                created_at: chrono::Utc::now(),
+                kind: CanonicalEventKind::AwaitingHumanDecision {
+                    reason: "automatic work stopped".into(),
+                },
+            }],
+            vec![],
+            vec![],
+        );
+        assert_eq!(reopened.task_visual(&task).1, "awaiting decision");
+        assert!(!reopened.notifications.has_notification());
+
+        // Any move of the task clears it.
+        reopened.apply_event(EngineEvent::Canonical(CanonicalEvent {
+            id: voff_core::EventId::new(),
+            session_id: app.session,
+            task_id: Some(task.id),
+            created_at: chrono::Utc::now(),
+            kind: CanonicalEventKind::TaskTransition {
+                from: TaskStatus::Blocked,
+                to: TaskStatus::Ready,
+            },
+        }));
+        assert_ne!(reopened.task_visual(&task).1, "awaiting decision");
     }
 
     #[test]
@@ -7979,8 +9007,8 @@ mod tests {
         newest.attempt = 2;
         newest.retry_of = Some(voff_core::TaskId::new());
 
-        app.apply_event(EngineEvent::TaskUpdated(newest.clone()));
-        app.apply_event(EngineEvent::TaskUpdated(older.clone()));
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(newest.clone())));
+        app.apply_event(EngineEvent::TaskUpdated(Box::new(older.clone())));
 
         assert_eq!(app.tasks[0].id, newest.id);
         assert_eq!(app.tasks[1].id, older.id);
@@ -9500,12 +10528,20 @@ mod tests {
                 objective: "Create calculator API".into(),
                 owned_paths: vec!["backend".into()],
                 acceptance_criteria: vec!["API responds".into()],
+                checks: Vec::new(),
+                contract_refs: Vec::new(),
+                covers: Vec::new(),
+                capabilities: Vec::new(),
             },
             DelegationProposal {
                 target_agent: frontend_agent.name.clone(),
                 objective: "Create calculator interface".into(),
                 owned_paths: vec!["frontend".into()],
                 acceptance_criteria: vec!["UI calls API".into()],
+                checks: Vec::new(),
+                contract_refs: Vec::new(),
+                covers: Vec::new(),
+                capabilities: Vec::new(),
             },
         ];
         app.approvals = proposals
@@ -9576,12 +10612,20 @@ mod tests {
                 objective: "Create calculator API".into(),
                 owned_paths: vec!["backend".into()],
                 acceptance_criteria: vec!["API responds".into()],
+                checks: Vec::new(),
+                contract_refs: Vec::new(),
+                covers: Vec::new(),
+                capabilities: Vec::new(),
             },
             DelegationProposal {
                 target_agent: "Frontend".into(),
                 objective: "Create calculator interface".into(),
                 owned_paths: vec!["frontend".into()],
                 acceptance_criteria: vec!["UI calls API".into()],
+                checks: Vec::new(),
+                contract_refs: Vec::new(),
+                covers: Vec::new(),
+                capabilities: Vec::new(),
             },
         ];
         app.approvals = proposals
